@@ -1,0 +1,6 @@
+{
+  "name": "LiteCanvas",
+  "description": "面向普通用户和摄影爱好者的轻量级非破坏性桌面图片编辑软件，支持裁剪、调色、滤镜、图层合成与导出。",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
