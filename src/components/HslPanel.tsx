@@ -5,6 +5,8 @@ import type { HslAdjustments, HslChannelAdjustment, HslColorKey } from '../types
 
 interface HslPanelProps {
   hsl: HslAdjustments;
+  onBeginTransaction?: (description: string) => void;
+  onCommitTransaction?: (description: string) => void;
   onChange: (next: HslAdjustments, commitLabel?: string) => void;
 }
 
@@ -19,7 +21,12 @@ const HSL_SWATCHES: Array<{ key: HslColorKey; label: string; hex: string }> = [
   { key: 'magenta', label: '洋红', hex: '#EC4899' },
 ];
 
-export const HslPanel: React.FC<HslPanelProps> = ({ hsl, onChange }) => {
+export const HslPanel: React.FC<HslPanelProps> = ({
+  hsl,
+  onBeginTransaction,
+  onCommitTransaction,
+  onChange,
+}) => {
   const [activeColor, setActiveColor] = useState<HslColorKey>('red');
 
   const ch = hsl[activeColor] || { hue: 0, saturation: 0, luminance: 0 };
@@ -135,13 +142,24 @@ export const HslPanel: React.FC<HslPanelProps> = ({ hsl, onChange }) => {
               min={-100}
               max={100}
               value={val}
-              onChange={(e) => updateChannel(item.key, Number(e.target.value))}
+              onPointerDown={() =>
+                onBeginTransaction?.(`调整${activeSwatch.label}${item.label}`)
+              }
+              onChange={(e) => {
+                onBeginTransaction?.(`调整${activeSwatch.label}${item.label}`);
+                updateChannel(item.key, Number(e.target.value));
+              }}
               onPointerUp={() =>
-                updateChannel(
-                  item.key,
-                  val,
-                  `调整${activeSwatch.label}${item.label}`
-                )
+                onCommitTransaction
+                  ? onCommitTransaction(`调整${activeSwatch.label}${item.label}`)
+                  : updateChannel(
+                      item.key,
+                      val,
+                      `调整${activeSwatch.label}${item.label}`
+                    )
+              }
+              onBlur={() =>
+                onCommitTransaction?.(`调整${activeSwatch.label}${item.label}`)
               }
               className="studio-slider w-full"
             />

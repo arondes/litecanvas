@@ -7,6 +7,11 @@ import {
   hashEffectiveProfile,
   isProfileNeutral,
 } from './adjustments';
+import {
+  encodeRgbaToTiffBuffer,
+  injectJpegMetadata,
+  injectPngMetadata,
+} from './exportBinary';
 import type {
   BlendMode,
   ColorSpaceProfile,
@@ -106,7 +111,10 @@ function getProcessedImageCanvas(
         allPresets,
         layer.curves,
         layer.hsl,
-        layer.masks
+        layer.masks,
+        layer.geometry,
+        layer.retouchStrokes,
+        layer.filmLab
       );
 
   const profileHash = hashEffectiveProfile(profile);
@@ -463,73 +471,67 @@ export function renderFilterThumbnail(
 }
 
 /**
- * Encodes an uncompressed baseline 32-bit RGBA TIFF file Blob.
+ * Renders non-destructive Highlight (red) & Shadow (blue) clipping warning pixels
+ * onto a separate overlay canvas without touching cached image buffers or exports.
  */
-function encodeRgbaToTiffBlob(
-  rgba: Uint8ClampedArray,
-  width: number,
-  height: number,
-  dpi: number
-): Blob {
-  const pixelBytes = width * height * 4;
-  const ifdEntries = 12;
-  const headerSize = 8;
-  const ifdSize = 2 + ifdEntries * 12 + 4;
-  const extraSize = 8 + 16 + 16; // BitsPerSample (4*2=8) + XRes (8) + YRes (8) -> wait 8 + 8 + 8 = 24
-  const bitsOffset = headerSize + ifdSize;
-  const xResOffset = bitsOffset + 8;
-  const yResOffset = xResOffset + 8;
-  const dataOffset = headerSize + ifdSize + extraSize;
+export function renderClippingOverlay(
+  sourceCanvas: HTMLCanvasElement,
+  overlayCanvas: HTMLCanvasElement,
+  showHighlights: boolean,
+  showShadows: boolean
+): void {
+  const w = sourceCanvas.width;
+  const h = sourceCanvas.height;
+  if (w === 0 || h === 0) return;
 
-  const buf = new ArrayBuffer(dataOffset + pixelBytes);
-  const view = new DataView(buf);
-  const bytes = new Uint8Array(buf);
+  // Downsample overlay on large canvases for crisp 60fps interaction
+  const maxDim = 960;
+  const scale = Math.min(1, maxDim / Math.max(w, h));
+  const ow = Math.max(1, Math.round(w * scale));
+  const oh = Math.max(1, Math.round(h * scale));
 
-  // Little-endian TIFF header "II" + 42 + IFD0 offset
-  view.setUint16(0, 0x4949, false);
-  view.setUint16(2, 42, true);
-  view.setUint32(4, headerSize, true);
+  if (overlayCanvas.width !== ow) overlayCanvas.width = ow;
+  if (overlayCanvas.height !== oh) overlayCanvas.height = oh;
+  const octx = overlayCanvas.getContext('2d', { willReadFrequently: true });
+  if (!octx) return;
 
-  let pos = headerSize;
-  view.setUint16(pos, ifdEntries, true);
-  pos += 2;
+  octx.clearRect(0, 0, ow, oh);
+  if (!showHighlights && !showShadows) return;
 
-  const writeEntry = (tag: number, type: number, count: number, value: number) => {
-    view.setUint16(pos, tag, true);
-    view.setUint16(pos + 2, type, true);
-    view.setUint32(pos + 4, count, true);
-    view.setUint32(pos + 8, value, true);
-    pos += 12;
-  };
+  octx.drawImage(sourceCanvas, 0, 0, ow, oh);
+  const imgData = octx.getImageData(0, 0, ow, oh);
+  const data = imgData.data;
 
-  writeEntry(256, 4, 1, width); // ImageWidth
-  writeEntry(257, 4, 1, height); // ImageLength
-  writeEntry(258, 3, 4, bitsOffset); // BitsPerSample [8,8,8,8]
-  writeEntry(259, 3, 1, 1); // Compression = None
-  writeEntry(262, 3, 1, 2); // PhotometricInterpretation = RGB
-  writeEntry(273, 4, 1, dataOffset); // StripOffsets
-  writeEntry(277, 3, 1, 4); // SamplesPerPixel = 4
-  writeEntry(278, 4, 1, height); // RowsPerStrip
-  writeEntry(279, 4, 1, pixelBytes); // StripByteCounts
-  writeEntry(282, 5, 1, xResOffset); // XResolution
-  writeEntry(283, 5, 1, yResOffset); // YResolution
-  writeEntry(296, 3, 1, 2); // ResolutionUnit = Inch
-  view.setUint32(pos, 0, true); // Next IFD = 0
+  for (let i = 0; i < data.length; i += 4) {
+    const a = data[i + 3];
+    if (a < 16) {
+      data[i + 3] = 0;
+      continue;
+    }
+    const r = data[i];
+    const g = data[i + 1];
+    const b = data[i + 2];
 
-  // BitsPerSample: 8, 8, 8, 8
-  for (let i = 0; i < 4; i++) view.setUint16(bitsOffset + i * 2, 8, true);
-  // XResolution & YResolution rationals
-  view.setUint32(xResOffset, dpi, true);
-  view.setUint32(xResOffset + 4, 1, true);
-  view.setUint32(yResOffset, dpi, true);
-  view.setUint32(yResOffset + 4, 1, true);
-
-  bytes.set(rgba, dataOffset);
-  return new Blob([buf], { type: 'image/tiff' });
+    if (showHighlights && (r >= 252 || g >= 252 || b >= 252)) {
+      data[i] = 239;
+      data[i + 1] = 45;
+      data[i + 2] = 58;
+      data[i + 3] = 210;
+    } else if (showShadows && r <= 4 && g <= 4 && b <= 4) {
+      data[i] = 48;
+      data[i + 1] = 128;
+      data[i + 2] = 255;
+      data[i + 3] = 210;
+    } else {
+      data[i + 3] = 0;
+    }
+  }
+  octx.putImageData(imgData, 0, 0);
 }
 
 /**
- * Exports full-resolution composite image into Blob (PNG, JPEG, WebP, or TIFF).
+ * Exports full-resolution composite image into Blob (PNG, JPEG, WebP, or 8/16-bit TIFF)
+ * with independent DPI metadata, optional custom pixel dimensions, and ICC embedding.
  */
 export async function exportProjectToBlob(
   state: ProjectState,
@@ -539,12 +541,24 @@ export async function exportProjectToBlob(
     format: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/tiff';
     quality: number;
     scale: number;
+    targetWidth?: number;
+    targetHeight?: number;
+    dpi?: number;
+    bitDepth?: 8 | 16;
+    embedIcc?: boolean;
     colorSpace?: ColorSpaceProfile;
   }
 ): Promise<Blob> {
   const exportCanvas = document.createElement('canvas');
-  const outW = Math.max(1, Math.round(state.project.width * options.scale));
-  const outH = Math.max(1, Math.round(state.project.height * options.scale));
+  const outW = Math.max(
+    1,
+    Math.round(options.targetWidth ?? state.project.width * options.scale)
+  );
+  const outH = Math.max(
+    1,
+    Math.round(options.targetHeight ?? state.project.height * options.scale)
+  );
+  const exportDpi = Math.max(1, Math.round(options.dpi ?? state.project.dpi ?? 72));
 
   const baseCanvas = document.createElement('canvas');
   renderProjectToCanvas(baseCanvas, state, imageCache, {
@@ -573,10 +587,14 @@ export async function exportProjectToBlob(
 
   if (options.format === 'image/tiff') {
     const imgData = ectx.getImageData(0, 0, outW, outH);
-    return encodeRgbaToTiffBlob(imgData.data, outW, outH, state.project.dpi);
+    const buf = encodeRgbaToTiffBuffer(imgData.data, outW, outH, {
+      dpi: exportDpi,
+      bitDepth: options.bitDepth ?? 16,
+    });
+    return new Blob([buf], { type: 'image/tiff' });
   }
 
-  return new Promise<Blob>((resolve, reject) => {
+  const rawBlob = await new Promise<Blob>((resolve, reject) => {
     exportCanvas.toBlob(
       (blob) => {
         if (blob) resolve(blob);
@@ -586,4 +604,19 @@ export async function exportProjectToBlob(
       options.format === 'image/png' ? undefined : options.quality
     );
   });
+
+  const rawBytes = new Uint8Array(await rawBlob.arrayBuffer());
+  if (options.format === 'image/png') {
+    const patched = injectPngMetadata(rawBytes, {
+      dpi: exportDpi,
+      colorSpace: options.colorSpace,
+      embedIcc: options.embedIcc,
+    });
+    return new Blob([patched.buffer as ArrayBuffer], { type: 'image/png' });
+  }
+  if (options.format === 'image/jpeg') {
+    const patched = injectJpegMetadata(rawBytes, { dpi: exportDpi });
+    return new Blob([patched.buffer as ArrayBuffer], { type: 'image/jpeg' });
+  }
+  return rawBlob;
 }

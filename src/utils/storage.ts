@@ -1,11 +1,19 @@
-import type { FilterPreset, ProjectState, RecentFileEntry, SamplePhoto } from '../types/editor';
+import type {
+  FilmRecipe,
+  FilterPreset,
+  ProjectState,
+  RecentFileEntry,
+  SamplePhoto,
+  SerializedEditSnapshot,
+  SerializedHistoryState,
+} from '../types/editor';
 
 export const SAMPLE_PHOTOS: SamplePhoto[] = [
   {
     id: 'sample_fjord',
     title: '北欧峡湾日落',
     subtitle: '1920 × 1080 · 风景调色',
-    src: '/src/assets/images/sample_landscape_fjord_1796824162409.jpg',
+    src: './src/assets/images/sample_landscape_fjord_1796824162409.jpg',
     width: 1920,
     height: 1080,
     exif: {
@@ -31,7 +39,7 @@ export const SAMPLE_PHOTOS: SamplePhoto[] = [
     id: 'sample_portrait',
     title: '窗边自然人像',
     subtitle: '1080 × 1440 · 人像修图',
-    src: '/src/assets/images/sample_portrait_studio_1796824164191.jpg',
+    src: './src/assets/images/sample_portrait_studio_1796824164191.jpg',
     width: 1080,
     height: 1440,
     exif: {
@@ -57,7 +65,7 @@ export const SAMPLE_PHOTOS: SamplePhoto[] = [
     id: 'sample_coffee',
     title: '石材静物手冲',
     subtitle: '1200 × 1200 · 静物合成',
-    src: '/src/assets/images/sample_still_coffee_1796824162295.jpg',
+    src: './src/assets/images/sample_still_coffee_1796824162295.jpg',
     width: 1200,
     height: 1200,
     exif: {
@@ -84,8 +92,20 @@ export const SAMPLE_PHOTOS: SamplePhoto[] = [
 const DB_NAME = 'litecanvas_storage';
 const STORE_NAME = 'autosave';
 const AUTOSAVE_KEY = 'current_project';
+const AUTOSAVE_STAGING_KEY = 'current_project_staging';
 const CUSTOM_PRESETS_KEY = 'litecanvas_custom_presets_v1';
+const CUSTOM_FILM_RECIPES_KEY = 'litecanvas_film_recipes_v1';
 const RECENT_FILES_KEY = 'litecanvas_recent_files_v1';
+const MAX_HISTORY_KEY = 'litecanvas_max_history_v1';
+const SESSION_DIRTY_KEY = 'litecanvas_session_dirty_v1';
+
+export interface AutosaveBundle {
+  state: ProjectState;
+  history?: SerializedHistoryState;
+  snapshots?: SerializedEditSnapshot[];
+  savedAt?: number;
+  projectName?: string;
+}
 
 function openDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -105,12 +125,36 @@ function openDb(): Promise<IDBDatabase> {
   });
 }
 
-export async function saveAutosaveProject(state: ProjectState): Promise<void> {
+/**
+ * Atomic staged autosave: writes payload into staging slot first, then promotes to active key.
+ */
+export async function saveAutosaveProject(
+  state: ProjectState,
+  history?: SerializedHistoryState,
+  snapshots?: SerializedEditSnapshot[]
+): Promise<void> {
   try {
     const db = await openDb();
+    const payload: AutosaveBundle = {
+      state,
+      ...(history ? { history } : {}),
+      ...(snapshots && snapshots.length > 0 ? { snapshots } : {}),
+      savedAt: Date.now(),
+      projectName: state.project.name,
+    };
+    // Step 1: Write temporary staging entry
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).put(state, AUTOSAVE_KEY);
+      tx.objectStore(STORE_NAME).put(payload, AUTOSAVE_STAGING_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    // Step 2: Atomically replace active key and remove staging
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      store.put(payload, AUTOSAVE_KEY);
+      store.delete(AUTOSAVE_STAGING_KEY);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
@@ -120,19 +164,92 @@ export async function saveAutosaveProject(state: ProjectState): Promise<void> {
   }
 }
 
-export async function loadAutosaveProject(): Promise<ProjectState | null> {
+export async function loadAutosaveBundle(): Promise<AutosaveBundle | null> {
   try {
     const db = await openDb();
-    const res = await new Promise<ProjectState | null>((resolve, reject) => {
+    const res = await new Promise<unknown>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readonly');
       const req = tx.objectStore(STORE_NAME).get(AUTOSAVE_KEY);
-      req.onsuccess = () => resolve((req.result as ProjectState) ?? null);
+      req.onsuccess = () => resolve(req.result ?? null);
       req.onerror = () => reject(req.error);
     });
     db.close();
-    return res;
+    if (!res || typeof res !== 'object') return null;
+    if ('state' in res && (res as AutosaveBundle).state?.project) {
+      return res as AutosaveBundle;
+    }
+    if ('project' in res && 'layers' in res) {
+      return { state: res as ProjectState };
+    }
+    return null;
   } catch {
     return null;
+  }
+}
+
+export async function clearAutosaveBundle(): Promise<void> {
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      store.delete(AUTOSAVE_KEY);
+      store.delete(AUTOSAVE_STAGING_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {
+    // Silent fallback
+  }
+}
+
+export function markSessionActive(dirty: boolean): void {
+  try {
+    localStorage.setItem(
+      SESSION_DIRTY_KEY,
+      JSON.stringify({ dirty, updatedAt: Date.now() })
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearSessionActiveFlag(): void {
+  try {
+    localStorage.removeItem(SESSION_DIRTY_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export function wasPreviousSessionUnclean(): boolean {
+  try {
+    const raw = localStorage.getItem(SESSION_DIRTY_KEY);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as { dirty?: boolean };
+    return Boolean(parsed?.dirty);
+  } catch {
+    return false;
+  }
+}
+
+export function loadMaxHistorySetting(fallback = 50): number {
+  try {
+    const raw = localStorage.getItem(MAX_HISTORY_KEY);
+    if (!raw) return fallback;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed >= 10 && parsed <= 200 ? parsed : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export function saveMaxHistorySetting(limit: number): void {
+  try {
+    localStorage.setItem(MAX_HISTORY_KEY, String(limit));
+  } catch {
+    // ignore storage errors
   }
 }
 
@@ -150,6 +267,25 @@ export function loadCustomPresets(): FilterPreset[] {
 export function saveCustomPresets(presets: FilterPreset[]): void {
   try {
     localStorage.setItem(CUSTOM_PRESETS_KEY, JSON.stringify(presets));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function loadCustomFilmRecipes(): FilmRecipe[] {
+  try {
+    const raw = localStorage.getItem(CUSTOM_FILM_RECIPES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveCustomFilmRecipes(recipes: FilmRecipe[]): void {
+  try {
+    localStorage.setItem(CUSTOM_FILM_RECIPES_KEY, JSON.stringify(recipes));
   } catch {
     // ignore storage errors
   }

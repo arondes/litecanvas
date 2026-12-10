@@ -6,6 +6,8 @@ import {
   DEFAULT_HSL,
   DEFAULT_MASK_ADJUSTMENTS,
 } from './adjustments';
+import { cloneGeometry } from './geometryAndRetouch';
+import { cloneFilmLabConfig, createDefaultFilmLabConfig } from './filmEngine';
 import type {
   AssetRecord,
   CanvasBackground,
@@ -20,6 +22,7 @@ import type {
   ProjectState,
   ShapeKind,
   ShapeLayer,
+  StackDocumentMetadata,
   TextLayer,
 } from '../types/editor';
 
@@ -28,7 +31,14 @@ export function createId(prefix: string): string {
 }
 
 export function cloneProjectState(state: ProjectState): ProjectState {
-  return JSON.parse(JSON.stringify(state)) as ProjectState;
+  return {
+    project: { ...state.project },
+    layers: JSON.parse(JSON.stringify(state.layers)) as Layer[],
+    assets: state.assets,
+    ...(state.stackDocument
+      ? { stackDocument: JSON.parse(JSON.stringify(state.stackDocument)) as StackDocumentMetadata }
+      : {}),
+  };
 }
 
 export function createBlankProject(options: {
@@ -96,7 +106,11 @@ export function createProjectFromImage(asset: {
     curves: JSON.parse(JSON.stringify(DEFAULT_CURVES)),
     hsl: JSON.parse(JSON.stringify(DEFAULT_HSL)),
     masks: [],
+    geometry: cloneGeometry(),
+    retouchStrokes: [],
+    rating: 0,
     filter: { presetId: null, intensity: 100 },
+    filmLab: createDefaultFilmLabConfig(),
   };
 
   const state: ProjectState = {
@@ -125,13 +139,16 @@ export function addImageLayerToProject(
   const assetId = createId('asset');
   const layerId = createId('layer');
 
-  next.assets[assetId] = {
-    id: assetId,
-    name: asset.name,
-    src: asset.src,
-    naturalWidth: asset.width,
-    naturalHeight: asset.height,
-    exif: asset.exif,
+  next.assets = {
+    ...state.assets,
+    [assetId]: {
+      id: assetId,
+      name: asset.name,
+      src: asset.src,
+      naturalWidth: asset.width,
+      naturalHeight: asset.height,
+      exif: asset.exif,
+    },
   };
 
   const fitRatio = Math.min(
@@ -164,7 +181,11 @@ export function addImageLayerToProject(
     curves: JSON.parse(JSON.stringify(DEFAULT_CURVES)),
     hsl: JSON.parse(JSON.stringify(DEFAULT_HSL)),
     masks: [],
+    geometry: cloneGeometry(),
+    retouchStrokes: [],
+    rating: 0,
     filter: { presetId: null, intensity: 100 },
+    filmLab: createDefaultFilmLabConfig(),
   };
 
   next.layers.push(layer);
@@ -373,7 +394,9 @@ export function extractEditParams(layer: ImageLayer): CopiedEditParams {
     adjustments: { ...layer.adjustments },
     curves: layer.curves ? JSON.parse(JSON.stringify(layer.curves)) : undefined,
     hsl: layer.hsl ? JSON.parse(JSON.stringify(layer.hsl)) : undefined,
+    geometry: cloneGeometry(layer.geometry),
     filter: { ...layer.filter },
+    filmLab: layer.filmLab ? cloneFilmLabConfig(layer.filmLab) : createDefaultFilmLabConfig(),
   };
 }
 
@@ -390,7 +413,11 @@ export function applyEditParamsToLayer(
     hsl: params.hsl
       ? JSON.parse(JSON.stringify(params.hsl))
       : JSON.parse(JSON.stringify(DEFAULT_HSL)),
+    geometry: cloneGeometry(params.geometry),
     filter: { ...params.filter },
+    filmLab: params.filmLab
+      ? cloneFilmLabConfig(params.filmLab)
+      : createDefaultFilmLabConfig(),
   };
 }
 
@@ -604,24 +631,31 @@ export function deleteLayer(state: ProjectState, layerId: string): ProjectState 
   return next;
 }
 
+import { cloneEditState, computeEditDeltaSummary } from './historyManager';
+
 export interface HistoryStack {
   entries: HistoryEntry[];
   index: number;
 }
 
-export const MAX_HISTORY_LENGTH = 40;
+export const MAX_HISTORY_LENGTH = 50;
 
 export function createInitialHistory(
   initialState: ProjectState,
   label = '打开照片'
 ): HistoryStack {
+  const snap = cloneEditState(initialState);
   return {
     entries: [
       {
         id: createId('hist'),
+        historyId: 1,
+        actionType: 'open_image',
         label,
         timestamp: Date.now(),
-        snapshot: cloneProjectState(initialState),
+        beforeState: snap,
+        afterState: snap,
+        snapshot: snap,
       },
     ],
     index: 0,
@@ -634,11 +668,21 @@ export function pushHistoryEntry(
   label: string
 ): HistoryStack {
   const sliced = history.entries.slice(0, history.index + 1);
+  const prev = sliced[sliced.length - 1];
+  const beforeState = prev ? prev.afterState : cloneEditState(snapshot);
+  const afterState = cloneEditState(snapshot);
+  const nextHistoryId =
+    sliced.reduce((maxId, e) => Math.max(maxId, e.historyId || 0), 0) + 1;
   const entry: HistoryEntry = {
     id: createId('hist'),
+    historyId: nextHistoryId,
+    actionType: 'generic',
     label,
     timestamp: Date.now(),
-    snapshot: cloneProjectState(snapshot),
+    beforeState,
+    afterState,
+    snapshot: afterState,
+    deltaSummary: computeEditDeltaSummary(beforeState, afterState, 'generic'),
   };
   const nextEntries = [...sliced, entry];
   if (nextEntries.length > MAX_HISTORY_LENGTH) {
@@ -648,4 +692,208 @@ export function pushHistoryEntry(
     entries: nextEntries,
     index: nextEntries.length - 1,
   };
+}
+
+export function createStackProject(options: {
+  title: string;
+  sourceAssets: AssetRecord[];
+  resultAsset: {
+    name: string;
+    src: string;
+    width: number;
+    height: number;
+    exif?: ExifMetadata;
+  };
+  stackMetadata: Omit<
+    StackDocumentMetadata,
+    'targetLayerId' | 'resultAssetId' | 'createdAt' | 'updatedAt'
+  >;
+}): { state: ProjectState; layerId: string; resultAssetId: string } {
+  const resultAssetId = createId('stack_res');
+  const layerId = createId('layer');
+  const now = Date.now();
+
+  const assetsMap: Record<string, AssetRecord> = {};
+  for (const srcAsset of options.sourceAssets) {
+    assetsMap[srcAsset.id] = srcAsset;
+  }
+  assetsMap[resultAssetId] = {
+    id: resultAssetId,
+    name: options.resultAsset.name,
+    src: options.resultAsset.src,
+    naturalWidth: options.resultAsset.width,
+    naturalHeight: options.resultAsset.height,
+    exif: options.resultAsset.exif,
+  };
+
+  const layer: ImageLayer = {
+    id: layerId,
+    type: 'image',
+    name: options.title,
+    visible: true,
+    locked: false,
+    opacity: 1,
+    blendMode: 'normal',
+    assetId: resultAssetId,
+    transform: {
+      x: options.resultAsset.width / 2,
+      y: options.resultAsset.height / 2,
+      width: options.resultAsset.width,
+      height: options.resultAsset.height,
+      scaleX: 1,
+      scaleY: 1,
+      rotation: 0,
+      flipH: false,
+      flipV: false,
+    },
+    adjustments: { ...DEFAULT_ADJUSTMENTS },
+    curves: JSON.parse(JSON.stringify(DEFAULT_CURVES)),
+    hsl: JSON.parse(JSON.stringify(DEFAULT_HSL)),
+    masks: [],
+    geometry: cloneGeometry(),
+    retouchStrokes: [],
+    rating: 0,
+    filter: { presetId: null, intensity: 100 },
+    filmLab: createDefaultFilmLabConfig(),
+  };
+
+  const stackDocument: StackDocumentMetadata = {
+    ...JSON.parse(JSON.stringify(options.stackMetadata)),
+    targetLayerId: layerId,
+    resultAssetId,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const state: ProjectState = {
+    project: {
+      version: '1.1',
+      id: createId('proj'),
+      name: options.title,
+      width: options.resultAsset.width,
+      height: options.resultAsset.height,
+      dpi: 72,
+      background: 'transparent',
+      updatedAt: now,
+    },
+    layers: [layer],
+    assets: assetsMap,
+    stackDocument,
+  };
+
+  return { state, layerId, resultAssetId };
+}
+
+export function updateStackProject(
+  state: ProjectState,
+  options: {
+    title?: string;
+    additionalAssets?: AssetRecord[];
+    resultAsset: {
+      name: string;
+      src: string;
+      width: number;
+      height: number;
+      exif?: ExifMetadata;
+    };
+    stackMetadata: Omit<
+      StackDocumentMetadata,
+      'targetLayerId' | 'resultAssetId' | 'createdAt' | 'updatedAt'
+    >;
+  }
+): { state: ProjectState; layerId: string; resultAssetId: string } {
+  const next = cloneProjectState(state);
+  const now = Date.now();
+  const resultAssetId = createId('stack_res');
+
+  const mergedAssets: Record<string, AssetRecord> = { ...state.assets };
+  if (options.additionalAssets) {
+    for (const a of options.additionalAssets) {
+      mergedAssets[a.id] = a;
+    }
+  }
+  mergedAssets[resultAssetId] = {
+    id: resultAssetId,
+    name: options.resultAsset.name,
+    src: options.resultAsset.src,
+    naturalWidth: options.resultAsset.width,
+    naturalHeight: options.resultAsset.height,
+    exif: options.resultAsset.exif,
+  };
+  next.assets = mergedAssets;
+
+  const targetId =
+    next.stackDocument?.targetLayerId ??
+    next.layers.find((l) => l.type === 'image')?.id ??
+    createId('layer');
+
+  let foundLayer = false;
+  next.layers = next.layers.map((layer) => {
+    if (layer.id === targetId && layer.type === 'image') {
+      foundLayer = true;
+      return {
+        ...layer,
+        assetId: resultAssetId,
+        name: options.title || layer.name,
+        transform: {
+          ...layer.transform,
+          x: options.resultAsset.width / 2,
+          y: options.resultAsset.height / 2,
+          width: options.resultAsset.width,
+          height: options.resultAsset.height,
+        },
+      };
+    }
+    return layer;
+  });
+
+  if (!foundLayer) {
+    next.layers.unshift({
+      id: targetId,
+      type: 'image',
+      name: options.title || '堆栈合成结果',
+      visible: true,
+      locked: false,
+      opacity: 1,
+      blendMode: 'normal',
+      assetId: resultAssetId,
+      transform: {
+        x: options.resultAsset.width / 2,
+        y: options.resultAsset.height / 2,
+        width: options.resultAsset.width,
+        height: options.resultAsset.height,
+        scaleX: 1,
+        scaleY: 1,
+        rotation: 0,
+        flipH: false,
+        flipV: false,
+      },
+      adjustments: { ...DEFAULT_ADJUSTMENTS },
+      curves: JSON.parse(JSON.stringify(DEFAULT_CURVES)),
+      hsl: JSON.parse(JSON.stringify(DEFAULT_HSL)),
+      masks: [],
+      geometry: cloneGeometry(),
+      retouchStrokes: [],
+      rating: 0,
+      filter: { presetId: null, intensity: 100 },
+      filmLab: createDefaultFilmLabConfig(),
+    });
+  }
+
+  if (options.title) {
+    next.project.name = options.title;
+  }
+  next.project.width = options.resultAsset.width;
+  next.project.height = options.resultAsset.height;
+  next.project.updatedAt = now;
+
+  next.stackDocument = {
+    ...JSON.parse(JSON.stringify(options.stackMetadata)),
+    targetLayerId: targetId,
+    resultAssetId,
+    createdAt: next.stackDocument?.createdAt ?? now,
+    updatedAt: now,
+  };
+
+  return { state: next, layerId: targetId, resultAssetId };
 }

@@ -10,15 +10,18 @@ import {
   ImagePlus,
   Lock,
   Shapes,
+  SlidersHorizontal,
   Trash2,
   Type,
   Unlock,
 } from 'lucide-react';
 import type {
   BlendMode,
+  HistoryActionType,
   Layer,
   ShapeKind,
   ShapeLayer,
+  StackDocumentMetadata,
   TextLayer,
 } from '../types/editor';
 
@@ -26,6 +29,8 @@ interface LayersTabProps {
   layers: Layer[];
   selectedLayerId: string | null;
   onSelectLayer: (id: string) => void;
+  onBeginTransaction: (actionType: HistoryActionType, description: string) => void;
+  onCommitTransaction: (description?: string, actionType?: HistoryActionType) => void;
   onUpdateLayer: (id: string, patch: Partial<Layer>, commitLabel?: string) => void;
   onReorderLayer: (id: string, dir: 'up' | 'down') => void;
   onDuplicateLayer: (id: string) => void;
@@ -33,6 +38,8 @@ interface LayersTabProps {
   onImportImageLayer: () => void;
   onAddTextLayer: () => void;
   onAddShapeLayer: (kind: ShapeKind) => void;
+  stackDocument?: StackDocumentMetadata;
+  onReopenStackStudio?: () => void;
 }
 
 const BLEND_MODES: Array<{ value: BlendMode; label: string }> = [
@@ -52,6 +59,8 @@ export const LayersTab: React.FC<LayersTabProps> = ({
   layers,
   selectedLayerId,
   onSelectLayer,
+  onBeginTransaction,
+  onCommitTransaction,
   onUpdateLayer,
   onReorderLayer,
   onDuplicateLayer,
@@ -59,6 +68,8 @@ export const LayersTab: React.FC<LayersTabProps> = ({
   onImportImageLayer,
   onAddTextLayer,
   onAddShapeLayer,
+  stackDocument,
+  onReopenStackStudio,
 }) => {
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
@@ -120,6 +131,42 @@ export const LayersTab: React.FC<LayersTabProps> = ({
         </button>
       </div>
 
+      {/* Non-destructive Stack Studio Engineering Card */}
+      {stackDocument && (
+        <div className="mx-3 mt-2.5 p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 space-y-2 shrink-0">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold text-emerald-200">
+              堆栈合成工程 ·{' '}
+              {stackDocument.mode === 'focus'
+                ? '景深合成'
+                : stackDocument.mode === 'hdr'
+                  ? 'HDR 曝光融合'
+                  : stackDocument.mode === 'denoise'
+                    ? '降噪堆栈'
+                    : '像素叠加'}
+            </span>
+            <span className="text-[10px] font-mono-tabular text-emerald-300/90">
+              {stackDocument.sourceFrames.filter((f) => f.included).length}/
+              {stackDocument.sourceFrames.length} 帧
+            </span>
+          </div>
+          <div className="text-[10px] text-[#B5C4BC] font-mono-tabular">
+            裁切输出 {stackDocument.cropRect.width}×{stackDocument.cropRect.height} ·{' '}
+            {stackDocument.detector.toUpperCase()} 对齐
+          </div>
+          {onReopenStackStudio && (
+            <button
+              type="button"
+              onClick={onReopenStackStudio}
+              className="w-full py-1.5 px-2.5 rounded bg-emerald-600 hover:bg-emerald-500 text-[11px] font-medium text-white flex items-center justify-center gap-1.5 transition-colors"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              <span>在 Stack Studio 中重新调整</span>
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Selected Layer Blend & Opacity & Contextual Properties */}
       {selectedLayer && (
         <div className="px-3.5 py-2.5 border-b border-white/[0.08] space-y-2.5 bg-[#191B21] shrink-0 max-h-[48%] overflow-y-auto studio-scroll">
@@ -163,17 +210,20 @@ export const LayersTab: React.FC<LayersTabProps> = ({
                 min={0}
                 max={100}
                 value={Math.round(selectedLayer.opacity * 100)}
-                onChange={(e) =>
+                onPointerDown={() =>
+                  onBeginTransaction('layer_update', '调整图层透明度')
+                }
+                onChange={(e) => {
+                  onBeginTransaction('layer_update', '调整图层透明度');
                   onUpdateLayer(selectedLayer.id, {
                     opacity: Number(e.target.value) / 100,
-                  })
-                }
+                  });
+                }}
                 onPointerUp={() =>
-                  onUpdateLayer(
-                    selectedLayer.id,
-                    { opacity: selectedLayer.opacity },
-                    '调整图层透明度'
-                  )
+                  onCommitTransaction('调整图层透明度', 'layer_update')
+                }
+                onBlur={() =>
+                  onCommitTransaction('调整图层透明度', 'layer_update')
                 }
                 className="studio-slider w-full mt-2"
               />
@@ -193,20 +243,23 @@ export const LayersTab: React.FC<LayersTabProps> = ({
                 max={180}
                 step={1}
                 value={Math.round(selectedLayer.transform.rotation)}
-                onChange={(e) =>
+                onPointerDown={() =>
+                  onBeginTransaction('layer_transform', '旋转图层')
+                }
+                onChange={(e) => {
+                  onBeginTransaction('layer_transform', '旋转图层');
                   onUpdateLayer(selectedLayer.id, {
                     transform: {
                       ...selectedLayer.transform,
                       rotation: Number(e.target.value),
                     },
-                  })
-                }
+                  });
+                }}
                 onPointerUp={() =>
-                  onUpdateLayer(
-                    selectedLayer.id,
-                    { transform: selectedLayer.transform },
-                    '旋转图层'
-                  )
+                  onCommitTransaction('旋转图层', 'layer_transform')
+                }
+                onBlur={() =>
+                  onCommitTransaction('旋转图层', 'layer_transform')
                 }
                 className="studio-slider flex-1"
               />
@@ -220,6 +273,8 @@ export const LayersTab: React.FC<LayersTabProps> = ({
           {selectedLayer.type === 'text' && (
             <TextPropertiesEditor
               layer={selectedLayer}
+              onBeginTransaction={onBeginTransaction}
+              onCommitTransaction={onCommitTransaction}
               onUpdate={(patch, label) =>
                 onUpdateLayer(selectedLayer.id, patch, label)
               }
@@ -397,8 +452,10 @@ export const LayersTab: React.FC<LayersTabProps> = ({
 
 const TextPropertiesEditor: React.FC<{
   layer: TextLayer;
+  onBeginTransaction: (actionType: HistoryActionType, description: string) => void;
+  onCommitTransaction: (description?: string, actionType?: HistoryActionType) => void;
   onUpdate: (patch: Partial<TextLayer>, commitLabel?: string) => void;
-}> = ({ layer, onUpdate }) => {
+}> = ({ layer, onBeginTransaction, onCommitTransaction, onUpdate }) => {
   return (
     <div className="pt-2 border-t border-white/[0.08] space-y-2">
       <div className="space-y-1">
@@ -409,13 +466,15 @@ const TextPropertiesEditor: React.FC<{
           id="text-content-input"
           rows={2}
           value={layer.text}
-          onChange={(e) =>
+          onFocus={() => onBeginTransaction('layer_update', '编辑文字内容')}
+          onChange={(e) => {
+            onBeginTransaction('layer_update', '编辑文字内容');
             onUpdate({
               text: e.target.value,
               name: `文字 · ${e.target.value.slice(0, 10) || '空'}`,
-            })
-          }
-          onBlur={() => onUpdate({ text: layer.text }, '编辑文字内容')}
+            });
+          }}
+          onBlur={() => onCommitTransaction('编辑文字内容', 'layer_update')}
           className="w-full bg-[#121418] border border-white/[0.1] rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-blue-500 resize-none"
         />
       </div>
@@ -537,10 +596,13 @@ const TextPropertiesEditor: React.FC<{
             min={-4}
             max={32}
             value={layer.letterSpacing}
-            onChange={(e) => onUpdate({ letterSpacing: Number(e.target.value) })}
-            onPointerUp={() =>
-              onUpdate({ letterSpacing: layer.letterSpacing }, '调整字间距')
-            }
+            onPointerDown={() => onBeginTransaction('layer_update', '调整字间距')}
+            onChange={(e) => {
+              onBeginTransaction('layer_update', '调整字间距');
+              onUpdate({ letterSpacing: Number(e.target.value) });
+            }}
+            onPointerUp={() => onCommitTransaction('调整字间距', 'layer_update')}
+            onBlur={() => onCommitTransaction('调整字间距', 'layer_update')}
             className="studio-slider w-full"
           />
         </div>
@@ -555,10 +617,13 @@ const TextPropertiesEditor: React.FC<{
             max={2.5}
             step={0.05}
             value={layer.lineHeight}
-            onChange={(e) => onUpdate({ lineHeight: Number(e.target.value) })}
-            onPointerUp={() =>
-              onUpdate({ lineHeight: layer.lineHeight }, '调整行间距')
-            }
+            onPointerDown={() => onBeginTransaction('layer_update', '调整行间距')}
+            onChange={(e) => {
+              onBeginTransaction('layer_update', '调整行间距');
+              onUpdate({ lineHeight: Number(e.target.value) });
+            }}
+            onPointerUp={() => onCommitTransaction('调整行间距', 'layer_update')}
+            onBlur={() => onCommitTransaction('调整行间距', 'layer_update')}
             className="studio-slider w-full"
           />
         </div>

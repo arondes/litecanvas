@@ -3,6 +3,10 @@ import type { HistogramData } from '../engine/adjustments';
 
 interface HistogramPanelProps {
   histogram: HistogramData | null;
+  showHighlightWarning: boolean;
+  showShadowWarning: boolean;
+  onToggleHighlightWarning: () => void;
+  onToggleShadowWarning: () => void;
 }
 
 function buildChannelPath(
@@ -29,40 +33,74 @@ function buildChannelPath(
   return d;
 }
 
-export const HistogramPanel: React.FC<HistogramPanelProps> = ({ histogram }) => {
+export const HistogramPanel: React.FC<HistogramPanelProps> = ({
+  histogram,
+  showHighlightWarning,
+  showShadowWarning,
+  onToggleHighlightWarning,
+  onToggleShadowWarning,
+}) => {
   const paths = useMemo(() => {
     if (!histogram) return null;
     const w = 280;
     const h = 68;
+    const shadowPct = ((histogram.shadowRatio ?? 0) * 100).toFixed(1);
+    const highlightPct = ((histogram.highlightRatio ?? 0) * 100).toFixed(1);
     return {
       luma: buildChannelPath(histogram.luma, histogram.maxCount, w, h),
       r: buildChannelPath(histogram.r, histogram.maxCount, w, h),
       g: buildChannelPath(histogram.g, histogram.maxCount, w, h),
       b: buildChannelPath(histogram.b, histogram.maxCount, w, h),
-      shadowClip: histogram.luma[0] > histogram.maxCount * 0.65,
-      highlightClip: histogram.luma[255] > histogram.maxCount * 0.65,
+      shadowClip:
+        (histogram.shadowRatio ?? 0) > 0.002 ||
+        histogram.luma[0] > histogram.maxCount * 0.65,
+      highlightClip:
+        (histogram.highlightRatio ?? 0) > 0.002 ||
+        histogram.luma[255] > histogram.maxCount * 0.65,
+      shadowPct,
+      highlightPct,
     };
   }, [histogram]);
 
   return (
     <div className="px-3 py-2 bg-[#14161A] border-b border-white/[0.08] shrink-0">
-      <div className="flex items-center justify-between mb-1">
-        <span className="text-[11px] font-medium text-[#9BA3B0]">
+      <div className="flex items-center justify-between mb-1.5 gap-2">
+        <span className="text-[11px] font-medium text-[#9BA3B0] whitespace-nowrap">
           RGB / 亮度直方图
         </span>
-        <div className="flex items-center gap-2 text-[10px] font-mono-tabular">
-          <span
-            title="暗部溢出指示"
-            className={paths?.shadowClip ? 'text-blue-400' : 'text-[#555D6B]'}
+        <div className="flex items-center gap-1 text-[10px] font-mono-tabular shrink-0">
+          <button
+            type="button"
+            onClick={onToggleShadowWarning}
+            aria-pressed={showShadowWarning}
+            aria-label="切换阴影死黑警告"
+            title={`点击开启/关闭阴影死黑警告覆盖（当前死黑占比 ${paths?.shadowPct ?? '0.0'}%）`}
+            className={`px-1.5 py-0.5 rounded border transition-colors whitespace-nowrap ${
+              showShadowWarning
+                ? 'bg-blue-600/30 border-blue-400 text-blue-200 font-semibold'
+                : paths?.shadowClip
+                  ? 'bg-blue-950/40 border-blue-500/40 text-blue-400 hover:bg-blue-900/50'
+                  : 'bg-[#191C22] border-white/[0.08] text-[#7D8594] hover:text-white'
+            }`}
           >
             暗部{paths?.shadowClip ? '!' : ''}
-          </span>
-          <span
-            title="高光溢出指示"
-            className={paths?.highlightClip ? 'text-red-400' : 'text-[#555D6B]'}
+          </button>
+          <button
+            type="button"
+            onClick={onToggleHighlightWarning}
+            aria-pressed={showHighlightWarning}
+            aria-label="切换高光溢出警告"
+            title={`点击开启/关闭高光溢出警告覆盖（当前高光溢出占比 ${paths?.highlightPct ?? '0.0'}%）`}
+            className={`px-1.5 py-0.5 rounded border transition-colors whitespace-nowrap ${
+              showHighlightWarning
+                ? 'bg-red-600/30 border-red-400 text-red-200 font-semibold'
+                : paths?.highlightClip
+                  ? 'bg-red-950/40 border-red-500/40 text-red-400 hover:bg-red-900/50'
+                  : 'bg-[#191C22] border-white/[0.08] text-[#7D8594] hover:text-white'
+            }`}
           >
             高光{paths?.highlightClip ? '!' : ''}
-          </span>
+          </button>
         </div>
       </div>
 

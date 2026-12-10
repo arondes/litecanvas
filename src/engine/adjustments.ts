@@ -1,16 +1,36 @@
+import {
+  applyGeometryAndLensToPixels,
+  applyRetouchStrokesToPixels,
+  cloneGeometry,
+  computeClippingStats,
+  DEFAULT_GEOMETRY,
+  isGeometryNeutral,
+} from './geometryAndRetouch';
+import {
+  applyFilmLabToPixels,
+  cloneFilmLabConfig,
+  DEFAULT_FILM_LAB_CONFIG,
+  hashFilmLabConfig,
+  isFilmLabNeutral,
+} from './filmEngine';
 import type {
   Adjustments,
   CropAspectRatio,
   CropRect,
   CurvePoint,
+  FilmLabConfig,
   FilterConfig,
   FilterPreset,
+  GeometryConfig,
   HslAdjustments,
   HslColorKey,
   Layer,
   LocalMask,
   LocalMaskAdjustments,
   ProjectState,
+  RetouchStroke,
+  SerializedEditSnapshot,
+  SerializedHistoryState,
   ToneCurves,
 } from '../types/editor';
 
@@ -524,11 +544,14 @@ export interface EffectiveImageProfile {
   curves: ToneCurves;
   hsl: HslAdjustments;
   masks: LocalMask[];
+  geometry: GeometryConfig;
+  retouchStrokes: RetouchStroke[];
   grayscale: number;
   sepia: number;
   grain: number;
   soften: number;
   vignette: number;
+  filmLab: FilmLabConfig;
 }
 
 export function composeEffectiveProfile(
@@ -537,7 +560,10 @@ export function composeEffectiveProfile(
   allPresets: FilterPreset[] = BUILTIN_FILTER_PRESETS,
   curves?: ToneCurves,
   hsl?: HslAdjustments,
-  masks?: LocalMask[]
+  masks?: LocalMask[],
+  geometry?: GeometryConfig,
+  retouchStrokes?: RetouchStroke[],
+  filmLab?: FilmLabConfig
 ): EffectiveImageProfile {
   const result: Adjustments = { ...DEFAULT_ADJUSTMENTS, ...base };
   let grayscale = 0;
@@ -575,11 +601,14 @@ export function composeEffectiveProfile(
     curves: curves ?? DEFAULT_CURVES,
     hsl: hsl ?? DEFAULT_HSL,
     masks: masks ?? [],
+    geometry: cloneGeometry(geometry),
+    retouchStrokes: retouchStrokes ?? [],
     grayscale,
     sepia,
     grain,
     soften,
     vignette,
+    filmLab: filmLab ? cloneFilmLabConfig(filmLab) : cloneFilmLabConfig(DEFAULT_FILM_LAB_CONFIG),
   };
 }
 
@@ -615,7 +644,10 @@ export function isProfileNeutral(profile: EffectiveImageProfile): boolean {
     profile.vignette === 0 &&
     curvesNeutral &&
     !hasActiveHsl(profile.hsl) &&
-    masksNeutral
+    masksNeutral &&
+    isGeometryNeutral(profile.geometry) &&
+    profile.retouchStrokes.length === 0 &&
+    isFilmLabNeutral(profile.filmLab)
   );
 }
 
@@ -647,6 +679,9 @@ export function hashEffectiveProfile(profile: EffectiveImageProfile): string {
     profile.curves,
     profile.hsl,
     profile.masks,
+    profile.geometry,
+    profile.retouchStrokes,
+    hashFilmLabConfig(profile.filmLab),
   ]);
 }
 
@@ -752,9 +787,23 @@ export function applyProfileToPixels(
   const adj = profile.adjustments;
   let workingSrc = src;
 
+  // Stage 0A: Non-destructive Geometry & Lens Correction
+  if (!isGeometryNeutral(profile.geometry) && width > 2 && height > 2) {
+    const geomBuf = new Uint8ClampedArray(workingSrc.length);
+    applyGeometryAndLensToPixels(workingSrc, geomBuf, width, height, profile.geometry);
+    workingSrc = geomBuf;
+  }
+
+  // Stage 0B: Non-destructive Retouching Strokes (Heal / Clone / Blur / Sharpen)
+  if (profile.retouchStrokes.length > 0 && width > 4 && height > 4) {
+    const retouched = workingSrc === src ? new Uint8ClampedArray(workingSrc) : workingSrc;
+    applyRetouchStrokesToPixels(retouched, width, height, profile.retouchStrokes);
+    workingSrc = retouched;
+  }
+
   // Stage 1: Denoise (Color NR + Luma NR) before tone curve & sharpening
   if ((adj.denoiseColor > 0 || adj.denoiseLuma > 0) && width > 2 && height > 2) {
-    const denoised = new Uint8ClampedArray(src);
+    const denoised = new Uint8ClampedArray(workingSrc);
     const rowStride = width * 4;
     const lumaMix = clamp(adj.denoiseLuma / 100, 0, 0.85);
     const colorMix = clamp(adj.denoiseColor / 100, 0, 0.9);
@@ -762,17 +811,17 @@ export function applyProfileToPixels(
     for (let y = 1; y < height - 1; y++) {
       for (let x = 1; x < width - 1; x++) {
         const idx = y * rowStride + x * 4;
-        if (src[idx + 3] === 0) continue;
-        const r0 = src[idx];
-        const g0 = src[idx + 1];
-        const b0 = src[idx + 2];
+        if (workingSrc[idx + 3] === 0) continue;
+        const r0 = workingSrc[idx];
+        const g0 = workingSrc[idx + 1];
+        const b0 = workingSrc[idx + 2];
 
         const rAvg =
-          (src[idx - 4] + src[idx + 4] + src[idx - rowStride] + src[idx + rowStride]) * 0.25;
+          (workingSrc[idx - 4] + workingSrc[idx + 4] + workingSrc[idx - rowStride] + workingSrc[idx + rowStride]) * 0.25;
         const gAvg =
-          (src[idx - 3] + src[idx + 5] + src[idx - rowStride + 1] + src[idx + rowStride + 1]) * 0.25;
+          (workingSrc[idx - 3] + workingSrc[idx + 5] + workingSrc[idx - rowStride + 1] + workingSrc[idx + rowStride + 1]) * 0.25;
         const bAvg =
-          (src[idx - 2] + src[idx + 6] + src[idx - rowStride + 2] + src[idx + rowStride + 2]) * 0.25;
+          (workingSrc[idx - 2] + workingSrc[idx + 6] + workingSrc[idx - rowStride + 2] + workingSrc[idx + rowStride + 2]) * 0.25;
 
         const y0 = 0.299 * r0 + 0.587 * g0 + 0.114 * b0;
         const yAvg = 0.299 * rAvg + 0.587 * gAvg + 0.114 * bAvg;
@@ -1021,6 +1070,11 @@ export function applyProfileToPixels(
       }
     }
   }
+
+  // Stage 7: Non-destructive Film Lab (Simulation Color + Effects + Grain + Scratches & Dust)
+  if (!isFilmLabNeutral(profile.filmLab)) {
+    applyFilmLabToPixels(dst, width, height, profile.filmLab);
+  }
 }
 
 export interface HistogramData {
@@ -1029,6 +1083,8 @@ export interface HistogramData {
   b: Uint32Array;
   luma: Uint32Array;
   maxCount: number;
+  highlightRatio: number;
+  shadowRatio: number;
 }
 
 export function computeHistogram(rgba: Uint8ClampedArray): HistogramData {
@@ -1063,7 +1119,16 @@ export function computeHistogram(rgba: Uint8ClampedArray): HistogramData {
     if (luma[i] > maxCount) maxCount = luma[i];
   }
 
-  return { r, g, b, luma, maxCount };
+  const clip = computeClippingStats(rgba);
+  return {
+    r,
+    g,
+    b,
+    luma,
+    maxCount,
+    highlightRatio: clip.highlightRatio,
+    shadowRatio: clip.shadowRatio,
+  };
 }
 
 export function getAspectRatioNumeric(
@@ -1193,12 +1258,33 @@ export function hitTestLayers(
   return null;
 }
 
-export function serializeProjectToLcp(state: ProjectState): string {
-  return JSON.stringify(state, null, 2);
+export function serializeProjectToLcp(
+  state: ProjectState,
+  history?: SerializedHistoryState,
+  snapshots?: SerializedEditSnapshot[]
+): string {
+  const payload: ProjectState & {
+    history?: SerializedHistoryState;
+    snapshots?: SerializedEditSnapshot[];
+  } = { ...state };
+  if (history) payload.history = history;
+  if (snapshots && snapshots.length > 0) payload.snapshots = snapshots;
+  return JSON.stringify(payload, null, 2);
 }
 
 export function parseProjectFromLcp(raw: string): ProjectState {
-  const parsed = JSON.parse(raw) as ProjectState;
+  return parseProjectBundleFromLcp(raw).state;
+}
+
+export function parseProjectBundleFromLcp(raw: string): {
+  state: ProjectState;
+  history?: SerializedHistoryState;
+  snapshots?: SerializedEditSnapshot[];
+} {
+  const parsed = JSON.parse(raw) as ProjectState & {
+    history?: SerializedHistoryState;
+    snapshots?: SerializedEditSnapshot[];
+  };
   if (
     !parsed ||
     !parsed.project ||
@@ -1209,5 +1295,13 @@ export function parseProjectFromLcp(raw: string): ProjectState {
   ) {
     throw new Error('无效的 LiteCanvas (.lcp) 项目文件格式');
   }
-  return parsed;
+  const { history, snapshots, ...stateOnly } = parsed;
+  return {
+    state: stateOnly as ProjectState,
+    history:
+      history && Array.isArray(history.entries) && typeof history.currentIndex === 'number'
+        ? history
+        : undefined,
+    snapshots: Array.isArray(snapshots) ? snapshots : undefined,
+  };
 }

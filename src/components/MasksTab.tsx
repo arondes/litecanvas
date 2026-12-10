@@ -8,7 +8,13 @@ import {
   Sliders,
   Trash2,
 } from 'lucide-react';
-import type { ImageLayer, LocalMask, LocalMaskAdjustments, ToolType } from '../types/editor';
+import type {
+  HistoryActionType,
+  ImageLayer,
+  LocalMask,
+  LocalMaskAdjustments,
+  ToolType,
+} from '../types/editor';
 
 interface MasksTabProps {
   imageLayer: ImageLayer | null;
@@ -17,6 +23,8 @@ interface MasksTabProps {
   onToggleMaskOverlay: () => void;
   onSelectMask: (id: string | null) => void;
   onCreateMask: (type: LocalMask['type']) => void;
+  onBeginTransaction: (actionType: HistoryActionType, description: string) => void;
+  onCommitTransaction: (description?: string, actionType?: HistoryActionType) => void;
   onUpdateMask: (
     maskId: string,
     patch: Partial<LocalMask>,
@@ -50,6 +58,8 @@ export const MasksTab: React.FC<MasksTabProps> = ({
   onToggleMaskOverlay,
   onSelectMask,
   onCreateMask,
+  onBeginTransaction,
+  onCommitTransaction,
   onUpdateMask,
   onDeleteMask,
   onActivateTool,
@@ -217,18 +227,17 @@ export const MasksTab: React.FC<MasksTabProps> = ({
                 min={5}
                 max={100}
                 value={selectedMask.feather}
-                onChange={(e) =>
+                onPointerDown={() => onBeginTransaction('mask_update', '调整蒙版羽化')}
+                onChange={(e) => {
+                  onBeginTransaction('mask_update', '调整蒙版羽化');
                   onUpdateMask(selectedMask.id, {
                     feather: Number(e.target.value),
-                  })
-                }
+                  });
+                }}
                 onPointerUp={() =>
-                  onUpdateMask(
-                    selectedMask.id,
-                    { feather: selectedMask.feather },
-                    '调整蒙版羽化'
-                  )
+                  onCommitTransaction('调整蒙版羽化', 'mask_update')
                 }
+                onBlur={() => onCommitTransaction('调整蒙版羽化', 'mask_update')}
                 className="studio-slider w-full"
               />
             </div>
@@ -245,18 +254,17 @@ export const MasksTab: React.FC<MasksTabProps> = ({
                 min={0}
                 max={100}
                 value={Math.round(selectedMask.opacity * 100)}
-                onChange={(e) =>
+                onPointerDown={() => onBeginTransaction('mask_update', '调整蒙版强度')}
+                onChange={(e) => {
+                  onBeginTransaction('mask_update', '调整蒙版强度');
                   onUpdateMask(selectedMask.id, {
                     opacity: Number(e.target.value) / 100,
-                  })
-                }
+                  });
+                }}
                 onPointerUp={() =>
-                  onUpdateMask(
-                    selectedMask.id,
-                    { opacity: selectedMask.opacity },
-                    '调整蒙版强度'
-                  )
+                  onCommitTransaction('调整蒙版强度', 'mask_update')
                 }
+                onBlur={() => onCommitTransaction('调整蒙版强度', 'mask_update')}
                 className="studio-slider w-full"
               />
             </div>
@@ -296,21 +304,20 @@ export const MasksTab: React.FC<MasksTabProps> = ({
                   max={s.max}
                   step={s.step}
                   value={val}
-                  onChange={(e) =>
+                  onPointerDown={() => onBeginTransaction('mask_update', `调整${s.label}`)}
+                  onChange={(e) => {
+                    onBeginTransaction('mask_update', `调整${s.label}`);
                     onUpdateMask(selectedMask.id, {
                       adjustments: {
                         ...selectedMask.adjustments,
                         [s.key]: Number(e.target.value),
                       },
-                    })
-                  }
+                    });
+                  }}
                   onPointerUp={() =>
-                    onUpdateMask(
-                      selectedMask.id,
-                      { adjustments: selectedMask.adjustments },
-                      `调整${s.label}`
-                    )
+                    onCommitTransaction(`调整${s.label}`, 'mask_update')
                   }
+                  onBlur={() => onCommitTransaction(`调整${s.label}`, 'mask_update')}
                   className="studio-slider w-full"
                 />
               </div>

@@ -6,6 +6,8 @@ import type { CurvePoint, ToneCurves } from '../types/editor';
 interface CurveEditorProps {
   curves: ToneCurves;
   histogram: HistogramData | null;
+  onBeginTransaction?: () => void;
+  onCommitTransaction?: () => void;
   onChange: (next: ToneCurves, commitLabel?: string) => void;
 }
 
@@ -21,6 +23,8 @@ const CHANNELS: Array<{ id: ChannelId; label: string; stroke: string }> = [
 export const CurveEditor: React.FC<CurveEditorProps> = ({
   curves,
   histogram,
+  onBeginTransaction,
+  onCommitTransaction,
   onChange,
 }) => {
   const [channel, setChannel] = useState<ChannelId>('rgb');
@@ -79,6 +83,7 @@ export const CurveEditor: React.FC<CurveEditorProps> = ({
   const handleSvgPointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
     if (e.button !== 0) return;
     const pt = clientToCurve(e.clientX, e.clientY);
+    onBeginTransaction?.();
 
     // Check if near an existing point
     const hitIdx = points.findIndex(
@@ -114,7 +119,11 @@ export const CurveEditor: React.FC<CurveEditorProps> = ({
   const handleSvgPointerUp = () => {
     if (dragIdx !== null) {
       setDragIdx(null);
-      onChange({ ...curves }, '调整色调曲线');
+      if (onCommitTransaction) {
+        onCommitTransaction();
+      } else {
+        onChange({ ...curves }, '调整色调曲线');
+      }
     }
   };
 

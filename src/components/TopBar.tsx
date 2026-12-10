@@ -10,14 +10,24 @@ import {
   SplitSquareHorizontal,
   Undo2,
 } from 'lucide-react';
-import type { CompareMode, RecentFileEntry, ShapeKind } from '../types/editor';
+import type {
+  CompareMode,
+  GuideOverlayType,
+  RecentFileEntry,
+  ShapeKind,
+} from '../types/editor';
 
 interface TopBarProps {
   projectName: string;
+  isDirty: boolean;
   canUndo: boolean;
   canRedo: boolean;
   compareMode: CompareMode;
-  showGrid: boolean;
+  guideType: GuideOverlayType;
+  showHighlightWarning: boolean;
+  showShadowWarning: boolean;
+  showFilmstrip: boolean;
+  canSwitchPhotos: boolean;
   hasSelectedLayer: boolean;
   canAdjustImage: boolean;
   hasCopiedParams: boolean;
@@ -30,10 +40,13 @@ interface TopBarProps {
   onOpenLcpFile: () => void;
   onOpenRecent: (entry: RecentFileEntry) => void;
   onImportImageLayer: () => void;
+  onOpenStackStudio: () => void;
   onSaveProject: () => void;
   onOpenExport: () => void;
+  onOpenBatchExport: () => void;
   onCopyParams: () => void;
   onPasteParams: () => void;
+  onResetPhoto: () => void;
   onRotate90: (cw: boolean) => void;
   onFlip: (axis: 'horizontal' | 'vertical') => void;
   onOpenResize: () => void;
@@ -42,8 +55,13 @@ interface TopBarProps {
   onDuplicateLayer: () => void;
   onDeleteLayer: () => void;
   onMoveLayerOrder: (dir: 'up' | 'down') => void;
-  onZoomChange: (action: 'in' | 'out' | 'fit' | '100') => void;
-  onToggleGrid: () => void;
+  onZoomChange: (action: 'in' | 'out' | 'fit' | '100' | '200' | '400') => void;
+  onChangeGuideType: (guide: GuideOverlayType) => void;
+  onToggleHighlightWarning: () => void;
+  onToggleShadowWarning: () => void;
+  onToggleFilmstrip: () => void;
+  onPrevPhoto: () => void;
+  onNextPhoto: () => void;
   onOpenHelp: () => void;
 }
 
@@ -51,10 +69,15 @@ type MenuId = 'file' | 'edit' | 'image' | 'layer' | 'view' | 'help' | 'compare' 
 
 export const TopBar: React.FC<TopBarProps> = ({
   projectName,
+  isDirty,
   canUndo,
   canRedo,
   compareMode,
-  showGrid,
+  guideType,
+  showHighlightWarning,
+  showShadowWarning,
+  showFilmstrip,
+  canSwitchPhotos,
   hasSelectedLayer,
   canAdjustImage,
   hasCopiedParams,
@@ -67,10 +90,13 @@ export const TopBar: React.FC<TopBarProps> = ({
   onOpenLcpFile,
   onOpenRecent,
   onImportImageLayer,
+  onOpenStackStudio,
   onSaveProject,
   onOpenExport,
+  onOpenBatchExport,
   onCopyParams,
   onPasteParams,
+  onResetPhoto,
   onRotate90,
   onFlip,
   onOpenResize,
@@ -80,7 +106,12 @@ export const TopBar: React.FC<TopBarProps> = ({
   onDeleteLayer,
   onMoveLayerOrder,
   onZoomChange,
-  onToggleGrid,
+  onChangeGuideType,
+  onToggleHighlightWarning,
+  onToggleShadowWarning,
+  onToggleFilmstrip,
+  onPrevPhoto,
+  onNextPhoto,
   onOpenHelp,
 }) => {
   const [openMenu, setOpenMenu] = useState<MenuId>(null);
@@ -191,6 +222,9 @@ export const TopBar: React.FC<TopBarProps> = ({
                 <button type="button" className={dropdownItemCls} onClick={() => runItem(onImportImageLayer)}>
                   <span>导入图片为图层...</span>
                 </button>
+                <button type="button" className={dropdownItemCls} onClick={() => runItem(onOpenStackStudio)}>
+                  <span>新建堆栈合成 (Stack Studio)...</span>
+                </button>
 
                 {recentFiles.length > 0 && (
                   <>
@@ -220,8 +254,11 @@ export const TopBar: React.FC<TopBarProps> = ({
                   <span className="text-[11px] text-[#8E96A4] font-mono-tabular">Ctrl+S</span>
                 </button>
                 <button type="button" className={dropdownItemCls} onClick={() => runItem(onOpenExport)}>
-                  <span>导出图片 (JPEG/PNG/WebP/TIFF)...</span>
+                  <span>导出当前图片...</span>
                   <span className="text-[11px] text-[#8E96A4] font-mono-tabular">Ctrl+E</span>
+                </button>
+                <button type="button" className={dropdownItemCls} onClick={() => runItem(onOpenBatchExport)}>
+                  <span>批量导出工作区照片...</span>
                 </button>
               </div>
             )}
@@ -254,6 +291,9 @@ export const TopBar: React.FC<TopBarProps> = ({
                 </button>
                 <button type="button" disabled={!canAdjustImage || !hasCopiedParams} className={dropdownItemCls} onClick={() => runItem(onPasteParams)}>
                   <span>粘贴调色参数</span>
+                </button>
+                <button type="button" disabled={!canAdjustImage} className={dropdownItemCls} onClick={() => runItem(onResetPhoto)}>
+                  <span>重置当前照片参数</span>
                 </button>
                 <div className="my-1 border-t border-white/[0.08]" />
                 <button type="button" disabled={!hasSelectedLayer} className={dropdownItemCls} onClick={() => runItem(onDuplicateLayer)}>
@@ -352,15 +392,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               <ChevronDown className="w-3 h-3 opacity-60" />
             </button>
             {openMenu === 'view' && (
-              <div className="absolute left-0 top-full mt-1 w-52 bg-[#1F2229] border border-white/[0.1] rounded-lg shadow-xl py-1 z-50">
-                <button type="button" className={dropdownItemCls} onClick={() => runItem(() => onZoomChange('in'))}>
-                  <span>放大画布</span>
-                  <span className="text-[11px] text-[#8E96A4] font-mono-tabular">Ctrl++</span>
-                </button>
-                <button type="button" className={dropdownItemCls} onClick={() => runItem(() => onZoomChange('out'))}>
-                  <span>缩小画布</span>
-                  <span className="text-[11px] text-[#8E96A4] font-mono-tabular">Ctrl+-</span>
-                </button>
+              <div className="absolute left-0 top-full mt-1 w-56 bg-[#1F2229] border border-white/[0.1] rounded-lg shadow-xl py-1 z-50">
                 <button type="button" className={dropdownItemCls} onClick={() => runItem(() => onZoomChange('fit'))}>
                   <span>适应窗口</span>
                   <span className="text-[11px] text-[#8E96A4] font-mono-tabular">Ctrl+0</span>
@@ -369,16 +401,36 @@ export const TopBar: React.FC<TopBarProps> = ({
                   <span>100% 原始比例</span>
                   <span className="text-[11px] text-[#8E96A4] font-mono-tabular">Ctrl+1</span>
                 </button>
-                <div className="my-1 border-t border-white/[0.08]" />
-                <button type="button" className={dropdownItemCls} onClick={() => runItem(() => onChangeCompareMode('side-by-side'))}>
-                  <span>左右分屏对比</span>
+                <button type="button" className={dropdownItemCls} onClick={() => runItem(() => onZoomChange('200'))}>
+                  <span>200% 局部放大</span>
                 </button>
-                <button type="button" className={dropdownItemCls} onClick={() => runItem(() => onChangeCompareMode('split'))}>
-                  <span>拖动分割线对比</span>
+                <button type="button" className={dropdownItemCls} onClick={() => runItem(() => onZoomChange('400'))}>
+                  <span>400% 局部放大</span>
                 </button>
                 <div className="my-1 border-t border-white/[0.08]" />
-                <button type="button" className={dropdownItemCls} onClick={() => runItem(onToggleGrid)}>
-                  <span>{showGrid ? '✓ 隐藏辅助网格' : '显示辅助网格'}</span>
+                <button type="button" disabled={!canSwitchPhotos} className={dropdownItemCls} onClick={() => runItem(onPrevPhoto)}>
+                  <span>上一张照片</span>
+                  <span className="text-[11px] text-[#8E96A4] font-mono-tabular">Alt+←</span>
+                </button>
+                <button type="button" disabled={!canSwitchPhotos} className={dropdownItemCls} onClick={() => runItem(onNextPhoto)}>
+                  <span>下一张照片</span>
+                  <span className="text-[11px] text-[#8E96A4] font-mono-tabular">Alt+→</span>
+                </button>
+                <div className="my-1 border-t border-white/[0.08]" />
+                <button type="button" className={dropdownItemCls} onClick={() => runItem(onToggleHighlightWarning)}>
+                  <span>{showHighlightWarning ? '✓ 高光溢出警告' : '高光溢出警告'}</span>
+                </button>
+                <button type="button" className={dropdownItemCls} onClick={() => runItem(onToggleShadowWarning)}>
+                  <span>{showShadowWarning ? '✓ 阴影死黑警告' : '阴影死黑警告'}</span>
+                </button>
+                <button type="button" className={dropdownItemCls} onClick={() => runItem(() => onChangeGuideType(guideType === 'thirds' ? 'off' : 'thirds'))}>
+                  <span>{guideType === 'thirds' ? '✓ 三分法网格线' : '三分法网格线'}</span>
+                </button>
+                <button type="button" className={dropdownItemCls} onClick={() => runItem(() => onChangeGuideType(guideType === 'golden' ? 'off' : 'golden'))}>
+                  <span>{guideType === 'golden' ? '✓ 黄金分割线' : '黄金分割线'}</span>
+                </button>
+                <button type="button" className={dropdownItemCls} onClick={() => runItem(onToggleFilmstrip)}>
+                  <span>{showFilmstrip ? '✓ 隐藏底部胶片栏' : '显示底部胶片栏'}</span>
                 </button>
               </div>
             )}
@@ -398,7 +450,14 @@ export const TopBar: React.FC<TopBarProps> = ({
       </div>
 
       {/* Zone 2: Current Project Title */}
-      <div className="hidden lg:flex items-center justify-center min-w-0 max-w-xs">
+      <div className="hidden lg:flex items-center justify-center gap-1.5 min-w-0 max-w-xs">
+        {isDirty && (
+          <span
+            aria-label="未保存修改"
+            title="当前文档有未保存修改（已实时自动暂存）"
+            className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
+          />
+        )}
         <span className="text-xs font-medium text-[#9BA3B0] truncate">
           {projectName}
         </span>

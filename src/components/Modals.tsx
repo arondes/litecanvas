@@ -1,10 +1,13 @@
 import React, { useState } from 'react';
 import {
+  AlertTriangle,
   Clock,
   Download,
   FileCode2,
+  FolderOpen,
   Link2,
   Link2Off,
+  RotateCcw,
   Upload,
   X,
 } from 'lucide-react';
@@ -263,7 +266,7 @@ export const OpenAssetModal: React.FC<{
             </div>
             <div>
               <div className="text-xs font-semibold text-white">
-                {mode === 'open' ? '选择本地照片或 RAW 文件' : '从本地导入图层图片'}
+                {mode === 'open' ? '选择本地照片（支持多选）或 RAW 文件' : '从本地导入图层图片'}
               </div>
               <div className="text-[11px] text-[#8E96A4] mt-0.5 leading-snug">
                 支持 JPEG / PNG / WebP / BMP / TIFF 与相机 RAW (NEF / ARW / CR2 / CR3 / RAF / DNG)
@@ -417,18 +420,18 @@ export const ResizeModal: React.FC<{
   const aspect = currentWidth / Math.max(1, currentHeight);
 
   const handleWidthChange = (nextW: number) => {
-    const clean = Math.max(16, Math.min(8192, nextW || 16));
+    const clean = Math.max(1, nextW || 1);
     setWidth(clean);
     if (keepRatio) {
-      setHeight(Math.max(16, Math.round(clean / aspect)));
+      setHeight(Math.max(1, Math.round(clean / aspect)));
     }
   };
 
   const handleHeightChange = (nextH: number) => {
-    const clean = Math.max(16, Math.min(8192, nextH || 16));
+    const clean = Math.max(1, nextH || 1);
     setHeight(clean);
     if (keepRatio) {
-      setWidth(Math.max(16, Math.round(clean * aspect)));
+      setWidth(Math.max(1, Math.round(clean * aspect)));
     }
   };
 
@@ -474,8 +477,7 @@ export const ResizeModal: React.FC<{
             <input
               id="resize-w"
               type="number"
-              min={16}
-              max={8192}
+              min={1}
               value={width}
               onChange={(e) => handleWidthChange(Number(e.target.value))}
               className="w-full bg-[#121418] border border-white/[0.12] rounded-lg px-3 py-2 text-xs font-mono-tabular text-white"
@@ -507,8 +509,7 @@ export const ResizeModal: React.FC<{
             <input
               id="resize-h"
               type="number"
-              min={16}
-              max={8192}
+              min={1}
               value={height}
               onChange={(e) => handleHeightChange(Number(e.target.value))}
               className="w-full bg-[#121418] border border-white/[0.12] rounded-lg px-3 py-2 text-xs font-mono-tabular text-white"
@@ -555,59 +556,256 @@ export const ResizeModal: React.FC<{
   );
 };
 
-/* ---------------- 4. Export Image Modal ---------------- */
+/* ---------------- 4. Export Image & Batch Export Modal ---------------- */
+export interface ExportModalOptions {
+  mode: 'single' | 'batch';
+  batchIds: string[];
+  filename: string;
+  format: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/tiff';
+  quality: number;
+  scale: number;
+  targetWidth?: number;
+  targetHeight?: number;
+  dpi: number;
+  bitDepth: 8 | 16;
+  colorSpace: ColorSpaceProfile;
+  embedIcc: boolean;
+  preserveExif: boolean;
+  directoryHandle?: unknown;
+}
+
+function estimateFileSize(
+  w: number,
+  h: number,
+  format: string,
+  quality: number,
+  bitDepth: number
+): string {
+  const pixels = Math.max(1, w * h);
+  let bytes = pixels * 3;
+  if (format === 'image/jpeg') {
+    const q = Math.max(0.01, quality / 100);
+    bytes = pixels * 3 * (0.02 + 0.3 * Math.pow(q, 1.4));
+  } else if (format === 'image/webp') {
+    const q = Math.max(0.01, quality / 100);
+    bytes = pixels * 3 * (0.015 + 0.22 * Math.pow(q, 1.4));
+  } else if (format === 'image/png') {
+    bytes = pixels * 2.2 * 0.45;
+  } else if (format === 'image/tiff') {
+    bytes = bitDepth === 16 ? pixels * 6 * 0.75 : pixels * 3 * 0.8;
+  }
+
+  if (bytes < 1024 * 1024) {
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
 export const ExportModal: React.FC<{
   projectName: string;
   width: number;
   height: number;
+  dpi: number;
   isExporting: boolean;
+  initialBatchMode?: boolean;
+  batchItems?: Array<{ id: string; title: string; width: number; height: number }>;
   onClose: () => void;
-  onExport: (opts: {
-    filename: string;
-    format: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/tiff';
-    quality: number;
-    scale: number;
-    colorSpace: ColorSpaceProfile;
-    preserveExif: boolean;
-  }) => void;
-}> = ({ projectName, width, height, isExporting, onClose, onExport }) => {
+  onExport: (opts: ExportModalOptions) => void;
+}> = ({
+  projectName,
+  width,
+  height,
+  dpi: initialDpi,
+  isExporting,
+  initialBatchMode = false,
+  batchItems = [],
+  onClose,
+  onExport,
+}) => {
+  const [mode, setMode] = useState<'single' | 'batch'>(
+    initialBatchMode && batchItems.length > 1 ? 'batch' : 'single'
+  );
+  const [selectedBatchIds, setSelectedBatchIds] = useState<string[]>(() =>
+    batchItems.map((b) => b.id)
+  );
   const [filename, setFilename] = useState(projectName || 'LiteCanvas_导出');
   const [format, setFormat] = useState<
     'image/jpeg' | 'image/png' | 'image/webp' | 'image/tiff'
   >('image/jpeg');
   const [quality, setQuality] = useState(92);
-  const [scale, setScale] = useState(1);
+  const [sizeMode, setSizeMode] = useState<'original' | '2x' | 'custom'>('original');
+  const [targetWidth, setTargetWidth] = useState(width);
+  const [targetHeight, setTargetHeight] = useState(height);
+  const [keepRatio, setKeepRatio] = useState(true);
+  const [dpi, setDpi] = useState(initialDpi || 72);
+  const [bitDepth, setBitDepth] = useState<8 | 16>(16);
   const [colorSpace, setColorSpace] = useState<ColorSpaceProfile>('sRGB');
+  const [embedIcc, setEmbedIcc] = useState(true);
   const [preserveExif, setPreserveExif] = useState(true);
+  const [directoryHandle, setDirectoryHandle] = useState<unknown>(null);
+  const [dirName, setDirName] = useState<string>('');
+
+  const aspect = width / Math.max(1, height);
+  const isElectron =
+    typeof window !== 'undefined' && Boolean(window.litecanvasDesktop?.isElectron);
+  const supportsDirectoryPicker =
+    isElectron || (typeof window !== 'undefined' && 'showDirectoryPicker' in window);
+
+  const finalOutW =
+    sizeMode === '2x'
+      ? width * 2
+      : sizeMode === 'custom'
+        ? Math.max(16, targetWidth)
+        : width;
+  const finalOutH =
+    sizeMode === '2x'
+      ? height * 2
+      : sizeMode === 'custom'
+        ? Math.max(16, targetHeight)
+        : height;
+
+  const handlePickDirectory = async () => {
+    try {
+      if (isElectron && window.litecanvasDesktop?.pickDirectory) {
+        const dirPath = await window.litecanvasDesktop.pickDirectory();
+        if (!dirPath) return;
+        const folderName = dirPath.split(/[\\/]/).filter(Boolean).pop() || dirPath;
+        setDirectoryHandle({ kind: 'electron-dir', path: dirPath, name: folderName });
+        setDirName(folderName);
+        return;
+      }
+      const picker = (
+        window as unknown as {
+          showDirectoryPicker?: () => Promise<{ name: string }>;
+        }
+      ).showDirectoryPicker;
+      if (!picker) return;
+      const handle = await picker();
+      setDirectoryHandle(handle);
+      setDirName(handle.name || '已选目录');
+    } catch {
+      // User cancelled picker
+    }
+  };
 
   return (
-    <ModalShell title="导出图片" onClose={onClose} maxWidthClass="max-w-lg">
+    <ModalShell
+      title={mode === 'batch' ? '批量导出照片' : '导出图片'}
+      onClose={onClose}
+      maxWidthClass="max-w-xl"
+    >
       <form
         onSubmit={(e) => {
           e.preventDefault();
           onExport({
+            mode,
+            batchIds: selectedBatchIds,
             filename: filename.trim() || 'LiteCanvas_导出',
             format,
             quality: quality / 100,
-            scale,
+            scale: sizeMode === '2x' ? 2 : 1,
+            targetWidth: sizeMode === 'custom' ? finalOutW : undefined,
+            targetHeight: sizeMode === 'custom' ? finalOutH : undefined,
+            dpi: Math.max(1, dpi || 72),
+            bitDepth,
             colorSpace,
+            embedIcc,
             preserveExif,
+            directoryHandle,
           });
         }}
-        className="p-5 space-y-4"
+        className="p-5 space-y-3.5 max-h-[84vh] overflow-y-auto studio-scroll"
       >
-        <div className="space-y-1">
-          <label htmlFor="export-name" className="text-xs text-[#A0A8B5]">
-            文件名
-          </label>
-          <input
-            id="export-name"
-            type="text"
-            value={filename}
-            onChange={(e) => setFilename(e.target.value)}
-            className="w-full bg-[#121418] border border-white/[0.12] rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-blue-500"
-          />
-        </div>
+        {batchItems.length > 1 && (
+          <div className="grid grid-cols-2 gap-1 p-1 bg-[#121418] rounded-lg">
+            <button
+              type="button"
+              onClick={() => setMode('single')}
+              className={`py-1.5 text-xs font-medium rounded-md transition-colors ${
+                mode === 'single'
+                  ? 'bg-[#252934] text-white'
+                  : 'text-[#8E96A4] hover:text-white'
+              }`}
+            >
+              导出当前照片
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode('batch')}
+              className={`py-1.5 text-xs font-medium rounded-md transition-colors ${
+                mode === 'batch'
+                  ? 'bg-[#252934] text-white'
+                  : 'text-[#8E96A4] hover:text-white'
+              }`}
+            >
+              批量导出多张 ({selectedBatchIds.length}/{batchItems.length})
+            </button>
+          </div>
+        )}
+
+        {mode === 'single' ? (
+          <div className="space-y-1">
+            <label htmlFor="export-name" className="text-xs text-[#A0A8B5]">
+              文件名
+            </label>
+            <input
+              id="export-name"
+              type="text"
+              value={filename}
+              onChange={(e) => setFilename(e.target.value)}
+              className="w-full bg-[#121418] border border-white/[0.12] rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-blue-500"
+            />
+          </div>
+        ) : (
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-[#A0A8B5]">选择要批量导出的照片</span>
+              <button
+                type="button"
+                onClick={() =>
+                  setSelectedBatchIds(
+                    selectedBatchIds.length === batchItems.length
+                      ? []
+                      : batchItems.map((b) => b.id)
+                  )
+                }
+                className="text-[11px] text-blue-400 hover:text-blue-300"
+              >
+                {selectedBatchIds.length === batchItems.length ? '取消全选' : '全选'}
+              </button>
+            </div>
+            <div className="max-h-28 overflow-y-auto studio-scroll bg-[#121418] border border-white/[0.08] rounded-lg p-2 space-y-1">
+              {batchItems.map((item) => {
+                const checked = selectedBatchIds.includes(item.id);
+                return (
+                  <label
+                    key={item.id}
+                    className="flex items-center justify-between gap-2 px-2 py-1 rounded hover:bg-white/[0.04] text-xs cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2 truncate">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(e) =>
+                          setSelectedBatchIds((prev) =>
+                            e.target.checked
+                              ? [...prev, item.id]
+                              : prev.filter((id) => id !== item.id)
+                          )
+                        }
+                        className="accent-blue-500"
+                      />
+                      <span className="truncate text-white">{item.title}</span>
+                    </span>
+                    <span className="text-[10px] font-mono-tabular text-[#8E96A4] shrink-0">
+                      {item.width}×{item.height}
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         <div className="space-y-1.5">
           <span className="text-xs text-[#A0A8B5] block">导出格式</span>
@@ -637,18 +835,18 @@ export const ExportModal: React.FC<{
           </div>
         </div>
 
-        {format !== 'image/png' && format !== 'image/tiff' && (
+        {(format === 'image/jpeg' || format === 'image/webp') && (
           <div className="space-y-1.5">
             <div className="flex justify-between text-xs">
               <label htmlFor="export-quality" className="text-[#A0A8B5]">
-                画质压缩质量
+                画质压缩质量 (0–100)
               </label>
               <span className="font-mono-tabular text-white">{quality}%</span>
             </div>
             <input
               id="export-quality"
               type="range"
-              min={10}
+              min={0}
               max={100}
               value={quality}
               onChange={(e) => setQuality(Number(e.target.value))}
@@ -657,7 +855,152 @@ export const ExportModal: React.FC<{
           </div>
         )}
 
+        {format === 'image/tiff' && (
+          <div className="space-y-1.5">
+            <span className="text-xs text-[#A0A8B5] block">TIFF 位深度</span>
+            <div className="grid grid-cols-2 gap-2">
+              {([16, 8] as const).map((bd) => (
+                <button
+                  key={bd}
+                  type="button"
+                  onClick={() => setBitDepth(bd)}
+                  className={`py-1.5 text-xs font-medium rounded-lg border ${
+                    bitDepth === bd
+                      ? 'bg-blue-600/20 border-blue-500 text-white'
+                      : 'bg-[#14161B] border-white/[0.08] text-[#A0A8B5]'
+                  }`}
+                >
+                  {bd}-bit RGB{bd === 16 ? '（推荐后期）' : '（通用）'}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Output Pixel Size */}
+        <div className="space-y-2 p-3 rounded-lg bg-[#14161B] border border-white/[0.08]">
+          <div className="flex items-center justify-between">
+            <span className="text-xs text-[#A0A8B5]">输出尺寸</span>
+            <div className="flex items-center gap-1">
+              {(
+                [
+                  { id: 'original', label: '原始尺寸' },
+                  { id: '2x', label: '2× 放大' },
+                  { id: 'custom', label: '自定义像素' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setSizeMode(opt.id)}
+                  className={`px-2 py-1 text-[11px] rounded border transition-colors ${
+                    sizeMode === opt.id
+                      ? 'bg-blue-600/25 border-blue-500 text-white'
+                      : 'bg-[#1B1E25] border-white/[0.08] text-[#A0A8B5]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {sizeMode === 'custom' && mode === 'single' && (
+            <div className="flex items-center gap-2 pt-1">
+              <div className="flex-1 flex items-center gap-1.5">
+                <label htmlFor="export-w" className="text-[11px] text-[#8E96A4]">
+                  宽
+                </label>
+                <input
+                  id="export-w"
+                  type="number"
+                  min={16}
+                  max={12000}
+                  value={targetWidth}
+                  onChange={(e) => {
+                    const nw = Math.max(16, Math.min(12000, Number(e.target.value) || 16));
+                    setTargetWidth(nw);
+                    if (keepRatio) {
+                      setTargetHeight(Math.max(16, Math.round(nw / aspect)));
+                    }
+                  }}
+                  className="w-full bg-[#121418] border border-white/[0.12] rounded px-2 py-1 text-xs font-mono-tabular text-white"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={() => setKeepRatio((v) => !v)}
+                aria-label={keepRatio ? '解锁比例' : '锁定比例'}
+                className={`p-1.5 rounded border ${
+                  keepRatio
+                    ? 'border-blue-500/60 bg-blue-600/20 text-blue-300'
+                    : 'border-white/[0.1] text-[#8E96A4]'
+                }`}
+              >
+                {keepRatio ? <Link2 className="w-3.5 h-3.5" /> : <Link2Off className="w-3.5 h-3.5" />}
+              </button>
+              <div className="flex-1 flex items-center gap-1.5">
+                <label htmlFor="export-h" className="text-[11px] text-[#8E96A4]">
+                  高
+                </label>
+                <input
+                  id="export-h"
+                  type="number"
+                  min={16}
+                  max={12000}
+                  value={targetHeight}
+                  onChange={(e) => {
+                    const nh = Math.max(16, Math.min(12000, Number(e.target.value) || 16));
+                    setTargetHeight(nh);
+                    if (keepRatio) {
+                      setTargetWidth(Math.max(16, Math.round(nh * aspect)));
+                    }
+                  }}
+                  className="w-full bg-[#121418] border border-white/[0.12] rounded px-2 py-1 text-xs font-mono-tabular text-white"
+                />
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Independent DPI + Color Space */}
         <div className="grid grid-cols-2 gap-3">
+          <div className="space-y-1">
+            <div className="flex items-center justify-between">
+              <label htmlFor="export-dpi" className="text-xs text-[#A0A8B5]">
+                输出 DPI
+              </label>
+              <div className="flex gap-1">
+                {[72, 150, 300].map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => setDpi(preset)}
+                    className={`px-1.5 py-0.5 text-[10px] font-mono-tabular rounded ${
+                      dpi === preset
+                        ? 'bg-blue-600 text-white'
+                        : 'bg-[#252934] text-[#9BA3B0] hover:text-white'
+                    }`}
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <input
+              id="export-dpi"
+              type="number"
+              min={1}
+              max={2400}
+              value={dpi}
+              onChange={(e) => setDpi(Math.max(1, Number(e.target.value) || 72))}
+              className="w-full bg-[#121418] border border-white/[0.12] rounded-lg px-2.5 py-1.5 text-xs font-mono-tabular text-white"
+            />
+            <div className="text-[10px] text-[#7D8594]">
+              仅修改物理打印密度元数据，不改变像素宽高
+            </div>
+          </div>
+
           <div className="space-y-1">
             <label htmlFor="export-colorspace" className="text-xs text-[#A0A8B5]">
               色彩空间
@@ -672,44 +1015,70 @@ export const ExportModal: React.FC<{
               <option value="Display P3">Display P3 (广色域显示)</option>
               <option value="Adobe RGB">Adobe RGB (印刷后期)</option>
             </select>
-          </div>
-
-          <div className="space-y-1">
-            <span className="text-xs text-[#A0A8B5] block">导出倍率</span>
-            <div className="grid grid-cols-2 gap-1.5">
-              {[1, 2].map((s) => (
-                <button
-                  key={s}
-                  type="button"
-                  onClick={() => setScale(s)}
-                  className={`py-1.5 text-xs font-mono-tabular rounded-lg border ${
-                    scale === s
-                      ? 'bg-blue-600/20 border-blue-500 text-white'
-                      : 'bg-[#14161B] border-white/[0.08] text-[#A0A8B5]'
-                  }`}
-                >
-                  {s}×
-                </button>
-              ))}
+            <div className="text-[10px] text-[#7D8594]">
+              导出目录：
+              {dirName
+                ? dirName
+                : isElectron
+                  ? '导出时弹出保存路径'
+                  : '浏览器默认下载位置'}
             </div>
           </div>
         </div>
 
-        <label className="flex items-center justify-between p-2.5 rounded-lg bg-[#14161B] border border-white/[0.06] text-xs cursor-pointer">
-          <span className="text-[#C8CDD6]">元数据选项（保留相机 EXIF 信息）</span>
-          <input
-            type="checkbox"
-            checked={preserveExif}
-            onChange={(e) => setPreserveExif(e.target.checked)}
-            className="accent-blue-500"
-          />
-        </label>
+        {/* Metadata & Directory Picker */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <label className="flex items-center justify-between p-2.5 rounded-lg bg-[#14161B] border border-white/[0.06] text-xs cursor-pointer">
+            <span className="text-[#C8CDD6]">嵌入 ICC 色彩配置文件</span>
+            <input
+              type="checkbox"
+              checked={embedIcc}
+              onChange={(e) => setEmbedIcc(e.target.checked)}
+              className="accent-blue-500"
+            />
+          </label>
+          <label className="flex items-center justify-between p-2.5 rounded-lg bg-[#14161B] border border-white/[0.06] text-xs cursor-pointer">
+            <span className="text-[#C8CDD6]">保留相机 EXIF 信息</span>
+            <input
+              type="checkbox"
+              checked={preserveExif}
+              onChange={(e) => setPreserveExif(e.target.checked)}
+              className="accent-blue-500"
+            />
+          </label>
+        </div>
 
-        <div className="p-3 rounded-lg bg-[#14161B] border border-white/[0.06] flex items-center justify-between text-xs">
-          <span className="text-[#8E96A4]">输出像素尺寸</span>
-          <span className="font-mono-tabular text-white font-medium">
-            {width * scale} × {height * scale} px · {colorSpace}
-          </span>
+        <div className="p-3 rounded-lg bg-[#14161B] border border-white/[0.06] flex items-center justify-between gap-2 text-xs">
+          <div className="space-y-0.5">
+            <span className="text-[#8E96A4] block text-[11px]">
+              输出规格预览 · 估计文件大小：
+              <strong className="text-white font-mono-tabular">
+                {estimateFileSize(
+                  finalOutW,
+                  finalOutH,
+                  format,
+                  quality,
+                  bitDepth
+                )}
+              </strong>
+            </span>
+            <span className="font-mono-tabular text-white font-medium">
+              {mode === 'batch'
+                ? `${selectedBatchIds.length} 张照片 · ${dpi} DPI · ${colorSpace}`
+                : `${finalOutW} × ${finalOutH} px · ${dpi} DPI · ${colorSpace}`}
+              {format === 'image/tiff' ? ` · ${bitDepth}-bit` : ''}
+            </span>
+          </div>
+          {supportsDirectoryPicker && (
+            <button
+              type="button"
+              onClick={handlePickDirectory}
+              className="px-2.5 py-1.5 rounded bg-[#23262F] hover:bg-[#2F3340] border border-white/[0.08] text-[11px] text-[#E4E7EC] flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <FolderOpen className="w-3.5 h-3.5" />
+              <span>{dirName ? `目录: ${dirName}` : '选择输出目录...'}</span>
+            </button>
+          )}
         </div>
 
         <div className="pt-1 flex justify-end gap-2">
@@ -722,11 +1091,17 @@ export const ExportModal: React.FC<{
           </button>
           <button
             type="submit"
-            disabled={isExporting}
+            disabled={isExporting || (mode === 'batch' && selectedBatchIds.length === 0)}
             className="px-4 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white flex items-center gap-1.5"
           >
             <Download className="w-3.5 h-3.5" />
-            <span>{isExporting ? '正在生成...' : '导出并下载'}</span>
+            <span>
+              {isExporting
+                ? '正在生成...'
+                : mode === 'batch'
+                  ? `批量导出 (${selectedBatchIds.length})`
+                  : '导出并保存'}
+            </span>
           </button>
         </div>
       </form>
@@ -738,13 +1113,16 @@ export const ExportModal: React.FC<{
 const SHORTCUT_LIST = [
   { keys: 'Ctrl + O', desc: '打开图片 / RAW 或示例图库' },
   { keys: 'Ctrl + S', desc: '保存项目文件 (.lcp)' },
+  { keys: 'Ctrl + E', desc: '导出当前照片 / 批量导出' },
   { keys: 'Ctrl + Z / Ctrl + Y', desc: '撤销 / 重做操作' },
   { keys: 'Ctrl + + / Ctrl + -', desc: '放大 / 缩小画布' },
   { keys: 'Ctrl + 0 / Ctrl + 1', desc: '适应窗口 / 100% 原始比例' },
+  { keys: 'Alt + ← / Alt + →', desc: '切换到上一张 / 下一张照片' },
   { keys: 'Space + 拖动', desc: '平移查看画布不同区域' },
   { keys: '反斜杠键 \\', desc: '快速切换原图对比模式' },
-  { keys: 'W / G / J', desc: '白平衡吸管 / 线性渐变 / 径向渐变蒙版' },
-  { keys: 'V / C / B / E / T / U / H', desc: '移动 / 裁剪 / 画笔 / 橡皮擦 / 文字 / 形状 / 抓手' },
+  { keys: 'W / I / K / S', desc: '白平衡吸管 / 取色器 / 修复画笔 / 仿制图章' },
+  { keys: 'G / J / B / E', desc: '线性渐变 / 径向渐变 / 画笔 / 橡皮擦' },
+  { keys: 'V / C / T / U / H', desc: '移动 / 裁剪 / 文字 / 形状 / 抓手' },
   { keys: 'Delete', desc: '删除当前选中图层' },
 ];
 
@@ -754,7 +1132,7 @@ export const ShortcutsModal: React.FC<{ onClose: () => void }> = ({
   return (
     <ModalShell title="LiteCanvas 快捷键与操作指南" onClose={onClose}>
       <div className="p-5 space-y-3">
-        <div className="divide-y divide-white/[0.06]">
+        <div className="divide-y divide-white/[0.06] max-h-[65vh] overflow-y-auto studio-scroll">
           {SHORTCUT_LIST.map((item) => (
             <div
               key={item.keys}
@@ -774,6 +1152,56 @@ export const ShortcutsModal: React.FC<{ onClose: () => void }> = ({
             className="px-4 py-1.5 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white"
           >
             知道了
+          </button>
+        </div>
+      </div>
+    </ModalShell>
+  );
+};
+
+/* ---------------- 6. Crash Recovery Prompt Modal ---------------- */
+export const CrashRecoveryModal: React.FC<{
+  projectName: string;
+  savedAt?: number;
+  onRecover: () => void;
+  onDiscard: () => void;
+}> = ({ projectName, savedAt, onRecover, onDiscard }) => {
+  const timeStr = savedAt
+    ? new Date(savedAt).toLocaleString('zh-CN', { hour12: false })
+    : '最近一次编辑';
+
+  return (
+    <ModalShell title="检测到未正常保存的编辑会话" onClose={onDiscard}>
+      <div className="p-5 space-y-4">
+        <div className="flex items-start gap-3 p-3 rounded-lg bg-amber-500/10 border border-amber-500/30">
+          <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+          <div className="space-y-1 text-xs">
+            <div className="font-semibold text-amber-100">
+              是否恢复上次未完成的自动暂存内容？
+            </div>
+            <div className="text-[#C8CDD6] leading-relaxed">
+              项目：<strong className="text-white">{projectName}</strong>
+              <br />
+              自动保存时间：<span className="font-mono-tabular">{timeStr}</span>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex justify-end gap-2">
+          <button
+            type="button"
+            onClick={onDiscard}
+            className="px-4 py-2 text-xs rounded-lg bg-[#252934] hover:bg-[#2F3442] text-[#D0D5DD]"
+          >
+            忽略并开启新工作区
+          </button>
+          <button
+            type="button"
+            onClick={onRecover}
+            className="px-4 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 text-white flex items-center gap-1.5"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>恢复上次编辑状态</span>
           </button>
         </div>
       </div>

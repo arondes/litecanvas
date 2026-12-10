@@ -166,24 +166,42 @@ export function parseExifFromBuffer(buffer: ArrayBuffer): ParsedExifResult {
 }
 
 /**
- * Extracts the largest embedded JPEG preview (SOI 0xFFD8 .. EOI 0xFFD9) inside a RAW file.
+ * Finds the absolute largest full-resolution embedded JPEG preview inside a RAW file by parsing JPEG SOF dimensions.
  */
-function extractEmbeddedJpegFromRaw(buffer: ArrayBuffer): Blob | null {
+function findLargestEmbeddedJpeg(buffer: ArrayBuffer): { blob: Blob; width: number; height: number } | null {
   const bytes = new Uint8Array(buffer);
-  let bestStart = -1;
-  let bestEnd = -1;
-  let bestLen = 0;
+  let bestBlob: Blob | null = null;
+  let maxWidth = 0;
+  let maxHeight = 0;
 
   for (let i = 0; i < bytes.length - 4; i++) {
     if (bytes[i] === 0xff && bytes[i + 1] === 0xd8 && bytes[i + 2] === 0xff) {
-      // Find matching EOI
       for (let j = i + 256; j < bytes.length - 1; j++) {
         if (bytes[j] === 0xff && bytes[j + 1] === 0xd9) {
-          const len = j + 2 - i;
-          if (len > bestLen) {
-            bestLen = len;
-            bestStart = i;
-            bestEnd = j + 2;
+          const end = j + 2;
+          let pos = i + 2;
+          let w = 0;
+          let h = 0;
+          while (pos < end - 8) {
+            if (bytes[pos] === 0xff) {
+              const marker = bytes[pos + 1];
+              if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2 || marker === 0xc3) {
+                h = (bytes[pos + 5] << 8) | bytes[pos + 6];
+                w = (bytes[pos + 7] << 8) | bytes[pos + 8];
+                break;
+              }
+              const len = (bytes[pos + 2] << 8) | bytes[pos + 3];
+              if (len < 2) break;
+              pos += 2 + len;
+            } else {
+              pos++;
+            }
+          }
+
+          if (w > 0 && h > 0 && w * h > maxWidth * maxHeight) {
+            maxWidth = w;
+            maxHeight = h;
+            bestBlob = new Blob([bytes.slice(i, end)], { type: 'image/jpeg' });
           }
           i = j + 1;
           break;
@@ -192,8 +210,8 @@ function extractEmbeddedJpegFromRaw(buffer: ArrayBuffer): Blob | null {
     }
   }
 
-  if (bestStart >= 0 && bestLen > 16 * 1024) {
-    return new Blob([bytes.slice(bestStart, bestEnd)], { type: 'image/jpeg' });
+  if (bestBlob && maxWidth > 0 && maxHeight > 0) {
+    return { blob: bestBlob, width: maxWidth, height: maxHeight };
   }
   return null;
 }
@@ -202,30 +220,66 @@ function extractEmbeddedJpegFromRaw(buffer: ArrayBuffer): Blob | null {
  * Loads JPEG / PNG / WebP / BMP / TIFF / RAW files, extracts EXIF & embedded previews,
  * and auto-corrects EXIF orientation.
  */
-export async function loadLocalImageFile(file: File): Promise<{
+export async function loadLocalImageFile(file: File & { path?: string }): Promise<{
   dataUrl: string;
   width: number;
   height: number;
   name: string;
   exif: ExifMetadata;
 }> {
-  const buffer = await file.arrayBuffer();
   const lowerName = file.name.toLowerCase();
   const isRaw = RAW_EXTENSIONS.some((ext) => lowerName.endsWith(ext));
+  const desktop = typeof window !== 'undefined' ? window.litecanvasDesktop : undefined;
+  const realPath = (desktop?.getFilePath && desktop.getFilePath(file)) || file.path;
+
+  if (isRaw && desktop?.decodeRaw && realPath) {
+    try {
+      const decoded = await desktop.decodeRaw(realPath);
+      if (decoded) {
+        const formatLabel = `RAW (${(file.name.split('.').pop() || 'RAW').toUpperCase()})`;
+        const parsedExif = parseExifFromBuffer(await file.arrayBuffer());
+        return {
+          dataUrl: decoded.dataUrl,
+          width: decoded.width,
+          height: decoded.height,
+          name: file.name,
+          exif: {
+            fileName: file.name,
+            fileFormat: formatLabel,
+            fileSizeBytes: file.size,
+            width: decoded.width,
+            height: decoded.height,
+            bitDepth: 14,
+            colorProfile: 'sRGB IEC61966-2.1',
+            ...parsedExif.exif,
+            ...(decoded.exif || {}),
+          },
+        };
+      }
+    } catch {
+      // Fallback to web decoding if desktop raw decode fails
+    }
+  }
+
+  const buffer = await file.arrayBuffer();
   const isTiff = lowerName.endsWith('.tif') || lowerName.endsWith('.tiff');
 
   const parsedExif = parseExifFromBuffer(buffer);
   let decodeBlob: Blob = file;
   let formatLabel = (file.name.split('.').pop() || 'IMG').toUpperCase();
+  let explicitWidth = 0;
+  let explicitHeight = 0;
 
   if (isRaw) {
-    const embedded = extractEmbeddedJpegFromRaw(buffer);
-    if (!embedded) {
+    const largest = findLargestEmbeddedJpeg(buffer);
+    if (!largest) {
       throw new Error(
-        `该 RAW 文件 (${formatLabel}) 未包含可直接解码的内嵌预览图，请先转换为 DNG/TIFF 或使用带内嵌预览的相机 RAW`
+        `该 RAW 文件 (${formatLabel}) 未包含可直接解码的全分辨率内嵌预览图，请先转换为 DNG/TIFF`
       );
     }
-    decodeBlob = embedded;
+    decodeBlob = largest.blob;
+    explicitWidth = largest.width;
+    explicitHeight = largest.height;
     formatLabel = `RAW (${formatLabel})`;
   } else if (isTiff) {
     // Try embedded JPEG inside TIFF if browser can't natively render TIFF
@@ -242,8 +296,8 @@ export async function loadLocalImageFile(file: File): Promise<{
       el.src = objectUrl;
     });
 
-    const natW = img.naturalWidth || img.width;
-    const natH = img.naturalHeight || img.height;
+    const natW = explicitWidth > 0 ? explicitWidth : (img.naturalWidth || img.width);
+    const natH = explicitHeight > 0 ? explicitHeight : (img.naturalHeight || img.height);
     const orientation = parsedExif.orientation;
 
     const canvas = document.createElement('canvas');
@@ -280,7 +334,7 @@ export async function loadLocalImageFile(file: File): Promise<{
         break;
     }
 
-    ctx.drawImage(img, 0, 0);
+    ctx.drawImage(img, 0, 0, natW, natH);
     const outMime =
       file.type === 'image/png'
         ? 'image/png'

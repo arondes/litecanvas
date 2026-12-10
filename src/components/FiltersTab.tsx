@@ -1,12 +1,19 @@
 import React, { useMemo, useState } from 'react';
 import { Ban, Trash2 } from 'lucide-react';
 import { renderFilterThumbnail } from '../engine/canvasRenderer';
-import type { FilterConfig, FilterPreset, ImageLayer } from '../types/editor';
+import type {
+  FilterConfig,
+  FilterPreset,
+  HistoryActionType,
+  ImageLayer,
+} from '../types/editor';
 
 interface FiltersTabProps {
   imageLayer: ImageLayer | null;
   sourceImage: HTMLImageElement | null;
   presets: FilterPreset[];
+  onBeginTransaction: (actionType: HistoryActionType, description: string) => void;
+  onCommitTransaction: (description?: string, actionType?: HistoryActionType) => void;
   onChangeFilter: (next: FilterConfig, commitLabel?: string) => void;
   onDeleteCustomPreset: (id: string) => void;
 }
@@ -25,6 +32,8 @@ export const FiltersTab: React.FC<FiltersTabProps> = ({
   imageLayer,
   sourceImage,
   presets,
+  onBeginTransaction,
+  onCommitTransaction,
   onChangeFilter,
   onDeleteCustomPreset,
 }) => {
@@ -91,15 +100,22 @@ export const FiltersTab: React.FC<FiltersTabProps> = ({
           step={1}
           disabled={!activePresetId}
           value={intensity}
-          onChange={(e) =>
+          onPointerDown={() =>
+            activePresetId && onBeginTransaction('apply_filter', '调整滤镜强度')
+          }
+          onChange={(e) => {
+            if (!activePresetId) return;
+            onBeginTransaction('apply_filter', '调整滤镜强度');
             onChangeFilter({
               presetId: activePresetId,
               intensity: Number(e.target.value),
-            })
-          }
+            });
+          }}
           onPointerUp={() =>
-            activePresetId &&
-            onChangeFilter({ presetId: activePresetId, intensity }, '调整滤镜强度')
+            activePresetId && onCommitTransaction('调整滤镜强度', 'apply_filter')
+          }
+          onBlur={() =>
+            activePresetId && onCommitTransaction('调整滤镜强度', 'apply_filter')
           }
           className="studio-slider w-full disabled:opacity-40"
         />

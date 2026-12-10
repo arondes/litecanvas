@@ -1,6 +1,11 @@
 import React from 'react';
-import { Grid3X3, Maximize2, Minus, Plus } from 'lucide-react';
-import type { CompareMode, ToolType } from '../types/editor';
+import { Film, Grid3X3, Maximize2, Minus, Plus } from 'lucide-react';
+import type {
+  ColorSamplePoint,
+  CompareMode,
+  GuideOverlayType,
+  ToolType,
+} from '../types/editor';
 
 interface StatusBarProps {
   width: number;
@@ -11,15 +16,24 @@ interface StatusBarProps {
   compareMode: CompareMode;
   selectedLayerName: string | null;
   layerCount: number;
-  showGrid: boolean;
-  onZoomAction: (action: 'in' | 'out' | 'fit' | '100') => void;
-  onToggleGrid: () => void;
+  guideType: GuideOverlayType;
+  colorSample: ColorSamplePoint | null;
+  showFilmstrip: boolean;
+  onZoomAction: (action: 'in' | 'out' | 'fit' | '100' | '200' | '400') => void;
+  onChangeGuideType: (guide: GuideOverlayType) => void;
+  onToggleFilmstrip: () => void;
 }
 
 const TOOL_NAMES: Record<ToolType, string> = {
   move: '移动与变换',
   crop: '裁剪与校正',
+  geometry: '几何与透视校正',
   wb: '白平衡吸管',
+  picker: '取色器',
+  heal: '修复画笔',
+  clone: '仿制图章',
+  'blur-brush': '模糊画笔',
+  'sharpen-brush': '锐化画笔',
   'linear-mask': '线性渐变蒙版',
   'radial-mask': '径向渐变蒙版',
   brush: '画笔',
@@ -45,13 +59,16 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   compareMode,
   selectedLayerName,
   layerCount,
-  showGrid,
+  guideType,
+  colorSample,
+  showFilmstrip,
   onZoomAction,
-  onToggleGrid,
+  onChangeGuideType,
+  onToggleFilmstrip,
 }) => {
   return (
-    <footer className="h-8 bg-[#17191E] border-t border-white/[0.08] px-3 flex items-center justify-between text-[11px] text-[#9BA3B0] select-none shrink-0 z-20">
-      <div className="flex items-center gap-3 min-w-0">
+    <footer className="h-8 bg-[#17191E] border-t border-white/[0.08] px-3 flex items-center justify-between text-[11px] text-[#9BA3B0] select-none shrink-0 z-20 gap-2">
+      <div className="flex items-center gap-2.5 min-w-0">
         <span className="font-mono-tabular text-[#D0D5DD] whitespace-nowrap">
           {width} × {height} px · {dpi} DPI · sRGB
         </span>
@@ -61,12 +78,34 @@ export const StatusBar: React.FC<StatusBarProps> = ({
         <span className="whitespace-nowrap">
           工具: <strong className="font-medium text-[#E4E7EC]">{TOOL_NAMES[activeTool]}</strong>
         </span>
-        <span className="text-white/20 hidden sm:inline" aria-hidden="true">
+        <span className="text-white/20 hidden xl:inline" aria-hidden="true">
           |
         </span>
-        <span className="truncate hidden sm:inline">
+        <span className="truncate hidden xl:inline">
           图层: {selectedLayerName ? `${selectedLayerName} (共 ${layerCount} 层)` : `共 ${layerCount} 层`}
         </span>
+
+        {colorSample && (
+          <>
+            <span className="text-white/20 hidden md:inline" aria-hidden="true">
+              |
+            </span>
+            <span
+              className="hidden md:inline-flex items-center gap-1.5 font-mono-tabular text-[#D0D5DD] whitespace-nowrap"
+              title={`坐标 (${colorSample.x}, ${colorSample.y}) · 亮度 ${colorSample.luma}`}
+            >
+              <span
+                className="w-2.5 h-2.5 rounded-xs border border-white/30 inline-block shrink-0"
+                style={{ backgroundColor: colorSample.hex }}
+              />
+              <span>
+                R:{colorSample.r} G:{colorSample.g} B:{colorSample.b}
+              </span>
+              <span className="text-[#8E96A4]">{colorSample.hex}</span>
+            </span>
+          </>
+        )}
+
         {compareMode !== 'off' && (
           <>
             <span className="text-white/20 hidden md:inline" aria-hidden="true">
@@ -82,21 +121,38 @@ export const StatusBar: React.FC<StatusBarProps> = ({
       <div className="flex items-center gap-1.5 shrink-0">
         <button
           type="button"
-          onClick={onToggleGrid}
-          aria-pressed={showGrid}
-          aria-label="切换辅助网格"
-          title="显示/隐藏辅助网格"
-          className={`px-2 py-0.5 rounded flex items-center gap-1 transition-colors ${
-            showGrid
+          onClick={onToggleFilmstrip}
+          aria-pressed={showFilmstrip}
+          aria-label="切换底部胶片栏"
+          title="显示/隐藏底部缩略图胶片栏"
+          className={`px-2 py-0.5 rounded flex items-center gap-1 transition-colors whitespace-nowrap ${
+            showFilmstrip
               ? 'bg-blue-600/25 text-blue-300'
               : 'hover:bg-[#23262F] text-[#9BA3B0] hover:text-white'
           }`}
         >
-          <Grid3X3 className="w-3 h-3" />
-          <span className="hidden md:inline">网格</span>
+          <Film className="w-3 h-3" />
+          <span className="hidden md:inline">胶片栏</span>
         </button>
 
-        <div className="flex items-center gap-0.5 pl-2 border-l border-white/[0.08]">
+        <div className="flex items-center gap-1 pl-1.5 border-l border-white/[0.08]">
+          <Grid3X3 className="w-3 h-3 text-[#8E96A4] shrink-0" />
+          <select
+            aria-label="辅助构图参考线"
+            value={guideType}
+            onChange={(e) => onChangeGuideType(e.target.value as GuideOverlayType)}
+            className="bg-[#1B1E25] border border-white/[0.08] rounded px-1.5 py-0.5 text-[10px] text-[#D0D5DD] focus:outline-none"
+          >
+            <option value="off">无参考线</option>
+            <option value="thirds">三分法网格</option>
+            <option value="golden">黄金分割线</option>
+            <option value="center">中心十字线</option>
+            <option value="horizon">水平校准线</option>
+            <option value="vertical">垂直校准线</option>
+          </select>
+        </div>
+
+        <div className="flex items-center gap-0.5 pl-1.5 border-l border-white/[0.08]">
           <button
             type="button"
             onClick={() => onZoomAction('out')}
@@ -123,7 +179,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
             onClick={() => onZoomAction('fit')}
             aria-label="适应窗口"
             title="适应窗口 (Ctrl+0)"
-            className="px-1.5 py-0.5 rounded hover:bg-[#23262F] hover:text-white transition-colors flex items-center gap-1"
+            className="px-1.5 py-0.5 rounded hover:bg-[#23262F] hover:text-white transition-colors flex items-center gap-1 whitespace-nowrap"
           >
             <Maximize2 className="w-3 h-3" />
             <span>适应</span>
@@ -132,10 +188,40 @@ export const StatusBar: React.FC<StatusBarProps> = ({
             type="button"
             onClick={() => onZoomAction('100')}
             aria-label="100% 原始比例"
-            title="100% 原始比例 (Ctrl+1)"
-            className="px-1.5 py-0.5 rounded hover:bg-[#23262F] hover:text-white transition-colors font-mono-tabular"
+            title="100% 局部放大 (Ctrl+1)"
+            className={`px-1.5 py-0.5 rounded transition-colors font-mono-tabular ${
+              Math.abs(zoom - 1) < 0.02
+                ? 'bg-blue-600/25 text-blue-300'
+                : 'hover:bg-[#23262F] hover:text-white'
+            }`}
           >
-            1:1
+            100%
+          </button>
+          <button
+            type="button"
+            onClick={() => onZoomAction('200')}
+            aria-label="200% 局部放大"
+            title="200% 细节检查"
+            className={`px-1.5 py-0.5 rounded transition-colors font-mono-tabular hidden sm:inline-block ${
+              Math.abs(zoom - 2) < 0.02
+                ? 'bg-blue-600/25 text-blue-300'
+                : 'hover:bg-[#23262F] hover:text-white'
+            }`}
+          >
+            200%
+          </button>
+          <button
+            type="button"
+            onClick={() => onZoomAction('400')}
+            aria-label="400% 局部放大"
+            title="400% 像素级细节"
+            className={`px-1.5 py-0.5 rounded transition-colors font-mono-tabular hidden sm:inline-block ${
+              Math.abs(zoom - 4) < 0.02
+                ? 'bg-blue-600/25 text-blue-300'
+                : 'hover:bg-[#23262F] hover:text-white'
+            }`}
+          >
+            400%
           </button>
         </div>
       </div>

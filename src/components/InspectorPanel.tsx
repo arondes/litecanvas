@@ -1,33 +1,54 @@
 import React from 'react';
 import {
+  Bookmark,
   Brush,
+  Copy,
+  Crosshair,
+  Film,
   History,
   Info,
   Layers,
   SlidersHorizontal,
   Sparkles,
+  Trash2,
 } from 'lucide-react';
 import { HistogramData } from '../engine/adjustments';
 import { AdjustmentsTab } from './AdjustmentsTab';
+import { FilmCanvasHandleMode, FilmLabTab } from './FilmLabTab';
 import { FiltersTab } from './FiltersTab';
+import { GeometryToolPanel } from './GeometryToolPanel';
 import { HistoryTab } from './HistoryTab';
 import { HistogramPanel } from './HistogramPanel';
 import { InfoTab } from './InfoTab';
 import { LayersTab } from './LayersTab';
 import { MasksTab } from './MasksTab';
+import { SnapshotsTab } from './SnapshotsTab';
 import type {
   Adjustments,
   AssetRecord,
+  AutoEnhanceAction,
+  AutoWbStrategy,
   BrushSettings,
+  ColorSamplePoint,
+  CompareMode,
+  EditSnapshot,
+  FilmLabConfig,
+  FilmRecipe,
   FilterConfig,
   FilterPreset,
+  GeometryConfig,
+  GeometryGridPreset,
+  GeometryToolMode,
+  HistoryActionType,
   HistoryEntry,
   HslAdjustments,
   ImageLayer,
   Layer,
   LocalMask,
+  RetouchSettings,
   ShapeKind,
   ShapeSettings,
+  StackDocumentMetadata,
   ToneCurves,
   ToolType,
 } from '../types/editor';
@@ -35,16 +56,33 @@ import type {
 export type InspectorTabId =
   | 'adjust'
   | 'masks'
+  | 'film'
   | 'filters'
   | 'layers'
-  | 'info'
-  | 'history';
+  | 'history'
+  | 'snapshots'
+  | 'info';
 
 interface InspectorPanelProps {
   activeTab: InspectorTabId;
   onChangeTab: (tab: InspectorTabId) => void;
   activeTool: ToolType;
   histogram: HistogramData | null;
+  showHighlightWarning: boolean;
+  showShadowWarning: boolean;
+  onToggleHighlightWarning: () => void;
+  onToggleShadowWarning: () => void;
+  colorSample: ColorSamplePoint | null;
+  onCopyHexSample: (hex: string) => void;
+  onUseSampleAsBrushColor: (hex: string) => void;
+  retouchSettings: RetouchSettings;
+  onChangeRetouchSettings: (next: RetouchSettings) => void;
+  onClearRetouchStrokes: () => void;
+  snapshots: EditSnapshot[];
+  onCreateSnapshot: (name: string) => void;
+  onApplySnapshot: (id: string) => void;
+  onRenameSnapshot: (id: string, name: string) => void;
+  onDeleteSnapshot: (id: string) => void;
   layers: Layer[];
   selectedLayerId: string | null;
   targetImageLayer: ImageLayer | null;
@@ -53,16 +91,48 @@ interface InspectorPanelProps {
   presets: FilterPreset[];
   historyEntries: HistoryEntry[];
   historyIndex: number;
+  maxHistory: number;
+  canUndo: boolean;
+  canRedo: boolean;
   brushSettings: BrushSettings;
   shapeSettings: ShapeSettings;
   selectedMaskId: string | null;
   showMaskOverlay: boolean;
   hasCopiedParams: boolean;
+  wbStrategy: AutoWbStrategy;
+  canRestorePreAuto: boolean;
+  onChangeWbStrategy: (strategy: AutoWbStrategy) => void;
+  onRunAutoEnhance: (action: AutoEnhanceAction) => void;
+  onRestorePreAuto: () => void;
   onChangeBrushSettings: (next: BrushSettings) => void;
   onChangeShapeSettings: (next: ShapeSettings) => void;
-  onUpdateAdjustments: (next: Adjustments, commitLabel?: string) => void;
+  onBeginTransaction: (actionType: HistoryActionType, description: string) => void;
+  onCommitTransaction: (description?: string, actionType?: HistoryActionType) => void;
+  onUpdateAdjustments: (
+    next: Adjustments,
+    commitLabel?: string,
+    actionType?: HistoryActionType
+  ) => void;
   onUpdateCurves: (next: ToneCurves, commitLabel?: string) => void;
   onUpdateHsl: (next: HslAdjustments, commitLabel?: string) => void;
+  onUpdateGeometry: (
+    next: GeometryConfig,
+    commitLabel?: string,
+    actionType?: HistoryActionType
+  ) => void;
+  onAutoStraighten: () => void;
+  onAutoVerticalPerspective: () => void;
+  onApplyLensProfile: (enabled: boolean) => void;
+  geometryMode: GeometryToolMode;
+  geometryGridPreset: GeometryGridPreset;
+  horizonDetectionMeta: { angleDeg: number; confidence: number } | null;
+  verticalDetectionMeta: { vertical: number; straighten: number; confidence: number } | null;
+  previewVerticalFromGuides: { vertical: number; straighten: number };
+  onChangeGeometryMode: (mode: GeometryToolMode) => void;
+  onChangeGeometryGridPreset: (preset: GeometryGridPreset) => void;
+  onApplyVerticalGuides: () => void;
+  onResetVerticalGuides: () => void;
+  onResetAllAdjustments: () => void;
   onCopyParams: () => void;
   onPasteParams: () => void;
   onActivateTool: (tool: ToolType) => void;
@@ -77,7 +147,11 @@ interface InspectorPanelProps {
   onImportImageLayer: () => void;
   onAddTextLayer: () => void;
   onAddShapeLayer: (kind: ShapeKind) => void;
+  onUndo: () => void;
+  onRedo: () => void;
   onJumpToHistory: (idx: number) => void;
+  onChangeMaxHistory: (limit: number) => void;
+  onClearHistory: () => void;
   onToggleMaskOverlay: () => void;
   onSelectMask: (id: string | null) => void;
   onCreateMask: (type: LocalMask['type']) => void;
@@ -87,6 +161,21 @@ interface InspectorPanelProps {
     commitLabel?: string
   ) => void;
   onDeleteMask: (maskId: string) => void;
+  stackDocument?: StackDocumentMetadata;
+  onReopenStackStudio?: () => void;
+  filmRecipes: FilmRecipe[];
+  compareMode: CompareMode;
+  activeFilmHandleMode: FilmCanvasHandleMode;
+  onToggleFilmHandleMode: (mode: FilmCanvasHandleMode) => void;
+  onToggleCompareOriginal: () => void;
+  onUpdateFilmLab: (
+    next: FilmLabConfig,
+    commitLabel?: string,
+    actionType?: HistoryActionType
+  ) => void;
+  onSaveFilmRecipe: (name: string, description: string, config: FilmLabConfig) => void;
+  onDeleteFilmRecipe: (id: string) => void;
+  onImportFilmRecipe: (recipe: FilmRecipe) => void;
 }
 
 const TABS: Array<{
@@ -96,10 +185,12 @@ const TABS: Array<{
 }> = [
   { id: 'adjust', label: '调色', icon: SlidersHorizontal },
   { id: 'masks', label: '局部', icon: Brush },
+  { id: 'film', label: '胶片', icon: Film },
   { id: 'filters', label: '滤镜', icon: Sparkles },
   { id: 'layers', label: '图层', icon: Layers },
-  { id: 'info', label: '信息', icon: Info },
   { id: 'history', label: '历史', icon: History },
+  { id: 'snapshots', label: '快照', icon: Bookmark },
+  { id: 'info', label: '信息', icon: Info },
 ];
 
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
@@ -107,6 +198,21 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onChangeTab,
   activeTool,
   histogram,
+  showHighlightWarning,
+  showShadowWarning,
+  onToggleHighlightWarning,
+  onToggleShadowWarning,
+  colorSample,
+  onCopyHexSample,
+  onUseSampleAsBrushColor,
+  retouchSettings,
+  onChangeRetouchSettings,
+  onClearRetouchStrokes,
+  snapshots,
+  onCreateSnapshot,
+  onApplySnapshot,
+  onRenameSnapshot,
+  onDeleteSnapshot,
   layers,
   selectedLayerId,
   targetImageLayer,
@@ -115,16 +221,40 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   presets,
   historyEntries,
   historyIndex,
+  maxHistory,
+  canUndo,
+  canRedo,
   brushSettings,
   shapeSettings,
   selectedMaskId,
   showMaskOverlay,
   hasCopiedParams,
+  wbStrategy,
+  canRestorePreAuto,
+  onChangeWbStrategy,
+  onRunAutoEnhance,
+  onRestorePreAuto,
   onChangeBrushSettings,
   onChangeShapeSettings,
+  onBeginTransaction,
+  onCommitTransaction,
   onUpdateAdjustments,
   onUpdateCurves,
   onUpdateHsl,
+  onUpdateGeometry,
+  onAutoStraighten,
+  onAutoVerticalPerspective,
+  onApplyLensProfile,
+  geometryMode,
+  geometryGridPreset,
+  horizonDetectionMeta,
+  verticalDetectionMeta,
+  previewVerticalFromGuides,
+  onChangeGeometryMode,
+  onChangeGeometryGridPreset,
+  onApplyVerticalGuides,
+  onResetVerticalGuides,
+  onResetAllAdjustments,
   onCopyParams,
   onPasteParams,
   onActivateTool,
@@ -139,17 +269,47 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onImportImageLayer,
   onAddTextLayer,
   onAddShapeLayer,
+  onUndo,
+  onRedo,
   onJumpToHistory,
+  onChangeMaxHistory,
+  onClearHistory,
   onToggleMaskOverlay,
   onSelectMask,
   onCreateMask,
   onUpdateMask,
   onDeleteMask,
+  stackDocument,
+  onReopenStackStudio,
+  filmRecipes,
+  compareMode,
+  activeFilmHandleMode,
+  onToggleFilmHandleMode,
+  onToggleCompareOriginal,
+  onUpdateFilmLab,
+  onSaveFilmRecipe,
+  onDeleteFilmRecipe,
+  onImportFilmRecipe,
 }) => {
   const isPaintingBrushMask =
     activeTab === 'masks' &&
     activeTool === 'brush' &&
     Boolean(targetImageLayer?.masks?.some((m) => m.id === selectedMaskId && m.type === 'brush'));
+
+  const isRetouchTool =
+    activeTool === 'heal' ||
+    activeTool === 'clone' ||
+    activeTool === 'blur-brush' ||
+    activeTool === 'sharpen-brush';
+
+  const retouchToolTitle =
+    activeTool === 'heal'
+      ? '修复画笔（邻域内容填补污点）'
+      : activeTool === 'clone'
+        ? '仿制图章（复制指定源区域）'
+        : activeTool === 'blur-brush'
+          ? '局部模糊画笔'
+          : '局部锐化画笔';
 
   return (
     <aside
@@ -157,9 +317,185 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       className="w-[324px] bg-[#17191E] border-l border-white/[0.08] flex flex-col shrink-0 select-none z-20"
     >
       {/* Live RGB & Luminance Histogram pinned at top */}
-      <HistogramPanel histogram={histogram} />
+      <HistogramPanel
+        histogram={histogram}
+        showHighlightWarning={showHighlightWarning}
+        showShadowWarning={showShadowWarning}
+        onToggleHighlightWarning={onToggleHighlightWarning}
+        onToggleShadowWarning={onToggleShadowWarning}
+      />
 
       {/* Contextual Tool Options Strip */}
+      {activeTool === 'picker' && (
+        <div className="px-3.5 py-2.5 bg-[#1D2027] border-b border-white/[0.08] space-y-2 shrink-0">
+          <div className="flex items-center justify-between text-xs font-semibold text-white">
+            <span className="flex items-center gap-1.5">
+              <Crosshair className="w-3.5 h-3.5 text-blue-400" />
+              <span>取色器数值读取</span>
+            </span>
+            {colorSample && (
+              <span className="font-mono-tabular text-[11px] text-[#9BA3B0]">
+                ({colorSample.x}, {colorSample.y})
+              </span>
+            )}
+          </div>
+          {colorSample ? (
+            <div className="flex items-center justify-between gap-2.5">
+              <div className="flex items-center gap-2 min-w-0">
+                <div
+                  className="w-8 h-8 rounded-md border border-white/25 shrink-0"
+                  style={{ backgroundColor: colorSample.hex }}
+                />
+                <div className="text-[11px] font-mono-tabular leading-tight space-y-0.5">
+                  <div className="text-white font-medium">
+                    RGB({colorSample.r}, {colorSample.g}, {colorSample.b})
+                  </div>
+                  <div className="text-[#9BA3B0]">
+                    {colorSample.hex} · 亮度 {colorSample.luma}
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => onCopyHexSample(colorSample.hex)}
+                  title="复制十六进制色值"
+                  className="px-2 py-1 rounded bg-[#252934] hover:bg-[#313644] text-[10px] text-[#E4E7EC] flex items-center gap-1 whitespace-nowrap"
+                >
+                  <Copy className="w-3 h-3" />
+                  <span>HEX</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onUseSampleAsBrushColor(colorSample.hex)}
+                  title="设为画笔前景色"
+                  className="px-2 py-1 rounded bg-blue-600/25 hover:bg-blue-600/40 text-[10px] text-blue-200 whitespace-nowrap"
+                >
+                  设画笔
+                </button>
+              </div>
+            </div>
+          ) : (
+            <p className="text-[11px] text-[#9BA3B0]">
+              在画布任意位置移动或点击鼠标即可实时查看该像素 RGB、亮度与色值。
+            </p>
+          )}
+        </div>
+      )}
+
+      {isRetouchTool && (
+        <div className="px-3.5 py-2.5 bg-[#1D2027] border-b border-white/[0.08] space-y-2 shrink-0">
+          <div className="flex items-center justify-between gap-2 text-xs font-semibold text-white">
+            <span className="truncate">{retouchToolTitle}</span>
+            {(targetImageLayer?.retouchStrokes?.length ?? 0) > 0 && (
+              <button
+                type="button"
+                onClick={onClearRetouchStrokes}
+                title="清空当前照片的所有修复笔触"
+                className="px-1.5 py-0.5 rounded bg-[#252934] hover:bg-red-600/30 text-[10px] text-[#C8CDD6] hover:text-red-200 flex items-center gap-1 shrink-0"
+              >
+                <Trash2 className="w-3 h-3" />
+                <span>清空</span>
+              </button>
+            )}
+          </div>
+
+          <div className="grid grid-cols-3 gap-2">
+            <div className="space-y-1">
+              <div className="flex justify-between text-[10px] text-[#9BA3B0]">
+                <span>大小</span>
+                <span className="font-mono-tabular">{retouchSettings.size}px</span>
+              </div>
+              <input
+                type="range"
+                aria-label="修复画笔大小"
+                min={8}
+                max={120}
+                value={retouchSettings.size}
+                onChange={(e) =>
+                  onChangeRetouchSettings({
+                    ...retouchSettings,
+                    size: Number(e.target.value),
+                  })
+                }
+                className="studio-slider w-full"
+              />
+            </div>
+            <div className="space-y-1">
+              <div className="flex justify-between text-[10px] text-[#9BA3B0]">
+                <span>羽化</span>
+                <span className="font-mono-tabular">{retouchSettings.feather}%</span>
+              </div>
+              <input
+                type="range"
+                aria-label="修复画笔羽化"
+                min={0}
+                max={100}
+                value={retouchSettings.feather}
+                onChange={(e) =>
+                  onChangeRetouchSettings({
+                    ...retouchSettings,
+                    feather: Number(e.target.value),
+                  })
+                }
+                className="studio-slider w-full"
+              />
+            </div>
+            <div className="space-y-1">
+              <div className="flex justify-between text-[10px] text-[#9BA3B0]">
+                <span>强度</span>
+                <span className="font-mono-tabular">
+                  {Math.round(retouchSettings.opacity * 100)}%
+                </span>
+              </div>
+              <input
+                type="range"
+                aria-label="修复画笔强度"
+                min={10}
+                max={100}
+                value={Math.round(retouchSettings.opacity * 100)}
+                onChange={(e) =>
+                  onChangeRetouchSettings({
+                    ...retouchSettings,
+                    opacity: Number(e.target.value) / 100,
+                  })
+                }
+                className="studio-slider w-full"
+              />
+            </div>
+          </div>
+
+          {activeTool === 'clone' && (
+            <div className="flex items-center justify-between gap-2 pt-0.5">
+              <button
+                type="button"
+                aria-pressed={retouchSettings.pickingCloneSource}
+                onClick={() =>
+                  onChangeRetouchSettings({
+                    ...retouchSettings,
+                    pickingCloneSource: !retouchSettings.pickingCloneSource,
+                  })
+                }
+                className={`px-2 py-1 rounded text-[11px] font-medium transition-colors whitespace-nowrap ${
+                  retouchSettings.pickingCloneSource
+                    ? 'bg-amber-500 text-black'
+                    : 'bg-[#252934] hover:bg-[#313644] text-[#E4E7EC]'
+                }`}
+              >
+                {retouchSettings.pickingCloneSource
+                  ? '请在画布点击源区域...'
+                  : '点击选取克隆源 (Alt+点)'}
+              </button>
+              <span className="text-[10px] font-mono-tabular text-[#8E96A4] whitespace-nowrap">
+                {retouchSettings.cloneSource
+                  ? `源: ${Math.round(retouchSettings.cloneSource.x * 100)}%,${Math.round(retouchSettings.cloneSource.y * 100)}%`
+                  : '默认左上方采样'}
+              </span>
+            </div>
+          )}
+        </div>
+      )}
+
       {(activeTool === 'brush' || activeTool === 'eraser') && (
         <div className="px-3.5 py-2.5 bg-[#1D2027] border-b border-white/[0.08] space-y-2 shrink-0">
           <div className="flex items-center justify-between text-xs font-semibold text-white">
@@ -168,7 +504,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 ? '画笔蒙版笔刷设置'
                 : activeTool === 'brush'
                   ? '画笔设置'
-                  : '橡皮擦设置'}
+                  : '橡皮擦设置（擦除绘制/修图笔触）'}
             </span>
             {activeTool === 'brush' && !isPaintingBrushMask && (
               <input
@@ -271,11 +607,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         </div>
       )}
 
-      {/* Inspector Tabs (6 tabs cleanly laid out) */}
+      {/* Inspector Tabs (8 single-line tabs) */}
       <div
         role="tablist"
         aria-label="属性面板标签页"
-        className="grid grid-cols-6 border-b border-white/[0.08] bg-[#14161A] p-1 gap-0.5 shrink-0"
+        className="grid grid-cols-8 border-b border-white/[0.08] bg-[#14161A] p-1 gap-0.5 shrink-0"
       >
         {TABS.map((tab) => {
           const Icon = tab.icon;
@@ -287,7 +623,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               role="tab"
               aria-selected={active}
               onClick={() => onChangeTab(tab.id)}
-              className={`py-1.5 px-0.5 rounded-md text-[11px] font-medium flex flex-col items-center justify-center gap-0.5 transition-colors whitespace-nowrap ${
+              className={`py-1.5 px-0.5 rounded-md text-[10px] font-medium flex flex-col items-center justify-center gap-0.5 transition-colors whitespace-nowrap ${
                 active
                   ? 'bg-[#252934] text-white shadow-sm'
                   : 'text-[#8E96A4] hover:text-[#E4E7EC]'
@@ -300,22 +636,58 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         })}
       </div>
 
-      {/* Tab Body */}
+      {/* Tab Body (or Standalone Geometry Studio when Geometry Tool is active) */}
       <div className="flex-1 min-h-0 overflow-hidden">
-        {activeTab === 'adjust' && (
-          <AdjustmentsTab
+        {activeTool === 'geometry' ? (
+          <GeometryToolPanel
             imageLayer={targetImageLayer}
-            histogram={histogram}
-            hasCopiedParams={hasCopiedParams}
-            onUpdateAdjustments={onUpdateAdjustments}
-            onUpdateCurves={onUpdateCurves}
-            onUpdateHsl={onUpdateHsl}
-            onCopyParams={onCopyParams}
-            onPasteParams={onPasteParams}
-            onActivateWbTool={() => onActivateTool('wb')}
-            onSaveAsPreset={onSaveCustomPreset}
+            mode={geometryMode}
+            gridPreset={geometryGridPreset}
+            horizonDetectionMeta={horizonDetectionMeta}
+            verticalDetectionMeta={verticalDetectionMeta}
+            previewVerticalFromGuides={previewVerticalFromGuides}
+            onChangeMode={onChangeGeometryMode}
+            onChangeGridPreset={onChangeGeometryGridPreset}
+            onBeginTransaction={onBeginTransaction}
+            onCommitTransaction={onCommitTransaction}
+            onUpdateGeometry={onUpdateGeometry}
+            onAutoStraighten={onAutoStraighten}
+            onAutoVerticalPerspective={onAutoVerticalPerspective}
+            onApplyVerticalGuides={onApplyVerticalGuides}
+            onResetVerticalGuides={onResetVerticalGuides}
+            onApplyLensProfile={onApplyLensProfile}
+            onDone={() => onActivateTool('move')}
           />
-        )}
+        ) : (
+          <>
+            {activeTab === 'adjust' && (
+              <AdjustmentsTab
+                imageLayer={targetImageLayer}
+                histogram={histogram}
+                hasCopiedParams={hasCopiedParams}
+                isRawSource={Boolean(targetAsset?.exif?.fileFormat.startsWith('RAW'))}
+                wbStrategy={wbStrategy}
+                canRestorePreAuto={canRestorePreAuto}
+                onChangeWbStrategy={onChangeWbStrategy}
+                onRunAutoEnhance={onRunAutoEnhance}
+                onRestorePreAuto={onRestorePreAuto}
+                onBeginTransaction={onBeginTransaction}
+                onCommitTransaction={onCommitTransaction}
+                onUpdateAdjustments={onUpdateAdjustments}
+                onUpdateCurves={onUpdateCurves}
+                onUpdateHsl={onUpdateHsl}
+                onUpdateGeometry={onUpdateGeometry}
+                onAutoStraighten={onAutoStraighten}
+                onAutoVerticalPerspective={onAutoVerticalPerspective}
+                onOpenGeometryTool={() => onActivateTool('geometry')}
+                onApplyLensProfile={onApplyLensProfile}
+                onResetAllAdjustments={onResetAllAdjustments}
+                onCopyParams={onCopyParams}
+                onPasteParams={onPasteParams}
+                onActivateWbTool={() => onActivateTool('wb')}
+                onSaveAsPreset={onSaveCustomPreset}
+              />
+            )}
         {activeTab === 'masks' && (
           <MasksTab
             imageLayer={targetImageLayer}
@@ -324,9 +696,31 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             onToggleMaskOverlay={onToggleMaskOverlay}
             onSelectMask={onSelectMask}
             onCreateMask={onCreateMask}
+            onBeginTransaction={onBeginTransaction}
+            onCommitTransaction={onCommitTransaction}
             onUpdateMask={onUpdateMask}
             onDeleteMask={onDeleteMask}
             onActivateTool={onActivateTool}
+          />
+        )}
+        {activeTab === 'film' && (
+          <FilmLabTab
+            imageLayer={targetImageLayer}
+            sourceImage={targetSourceImage}
+            customRecipes={filmRecipes}
+            compareMode={compareMode}
+            hasCopiedParams={hasCopiedParams}
+            activeFilmHandleMode={activeFilmHandleMode}
+            onToggleFilmHandleMode={onToggleFilmHandleMode}
+            onToggleCompareOriginal={onToggleCompareOriginal}
+            onBeginTransaction={onBeginTransaction}
+            onCommitTransaction={onCommitTransaction}
+            onUpdateFilmLab={onUpdateFilmLab}
+            onSaveFilmRecipe={onSaveFilmRecipe}
+            onDeleteFilmRecipe={onDeleteFilmRecipe}
+            onImportFilmRecipe={onImportFilmRecipe}
+            onCopyParams={onCopyParams}
+            onPasteParams={onPasteParams}
           />
         )}
         {activeTab === 'filters' && (
@@ -334,6 +728,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             imageLayer={targetImageLayer}
             sourceImage={targetSourceImage}
             presets={presets}
+            onBeginTransaction={onBeginTransaction}
+            onCommitTransaction={onCommitTransaction}
             onChangeFilter={onChangeFilter}
             onDeleteCustomPreset={onDeleteCustomPreset}
           />
@@ -343,6 +739,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             layers={layers}
             selectedLayerId={selectedLayerId}
             onSelectLayer={onSelectLayer}
+            onBeginTransaction={onBeginTransaction}
+            onCommitTransaction={onCommitTransaction}
             onUpdateLayer={onUpdateLayer}
             onReorderLayer={onReorderLayer}
             onDuplicateLayer={onDuplicateLayer}
@@ -350,15 +748,35 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             onImportImageLayer={onImportImageLayer}
             onAddTextLayer={onAddTextLayer}
             onAddShapeLayer={onAddShapeLayer}
+            stackDocument={stackDocument}
+            onReopenStackStudio={onReopenStackStudio}
           />
         )}
-        {activeTab === 'info' && <InfoTab asset={targetAsset} />}
         {activeTab === 'history' && (
           <HistoryTab
             entries={historyEntries}
             currentIndex={historyIndex}
+            maxHistory={maxHistory}
+            canUndo={canUndo}
+            canRedo={canRedo}
+            onUndo={onUndo}
+            onRedo={onRedo}
             onJumpToIndex={onJumpToHistory}
+            onChangeMaxHistory={onChangeMaxHistory}
+            onClearHistory={onClearHistory}
           />
+        )}
+        {activeTab === 'snapshots' && (
+          <SnapshotsTab
+            snapshots={snapshots}
+            onCreateSnapshot={onCreateSnapshot}
+            onApplySnapshot={onApplySnapshot}
+            onRenameSnapshot={onRenameSnapshot}
+            onDeleteSnapshot={onDeleteSnapshot}
+          />
+        )}
+            {activeTab === 'info' && <InfoTab asset={targetAsset} />}
+          </>
         )}
       </div>
     </aside>

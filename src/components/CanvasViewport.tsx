@@ -1,5 +1,20 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Check, RotateCcw, Upload, X } from 'lucide-react';
+import { createPortal } from 'react-dom';
+import {
+  Check,
+  Compass,
+  Download,
+  FlipHorizontal,
+  FlipVertical,
+  Grid3X3,
+  RotateCcw,
+  RotateCw,
+  Save,
+  Scan,
+  Upload,
+  X,
+  ZoomIn,
+} from 'lucide-react';
 import {
   clamp,
   clampCropRect,
@@ -7,22 +22,42 @@ import {
   getAspectRatioNumeric,
   hitTestLayers,
 } from '../engine/adjustments';
-import { LoadedImageCache, renderProjectToCanvas } from '../engine/canvasRenderer';
+import {
+  LoadedImageCache,
+  renderClippingOverlay,
+  renderProjectToCanvas,
+} from '../engine/canvasRenderer';
+import {
+  cloneGeometry,
+  computeStraightenFromLine,
+  createDefaultFourPointQuad,
+} from '../engine/geometryAndRetouch';
 import type {
   BrushSettings,
+  ColorSamplePoint,
   CompareMode,
   CropAspectRatio,
   CropRect,
   FilterPreset,
+  FourPointQuad,
+  GeometryConfig,
+  GeometryGridPreset,
+  GeometryLineSegment,
+  GeometryToolMode,
+  GuideOverlayType,
+  HistoryActionType,
   ImageLayer,
   Layer,
   LocalMask,
   MaskBrushStroke,
   PaintStroke,
   ProjectState,
+  RetouchSettings,
+  RetouchStroke,
   ShapeSettings,
   ToolType,
 } from '../types/editor';
+import type { FilmCanvasHandleMode } from './FilmLabTab';
 
 interface CanvasViewportProps {
   projectState: ProjectState;
@@ -36,10 +71,13 @@ interface CanvasViewportProps {
   isMaskBrushMode: boolean;
   zoom: number;
   pan: { x: number; y: number };
-  showGrid: boolean;
+  guideType: GuideOverlayType;
+  showHighlightWarning: boolean;
+  showShadowWarning: boolean;
   compareMode: CompareMode;
   splitPosition: number;
   brushSettings: BrushSettings;
+  retouchSettings: RetouchSettings;
   shapeSettings: ShapeSettings;
   cropAspect: CropAspectRatio;
   customCropRatio: { w: number; h: number };
@@ -50,6 +88,8 @@ interface CanvasViewportProps {
   onZoomWheel: (deltaY: number) => void;
   onFitWindow: () => void;
   onSelectLayer: (id: string | null) => void;
+  onBeginTransaction: (actionType: HistoryActionType, description: string) => void;
+  onCommitTransaction: (description?: string, actionType?: HistoryActionType) => void;
   onTransformLayer: (
     id: string,
     nextTransform: Layer['transform'],
@@ -58,6 +98,10 @@ interface CanvasViewportProps {
   onPlaceTextAt: (x: number, y: number) => void;
   onPlaceShapeAt: (x: number, y: number, kind: ShapeSettings['shapeKind']) => void;
   onPaintStroke: (stroke: PaintStroke, commit: boolean) => void;
+  onRetouchStroke: (stroke: RetouchStroke, commit: boolean) => void;
+  onEraseRetouchAt: (nx: number, ny: number, radiusNorm: number) => void;
+  onSetCloneSource: (nx: number, ny: number) => void;
+  onSampleColor: (sample: ColorSamplePoint) => void;
   onMaskBrushStroke: (maskId: string, stroke: MaskBrushStroke, commit: boolean) => void;
   onUpdateMaskGeometry: (
     maskId: string,
@@ -69,11 +113,43 @@ interface CanvasViewportProps {
   onChangeCustomCropRatio: (ratio: { w: number; h: number }) => void;
   onChangeCropRect: (rect: CropRect) => void;
   onChangeStraightenAngle: (angle: number) => void;
+  onAutoStraightenInCrop?: () => void;
   onConfirmCrop: () => void;
   onCancelCrop: () => void;
   onDoubleClickTextLayer: (layerId: string) => void;
   onDropImageFile: (file: File) => void;
   onCanvasRendered?: (canvas: HTMLCanvasElement) => void;
+  activeFilmHandleMode?: FilmCanvasHandleMode;
+  onUpdateFilmPoint?: (mode: 'vignette' | 'lightLeak', nx: number, ny: number) => void;
+  geometryMode: GeometryToolMode;
+  geometryGridPreset: GeometryGridPreset;
+  horizonGuideLine: GeometryLineSegment;
+  verticalGuides: { left: GeometryLineSegment; right: GeometryLineSegment };
+  onChangeGeometryMode: (mode: GeometryToolMode) => void;
+  onChangeGeometryGridPreset: (preset: GeometryGridPreset) => void;
+  onChangeHorizonGuideLine: (line: GeometryLineSegment) => void;
+  onCommitHorizonLine: (p1: { x: number; y: number }, p2: { x: number; y: number }) => void;
+  onChangeVerticalGuides: (guides: {
+    left: GeometryLineSegment;
+    right: GeometryLineSegment;
+  }) => void;
+  onApplyVerticalGuides: () => void;
+  onAutoStraighten: () => void;
+  onAutoVerticalPerspective: () => void;
+  onUpdateGeometry: (
+    next: GeometryConfig,
+    commitLabel?: string,
+    actionType?: HistoryActionType
+  ) => void;
+  onExitGeometryTool: () => void;
+  onZoom100?: () => void;
+  onZoom200?: () => void;
+  onZoom400?: () => void;
+  onRotate90?: () => void;
+  onFlipHorizontal?: () => void;
+  onFlipVertical?: () => void;
+  onOpenExport?: () => void;
+  onSaveProject?: () => void;
   viewportRef: React.RefObject<HTMLDivElement | null>;
 }
 
@@ -121,6 +197,13 @@ type DragState =
       stroke: PaintStroke;
     }
   | {
+      kind: 'retouch';
+      stroke: RetouchStroke;
+    }
+  | {
+      kind: 'erase-retouch';
+    }
+  | {
       kind: 'mask-brush';
       maskId: string;
       stroke: MaskBrushStroke;
@@ -136,6 +219,31 @@ type DragState =
       maskId: string;
       mode: 'center' | 'radius';
       origRadial: NonNullable<LocalMask['radial']>;
+    }
+  | {
+      kind: 'film-point-handle';
+      mode: 'vignette' | 'lightLeak';
+    }
+  | {
+      kind: 'horizon-draw';
+      p1: { x: number; y: number };
+      p2: { x: number; y: number };
+    }
+  | {
+      kind: 'horizon-endpoint';
+      endpoint: 'p1' | 'p2';
+      origLine: GeometryLineSegment;
+    }
+  | {
+      kind: 'vertical-guide-handle';
+      side: 'left' | 'right';
+      endpoint: 'p1' | 'p2';
+      origGuide: GeometryLineSegment;
+    }
+  | {
+      kind: 'four-point-handle';
+      corner: keyof FourPointQuad;
+      origQuad: FourPointQuad;
     };
 
 const CROP_RATIOS: Array<{ id: CropAspectRatio; label: string }> = [
@@ -179,10 +287,13 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   isMaskBrushMode,
   zoom,
   pan,
-  showGrid,
+  guideType,
+  showHighlightWarning,
+  showShadowWarning,
   compareMode,
   splitPosition,
   brushSettings,
+  retouchSettings,
   shapeSettings,
   cropAspect,
   customCropRatio,
@@ -193,10 +304,16 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   onZoomWheel,
   onFitWindow,
   onSelectLayer,
+  onBeginTransaction,
+  onCommitTransaction,
   onTransformLayer,
   onPlaceTextAt,
   onPlaceShapeAt,
   onPaintStroke,
+  onRetouchStroke,
+  onEraseRetouchAt,
+  onSetCloneSource,
+  onSampleColor,
   onMaskBrushStroke,
   onUpdateMaskGeometry,
   onPickWhiteBalance,
@@ -204,14 +321,40 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   onChangeCustomCropRatio,
   onChangeCropRect,
   onChangeStraightenAngle,
+  onAutoStraightenInCrop,
   onConfirmCrop,
   onCancelCrop,
   onDoubleClickTextLayer,
   onDropImageFile,
   onCanvasRendered,
+  activeFilmHandleMode = null,
+  onUpdateFilmPoint,
+  geometryMode,
+  geometryGridPreset,
+  horizonGuideLine,
+  verticalGuides,
+  onChangeGeometryMode,
+  onChangeGeometryGridPreset,
+  onChangeHorizonGuideLine,
+  onCommitHorizonLine,
+  onChangeVerticalGuides,
+  onApplyVerticalGuides,
+  onAutoStraighten,
+  onAutoVerticalPerspective,
+  onUpdateGeometry,
+  onExitGeometryTool,
+  onZoom100,
+  onZoom200,
+  onZoom400,
+  onRotate90,
+  onFlipHorizontal,
+  onFlipVertical,
+  onOpenExport,
+  onSaveProject,
   viewportRef,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const clipOverlayCanvasRef = useRef<HTMLCanvasElement>(null);
   const originalCanvasRef = useRef<HTMLCanvasElement>(null);
   const artboardRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<DragState | null>(null);
@@ -241,7 +384,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     };
   }, []);
 
-  // Re-render primary canvas whenever project state, images, mask overlay, or compare mode changes
+  // Re-render primary canvas whenever project state, images, mask overlay, clipping warnings, or compare mode changes
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -257,6 +400,15 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       overlayMask: showMaskOverlay ? selectedMask : null,
     });
     onCanvasRendered?.(canvas);
+
+    if (clipOverlayCanvasRef.current && (showHighlightWarning || showShadowWarning)) {
+      renderClippingOverlay(
+        canvas,
+        clipOverlayCanvasRef.current,
+        showHighlightWarning,
+        showShadowWarning
+      );
+    }
 
     if (
       (compareMode === 'side-by-side' || compareMode === 'split') &&
@@ -277,6 +429,8 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     showMaskOverlay,
     selectedMask,
     targetImageLayer,
+    showHighlightWarning,
+    showShadowWarning,
     onCanvasRendered,
   ]);
 
@@ -287,6 +441,30 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       x: (clientX - rect.left) / zoom,
       y: (clientY - rect.top) / zoom,
     };
+  };
+
+  const sampleRenderedColorAt = (canvasX: number, canvasY: number) => {
+    const canvas = canvasRef.current;
+    if (!canvas || canvas.width === 0 || canvas.height === 0) return;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return;
+    const px = clamp(Math.round(canvasX), 0, canvas.width - 1);
+    const py = clamp(Math.round(canvasY), 0, canvas.height - 1);
+    const data = ctx.getImageData(px, py, 1, 1).data;
+    const r = data[0];
+    const g = data[1];
+    const b = data[2];
+    const toHex = (v: number) => v.toString(16).padStart(2, '0').toUpperCase();
+    const luma = Math.round(0.2126 * r + 0.7152 * g + 0.0722 * b);
+    onSampleColor({
+      x: px,
+      y: py,
+      r,
+      g,
+      b,
+      luma,
+      hex: `#${toHex(r)}${toHex(g)}${toHex(b)}`,
+    });
   };
 
   const sampleOriginalPixelAt = (canvasX: number, canvasY: number) => {
@@ -328,6 +506,11 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       return;
     }
 
+    if (activeTool === 'picker') {
+      sampleRenderedColorAt(pt.x, pt.y);
+      return;
+    }
+
     if (activeTool === 'text') {
       onPlaceTextAt(pt.x, pt.y);
       return;
@@ -339,6 +522,19 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     }
 
     if (
+      activeTool === 'geometry' &&
+      geometryMode === 'horizon-line' &&
+      targetImageLayer
+    ) {
+      e.currentTarget.setPointerCapture(e.pointerId);
+      const norm = canvasPtToImageNorm(pt.x, pt.y, targetImageLayer);
+      const p = { x: norm.nx, y: norm.ny };
+      dragRef.current = { kind: 'horizon-draw', p1: p, p2: p };
+      onChangeHorizonGuideLine({ x1: p.x, y1: p.y, x2: p.x, y2: p.y });
+      return;
+    }
+
+    if (
       activeTool === 'brush' &&
       isMaskBrushMode &&
       selectedMask &&
@@ -346,6 +542,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       targetImageLayer
     ) {
       e.currentTarget.setPointerCapture(e.pointerId);
+      onBeginTransaction('mask_brush', '绘制画笔蒙版');
       const norm = canvasPtToImageNorm(pt.x, pt.y, targetImageLayer);
       const stroke: MaskBrushStroke = {
         id: `mstroke_${Date.now()}`,
@@ -359,8 +556,85 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       return;
     }
 
-    if (activeTool === 'brush' || activeTool === 'eraser') {
+    if (
+      (activeTool === 'heal' ||
+        activeTool === 'clone' ||
+        activeTool === 'blur-brush' ||
+        activeTool === 'sharpen-brush') &&
+      targetImageLayer
+    ) {
+      const norm = canvasPtToImageNorm(pt.x, pt.y, targetImageLayer);
+      if (
+        activeTool === 'clone' &&
+        (e.altKey || retouchSettings.pickingCloneSource)
+      ) {
+        onSetCloneSource(norm.nx, norm.ny);
+        return;
+      }
+
       e.currentTarget.setPointerCapture(e.pointerId);
+      const mappedTool: RetouchStroke['tool'] =
+        activeTool === 'heal'
+          ? 'heal'
+          : activeTool === 'clone'
+            ? 'clone'
+            : activeTool === 'blur-brush'
+              ? 'blur'
+              : 'sharpen';
+      const label =
+        mappedTool === 'heal'
+          ? '修复画笔涂抹'
+          : mappedTool === 'clone'
+            ? '仿制图章绘制'
+            : mappedTool === 'blur'
+              ? '局部模糊画笔'
+              : '局部锐化画笔';
+      onBeginTransaction('retouch_stroke', label);
+
+      const sourceOffset =
+        mappedTool === 'clone'
+          ? retouchSettings.cloneSource
+            ? {
+                dx: retouchSettings.cloneSource.x - norm.nx,
+                dy: retouchSettings.cloneSource.y - norm.ny,
+              }
+            : { dx: -0.08, dy: -0.06 }
+          : undefined;
+
+      const stroke: RetouchStroke = {
+        id: `retouch_${Date.now()}`,
+        tool: mappedTool,
+        size: retouchSettings.size * 1.4,
+        feather: retouchSettings.feather,
+        opacity: retouchSettings.opacity,
+        ...(sourceOffset ? { sourceOffset } : {}),
+        points: [{ x: norm.nx, y: norm.ny }],
+      };
+      dragRef.current = { kind: 'retouch', stroke };
+      onRetouchStroke(stroke, false);
+      return;
+    }
+
+    if (activeTool === 'brush' || activeTool === 'eraser') {
+      if (
+        activeTool === 'eraser' &&
+        selectedLayer?.type === 'image' &&
+        (selectedLayer.retouchStrokes?.length ?? 0) > 0
+      ) {
+        e.currentTarget.setPointerCapture(e.pointerId);
+        onBeginTransaction('retouch_stroke', '橡皮擦清除修复笔触');
+        const norm = canvasPtToImageNorm(pt.x, pt.y, selectedLayer);
+        const radiusNorm = Math.max(0.015, brushSettings.size / 1000);
+        dragRef.current = { kind: 'erase-retouch' };
+        onEraseRetouchAt(norm.nx, norm.ny, radiusNorm);
+        return;
+      }
+
+      e.currentTarget.setPointerCapture(e.pointerId);
+      onBeginTransaction(
+        'paint_stroke',
+        activeTool === 'eraser' ? '橡皮擦涂抹' : '画笔绘制'
+      );
       const stroke: PaintStroke = {
         id: `stroke_${Date.now()}`,
         mode: activeTool === 'eraser' ? 'eraser' : 'brush',
@@ -379,6 +653,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       if (hit) {
         onSelectLayer(hit.id);
         e.currentTarget.setPointerCapture(e.pointerId);
+        onBeginTransaction('layer_transform', '移动图层位置');
         dragRef.current = {
           kind: 'move-layer',
           layerId: hit.id,
@@ -396,7 +671,20 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current;
-    if (!drag) return;
+    if (!drag) {
+      if (activeTool === 'picker' && compareMode !== 'side-by-side') {
+        const pt = clientToCanvas(e.clientX, e.clientY);
+        if (
+          pt.x >= 0 &&
+          pt.y >= 0 &&
+          pt.x <= projectState.project.width &&
+          pt.y <= projectState.project.height
+        ) {
+          sampleRenderedColorAt(pt.x, pt.y);
+        }
+      }
+      return;
+    }
 
     if (drag.kind === 'pan') {
       onChangePan({
@@ -415,6 +703,75 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     }
 
     const pt = clientToCanvas(e.clientX, e.clientY);
+
+    if (drag.kind === 'film-point-handle' && targetImageLayer && onUpdateFilmPoint) {
+      const norm = canvasPtToImageNorm(pt.x, pt.y, targetImageLayer);
+      onUpdateFilmPoint(drag.mode, norm.nx, norm.ny);
+      return;
+    }
+
+    if (drag.kind === 'horizon-draw' && targetImageLayer) {
+      const norm = canvasPtToImageNorm(pt.x, pt.y, targetImageLayer);
+      drag.p2 = { x: norm.nx, y: norm.ny };
+      onChangeHorizonGuideLine({
+        x1: drag.p1.x,
+        y1: drag.p1.y,
+        x2: drag.p2.x,
+        y2: drag.p2.y,
+      });
+      return;
+    }
+
+    if (drag.kind === 'horizon-endpoint' && targetImageLayer) {
+      const norm = canvasPtToImageNorm(pt.x, pt.y, targetImageLayer);
+      const nextLine =
+        drag.endpoint === 'p1'
+          ? { ...drag.origLine, x1: norm.nx, y1: norm.ny }
+          : { ...drag.origLine, x2: norm.nx, y2: norm.ny };
+      drag.origLine = nextLine;
+      onChangeHorizonGuideLine(nextLine);
+      return;
+    }
+
+    if (drag.kind === 'vertical-guide-handle' && targetImageLayer) {
+      const norm = canvasPtToImageNorm(pt.x, pt.y, targetImageLayer);
+      const nextGuide =
+        drag.endpoint === 'p1'
+          ? { ...drag.origGuide, x1: norm.nx, y1: norm.ny }
+          : { ...drag.origGuide, x2: norm.nx, y2: norm.ny };
+      drag.origGuide = nextGuide;
+      onChangeVerticalGuides({
+        ...verticalGuides,
+        [drag.side]: nextGuide,
+      });
+      return;
+    }
+
+    if (drag.kind === 'four-point-handle' && targetImageLayer) {
+      const rect = artboardRef.current?.getBoundingClientRect();
+      // Allow slightly extended coords -0.15..1.15 relative to layer box
+      const dx = pt.x - targetImageLayer.transform.x;
+      const dy = pt.y - targetImageLayer.transform.y;
+      const rad = (-targetImageLayer.transform.rotation * Math.PI) / 180;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      const lx = (dx * cos - dy * sin) / (targetImageLayer.transform.scaleX || 1);
+      const ly = (dx * sin + dy * cos) / (targetImageLayer.transform.scaleY || 1);
+      const nx = rect
+        ? clamp(lx / Math.max(1, targetImageLayer.transform.width) + 0.5, -0.15, 1.15)
+        : 0;
+      const ny = rect
+        ? clamp(ly / Math.max(1, targetImageLayer.transform.height) + 0.5, -0.15, 1.15)
+        : 0;
+      const nextQuad: FourPointQuad = {
+        ...drag.origQuad,
+        [drag.corner]: { x: Number(nx.toFixed(4)), y: Number(ny.toFixed(4)) },
+      };
+      drag.origQuad = nextQuad;
+      const baseGeo = cloneGeometry(targetImageLayer.geometry);
+      onUpdateGeometry({ ...baseGeo, fourPoint: nextQuad });
+      return;
+    }
 
     if (drag.kind === 'mask-brush' && targetImageLayer) {
       const norm = canvasPtToImageNorm(pt.x, pt.y, targetImageLayer);
@@ -454,6 +811,24 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           radial: { ...drag.origRadial, rx, ry },
         });
       }
+      return;
+    }
+
+    if (drag.kind === 'retouch' && targetImageLayer) {
+      const norm = canvasPtToImageNorm(pt.x, pt.y, targetImageLayer);
+      const updated: RetouchStroke = {
+        ...drag.stroke,
+        points: [...drag.stroke.points, { x: norm.nx, y: norm.ny }],
+      };
+      drag.stroke = updated;
+      onRetouchStroke(updated, false);
+      return;
+    }
+
+    if (drag.kind === 'erase-retouch' && selectedLayer?.type === 'image') {
+      const norm = canvasPtToImageNorm(pt.x, pt.y, selectedLayer);
+      const radiusNorm = Math.max(0.015, brushSettings.size / 1000);
+      onEraseRetouchAt(norm.nx, norm.ny, radiusNorm);
       return;
     }
 
@@ -578,39 +953,39 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
 
     if (drag.kind === 'paint') {
       onPaintStroke(drag.stroke, true);
+    } else if (drag.kind === 'retouch') {
+      onRetouchStroke(drag.stroke, true);
+    } else if (drag.kind === 'erase-retouch') {
+      onCommitTransaction('橡皮擦清除修复笔触', 'retouch_stroke');
     } else if (drag.kind === 'mask-brush') {
       onMaskBrushStroke(drag.maskId, drag.stroke, true);
-    } else if (drag.kind === 'mask-linear-handle' && selectedMask?.linear) {
-      onUpdateMaskGeometry(
-        drag.maskId,
-        { linear: selectedMask.linear },
-        '调整线性渐变范围'
+    } else if (drag.kind === 'mask-linear-handle') {
+      onCommitTransaction('调整线性渐变范围', 'mask_update');
+    } else if (drag.kind === 'mask-radial-handle') {
+      onCommitTransaction('调整径向渐变范围', 'mask_update');
+    } else if (drag.kind === 'film-point-handle') {
+      onCommitTransaction(
+        drag.mode === 'vignette' ? '拖动暗角中心位置' : '拖动漏光中心位置',
+        'film_effect'
       );
-    } else if (drag.kind === 'mask-radial-handle' && selectedMask?.radial) {
-      onUpdateMaskGeometry(
-        drag.maskId,
-        { radial: selectedMask.radial },
-        '调整径向渐变范围'
+    } else if (drag.kind === 'horizon-draw') {
+      const dist = Math.hypot(drag.p2.x - drag.p1.x, drag.p2.y - drag.p1.y);
+      if (dist > 0.015) {
+        onCommitHorizonLine(drag.p1, drag.p2);
+      }
+    } else if (drag.kind === 'horizon-endpoint') {
+      onCommitHorizonLine(
+        { x: drag.origLine.x1, y: drag.origLine.y1 },
+        { x: drag.origLine.x2, y: drag.origLine.y2 }
       );
+    } else if (drag.kind === 'four-point-handle') {
+      onCommitTransaction('四点透视校正', 'four_point_perspective');
     } else if (drag.kind === 'move-layer') {
-      const current = projectState.layers.find((l) => l.id === drag.layerId);
-      if (
-        current &&
-        (current.transform.x !== drag.origTransform.x ||
-          current.transform.y !== drag.origTransform.y)
-      ) {
-        onTransformLayer(drag.layerId, current.transform, '移动图层位置');
-      }
+      onCommitTransaction('移动图层位置', 'layer_transform');
     } else if (drag.kind === 'resize-layer') {
-      const current = projectState.layers.find((l) => l.id === drag.layerId);
-      if (current) {
-        onTransformLayer(drag.layerId, current.transform, '缩放图层');
-      }
+      onCommitTransaction('缩放图层', 'layer_transform');
     } else if (drag.kind === 'rotate-layer') {
-      const current = projectState.layers.find((l) => l.id === drag.layerId);
-      if (current) {
-        onTransformLayer(drag.layerId, current.transform, '旋转图层');
-      }
+      onCommitTransaction('旋转图层', 'layer_transform');
     }
   };
 
@@ -641,13 +1016,46 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   const cursorClass =
     spacePressed || activeTool === 'hand'
       ? 'cursor-grab active:cursor-grabbing'
-      : activeTool === 'wb' ||
-          activeTool === 'brush' ||
-          activeTool === 'eraser' ||
-          activeTool === 'text' ||
-          activeTool === 'shape'
+      : activeTool === 'geometry' && geometryMode === 'horizon-line'
         ? 'cursor-crosshair'
-        : 'cursor-default';
+        : activeTool === 'wb' ||
+            activeTool === 'picker' ||
+            activeTool === 'heal' ||
+            activeTool === 'clone' ||
+            activeTool === 'blur-brush' ||
+            activeTool === 'sharpen-brush' ||
+            activeTool === 'brush' ||
+            activeTool === 'eraser' ||
+            activeTool === 'text' ||
+            activeTool === 'shape'
+          ? 'cursor-crosshair'
+          : 'cursor-default';
+
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
+
+  // Global dismiss listener for context menu
+  useEffect(() => {
+    if (!contextMenu) return;
+    const handleGlobalPointerDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('.canvas-context-menu')) return;
+      setContextMenu(null);
+    };
+    const handleGlobalKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setContextMenu(null);
+      }
+    };
+    const timer = setTimeout(() => {
+      window.addEventListener('pointerdown', handleGlobalPointerDown);
+      window.addEventListener('keydown', handleGlobalKeyDown);
+    }, 0);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener('pointerdown', handleGlobalPointerDown);
+      window.removeEventListener('keydown', handleGlobalKeyDown);
+    };
+  }, [contextMenu]);
 
   return (
     <main
@@ -656,6 +1064,13 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       onPointerDown={handleViewportPointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        setContextMenu({ x: e.clientX, y: e.clientY });
+      }}
+      onClick={() => {
+        if (contextMenu) setContextMenu(null);
+      }}
       onDoubleClick={(e) => {
         if (e.target === e.currentTarget || activeTool === 'hand') {
           onFitWindow();
@@ -681,6 +1096,169 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       }}
       className={`relative flex-1 bg-[#111215] overflow-hidden select-none ${cursorClass}`}
     >
+      {/* Context Menu Overlay rendered in Portal for perfect screen positioning */}
+      {contextMenu &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            role="menu"
+            aria-label="画布右键快捷菜单"
+            className="canvas-context-menu fixed z-[99999] bg-[#1A1D24]/98 backdrop-blur-md border border-white/[0.14] rounded-xl shadow-[0_20px_50px_rgba(0,0,0,0.7)] py-1.5 min-w-[210px] text-xs text-[#E4E7EC] select-none"
+            style={{
+              left: Math.max(8, Math.min(contextMenu.x, window.innerWidth - 220)),
+              top: Math.max(8, Math.min(contextMenu.y, window.innerHeight - 360)),
+            }}
+            onPointerDown={(e) => {
+              e.stopPropagation();
+            }}
+            onPointerUp={(e) => {
+              e.stopPropagation();
+            }}
+            onClick={(e) => e.stopPropagation()}
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            <div className="px-3 py-1 text-[10px] font-semibold text-[#8E96A4] uppercase tracking-wider border-b border-white/[0.08] mb-1 flex items-center justify-between">
+              <span>画布快捷操作</span>
+              <span className="text-[9px] text-[#636B78] font-normal">ESC 关闭</span>
+            </div>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setContextMenu(null);
+                onZoom100?.();
+              }}
+              className="w-full text-left px-3 py-1.5 hover:bg-blue-600/35 hover:text-white flex items-center justify-between transition-colors group cursor-pointer"
+            >
+              <div className="flex items-center gap-2">
+                <ZoomIn className="w-3.5 h-3.5 text-blue-400 group-hover:text-blue-300" />
+                <span>100% 原始比例</span>
+              </div>
+              <span className="text-[10px] text-[#8E96A4] group-hover:text-white/80 font-mono">1:1</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setContextMenu(null);
+                onFitWindow();
+              }}
+              className="w-full text-left px-3 py-1.5 hover:bg-blue-600/35 hover:text-white flex items-center justify-between transition-colors group cursor-pointer"
+            >
+              <div className="flex items-center gap-2">
+                <Scan className="w-3.5 h-3.5 text-sky-400 group-hover:text-sky-300" />
+                <span>适应窗口</span>
+              </div>
+              <span className="text-[10px] text-[#8E96A4] group-hover:text-white/80 font-mono">Ctrl+0</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setContextMenu(null);
+                onZoom200?.();
+              }}
+              className="w-full text-left px-3 py-1.5 hover:bg-blue-600/35 hover:text-white flex items-center justify-between transition-colors group cursor-pointer"
+            >
+              <div className="flex items-center gap-2">
+                <ZoomIn className="w-3.5 h-3.5 text-[#8E96A4] group-hover:text-white" />
+                <span>200% 局部放大</span>
+              </div>
+              <span className="text-[10px] text-[#8E96A4] group-hover:text-white/80 font-mono">200%</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setContextMenu(null);
+                onZoom400?.();
+              }}
+              className="w-full text-left px-3 py-1.5 hover:bg-blue-600/35 hover:text-white flex items-center justify-between transition-colors group cursor-pointer"
+            >
+              <div className="flex items-center gap-2">
+                <ZoomIn className="w-3.5 h-3.5 text-[#8E96A4] group-hover:text-white" />
+                <span>400% 局部放大</span>
+              </div>
+              <span className="text-[10px] text-[#8E96A4] group-hover:text-white/80 font-mono">400%</span>
+            </button>
+
+            <div className="my-1 border-t border-white/[0.08]" />
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setContextMenu(null);
+                onRotate90?.();
+              }}
+              className="w-full text-left px-3 py-1.5 hover:bg-blue-600/35 hover:text-white flex items-center justify-between transition-colors group cursor-pointer"
+            >
+              <div className="flex items-center gap-2">
+                <RotateCw className="w-3.5 h-3.5 text-amber-400 group-hover:text-amber-300" />
+                <span>顺时针旋转 90°</span>
+              </div>
+              <span className="text-[10px] text-[#8E96A4] group-hover:text-white/80 font-mono">90°</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setContextMenu(null);
+                onFlipHorizontal?.();
+              }}
+              className="w-full text-left px-3 py-1.5 hover:bg-blue-600/35 hover:text-white flex items-center gap-2 transition-colors group cursor-pointer"
+            >
+              <FlipHorizontal className="w-3.5 h-3.5 text-emerald-400 group-hover:text-emerald-300" />
+              <span>水平翻转</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setContextMenu(null);
+                onFlipVertical?.();
+              }}
+              className="w-full text-left px-3 py-1.5 hover:bg-blue-600/35 hover:text-white flex items-center gap-2 transition-colors group cursor-pointer"
+            >
+              <FlipVertical className="w-3.5 h-3.5 text-teal-400 group-hover:text-teal-300" />
+              <span>垂直翻转</span>
+            </button>
+
+            <div className="my-1 border-t border-white/[0.08]" />
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setContextMenu(null);
+                onOpenExport?.();
+              }}
+              className="w-full text-left px-3 py-1.5 hover:bg-blue-600/35 hover:text-white flex items-center justify-between transition-colors group cursor-pointer"
+            >
+              <div className="flex items-center gap-2">
+                <Download className="w-3.5 h-3.5 text-indigo-400 group-hover:text-indigo-300" />
+                <span>快速导出...</span>
+              </div>
+              <span className="text-[10px] text-[#8E96A4] group-hover:text-white/80 font-mono">Ctrl+E</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setContextMenu(null);
+                onSaveProject?.();
+              }}
+              className="w-full text-left px-3 py-1.5 hover:bg-blue-600/35 hover:text-white flex items-center justify-between transition-colors group cursor-pointer"
+            >
+              <div className="flex items-center gap-2">
+                <Save className="w-3.5 h-3.5 text-green-400 group-hover:text-green-300" />
+                <span>保存项目 (.lcp)</span>
+              </div>
+              <span className="text-[10px] text-[#8E96A4] group-hover:text-white/80 font-mono">Ctrl+S</span>
+            </button>
+          </div>,
+          document.body
+        )}
       {/* Drag and drop overlay */}
       {isDraggingFile && (
         <div className="absolute inset-4 z-50 rounded-2xl border-2 border-dashed border-blue-500 bg-blue-950/60 backdrop-blur-xs flex flex-col items-center justify-center gap-2 pointer-events-none">
@@ -801,6 +1379,17 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                 <RotateCcw className="w-3 h-3" />
               </button>
             )}
+            {onAutoStraightenInCrop && (
+              <button
+                type="button"
+                onClick={onAutoStraightenInCrop}
+                title="基于图像边缘自动拉平水平线"
+                className="px-1.5 py-0.5 rounded bg-[#252934] hover:bg-[#313644] text-[10px] text-blue-300 flex items-center gap-1 whitespace-nowrap"
+              >
+                <Compass className="w-3 h-3" />
+                <span>自动拉平</span>
+              </button>
+            )}
           </div>
 
           <div className="h-4 w-px bg-white/10 shrink-0" />
@@ -828,6 +1417,121 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           </div>
         </div>
       )}
+
+      {/* Floating Geometry & Perspective Studio Bar */}
+      {activeTool === 'geometry' && targetImageLayer && (() => {
+        const curGeo = cloneGeometry(targetImageLayer.geometry);
+        const autoCropOn = curGeo.autoCropCompensate !== false;
+        return (
+          <div
+            onPointerDown={(e) => e.stopPropagation()}
+            className="absolute top-3 left-1/2 -translate-x-1/2 z-30 bg-[#1B1E25]/95 backdrop-blur-md border border-white/[0.12] rounded-xl px-2.5 py-1.5 shadow-2xl flex items-center gap-2 max-w-[96%] overflow-x-auto whitespace-nowrap"
+          >
+            <div className="flex items-center gap-1 shrink-0">
+              {(
+                [
+                  { id: 'overview', label: '滑块' },
+                  { id: 'horizon-line', label: '水平线' },
+                  { id: 'vertical-guides', label: '建筑垂直' },
+                  { id: 'four-point', label: '四点透视' },
+                ] as const
+              ).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => onChangeGeometryMode(m.id)}
+                  className={`px-2 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                    geometryMode === m.id
+                      ? 'bg-sky-600 text-white'
+                      : 'bg-[#252934] text-[#B5BBC6] hover:text-white'
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="h-4 w-px bg-white/10 shrink-0" />
+
+            <button
+              type="button"
+              onClick={onAutoStraighten}
+              title="传统边缘与直线检测自动拉平地平线"
+              className="px-2 py-1 text-[11px] rounded bg-[#252934] hover:bg-[#313644] text-sky-200 flex items-center gap-1 whitespace-nowrap shrink-0"
+            >
+              <Compass className="w-3.5 h-3.5 text-sky-400" />
+              <span>地平线检测</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onAutoVerticalPerspective}
+              title="自动识别建筑立面垂直线并校正透视"
+              className="px-2 py-1 text-[11px] rounded bg-[#252934] hover:bg-[#313644] text-sky-200 flex items-center gap-1 whitespace-nowrap shrink-0"
+            >
+              <Scan className="w-3.5 h-3.5 text-sky-400" />
+              <span>垂直识别</span>
+            </button>
+
+            {geometryMode === 'vertical-guides' && (
+              <button
+                type="button"
+                onClick={onApplyVerticalGuides}
+                className="px-2.5 py-1 text-[11px] font-semibold rounded bg-sky-600 hover:bg-sky-500 text-white whitespace-nowrap shrink-0"
+              >
+                应用双线校正
+              </button>
+            )}
+
+            <div className="h-4 w-px bg-white/10 shrink-0" />
+
+            <div className="flex items-center gap-1 shrink-0">
+              <Grid3X3 className="w-3.5 h-3.5 text-[#8E96A4]" />
+              <select
+                aria-label="透视工具网格模式"
+                value={geometryGridPreset}
+                onChange={(e) =>
+                  onChangeGeometryGridPreset(e.target.value as GeometryGridPreset)
+                }
+                className="bg-[#121418] border border-white/[0.12] rounded px-1.5 py-0.5 text-[11px] text-[#E4E7EC] focus:outline-none"
+              >
+                <option value="architectural">建筑网格</option>
+                <option value="fine">精细网格</option>
+                <option value="thirds">三分法</option>
+                <option value="none">无网格</option>
+              </select>
+            </div>
+
+            <button
+              type="button"
+              aria-pressed={autoCropOn}
+              onClick={() =>
+                onUpdateGeometry(
+                  { ...curGeo, autoCropCompensate: !autoCropOn },
+                  !autoCropOn ? '开启自动裁切补偿' : '关闭自动裁切补偿',
+                  'adjust_geometry'
+                )
+              }
+              className={`px-2 py-1 text-[11px] rounded border transition-colors whitespace-nowrap shrink-0 ${
+                autoCropOn
+                  ? 'bg-blue-600/25 border-blue-400/50 text-blue-200'
+                  : 'bg-[#252934] border-white/10 text-[#9BA3B0]'
+              }`}
+            >
+              自动裁切:{autoCropOn ? '开' : '关'}
+            </button>
+
+            <button
+              type="button"
+              onClick={onExitGeometryTool}
+              className="px-2.5 py-1 text-xs font-semibold rounded-md bg-blue-600 hover:bg-blue-500 text-white flex items-center gap-1 whitespace-nowrap shrink-0"
+            >
+              <Check className="w-3.5 h-3.5" />
+              <span>完成</span>
+            </button>
+          </div>
+        );
+      })()}
 
       {/* Before / After Compare Indicator */}
       {compareMode === 'toggle' && (
@@ -926,6 +1630,23 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
             className="block relative"
           />
 
+          {/* Non-destructive Highlight / Shadow Clipping Warning Overlay */}
+          {(showHighlightWarning || showShadowWarning) && (
+            <canvas
+              ref={clipOverlayCanvasRef}
+              aria-label="高光与阴影溢出警告图层"
+              style={{
+                width: '100%',
+                height: '100%',
+                clipPath:
+                  compareMode === 'split'
+                    ? `inset(0 0 0 ${splitPosition * 100}%)`
+                    : undefined,
+              }}
+              className="absolute inset-0 pointer-events-none z-10"
+            />
+          )}
+
           {/* Split-wipe Draggable Divider */}
           {compareMode === 'split' && (
             <>
@@ -955,15 +1676,125 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
             </>
           )}
 
-          {/* Auxiliary Grid Overlay */}
-          {showGrid && (
-            <div
+          {/* Composition Guide Lines Overlay */}
+          {guideType !== 'off' && (
+            <svg
               aria-hidden="true"
-              className="absolute inset-0 pointer-events-none grid grid-cols-3 grid-rows-3"
+              data-guide={guideType}
+              className="absolute inset-0 w-full h-full pointer-events-none z-15"
+              viewBox="0 0 100 100"
+              preserveAspectRatio="none"
             >
-              {Array.from({ length: 9 }).map((_, idx) => (
-                <div key={idx} className="border border-white/20" />
-              ))}
+              {guideType === 'thirds' && (
+                <>
+                  <line x1="33.33" y1="0" x2="33.33" y2="100" stroke="rgba(255,255,255,0.45)" strokeWidth="0.35" />
+                  <line x1="66.66" y1="0" x2="66.66" y2="100" stroke="rgba(255,255,255,0.45)" strokeWidth="0.35" />
+                  <line x1="0" y1="33.33" x2="100" y2="33.33" stroke="rgba(255,255,255,0.45)" strokeWidth="0.35" />
+                  <line x1="0" y1="66.66" x2="100" y2="66.66" stroke="rgba(255,255,255,0.45)" strokeWidth="0.35" />
+                </>
+              )}
+              {guideType === 'golden' && (
+                <>
+                  <line x1="38.2" y1="0" x2="38.2" y2="100" stroke="rgba(251,191,36,0.55)" strokeWidth="0.35" />
+                  <line x1="61.8" y1="0" x2="61.8" y2="100" stroke="rgba(251,191,36,0.55)" strokeWidth="0.35" />
+                  <line x1="0" y1="38.2" x2="100" y2="38.2" stroke="rgba(251,191,36,0.55)" strokeWidth="0.35" />
+                  <line x1="0" y1="61.8" x2="100" y2="61.8" stroke="rgba(251,191,36,0.55)" strokeWidth="0.35" />
+                </>
+              )}
+              {guideType === 'center' && (
+                <>
+                  <line x1="50" y1="0" x2="50" y2="100" stroke="rgba(96,165,250,0.65)" strokeWidth="0.4" strokeDasharray="1.5 1.2" />
+                  <line x1="0" y1="50" x2="100" y2="50" stroke="rgba(96,165,250,0.65)" strokeWidth="0.4" strokeDasharray="1.5 1.2" />
+                </>
+              )}
+              {guideType === 'horizon' && (
+                <>
+                  <line x1="0" y1="25" x2="100" y2="25" stroke="rgba(255,255,255,0.28)" strokeWidth="0.3" strokeDasharray="1 1" />
+                  <line x1="0" y1="50" x2="100" y2="50" stroke="rgba(96,165,250,0.75)" strokeWidth="0.45" />
+                  <line x1="0" y1="75" x2="100" y2="75" stroke="rgba(255,255,255,0.28)" strokeWidth="0.3" strokeDasharray="1 1" />
+                </>
+              )}
+              {guideType === 'vertical' && (
+                <>
+                  <line x1="25" y1="0" x2="25" y2="100" stroke="rgba(255,255,255,0.28)" strokeWidth="0.3" strokeDasharray="1 1" />
+                  <line x1="50" y1="0" x2="50" y2="100" stroke="rgba(96,165,250,0.75)" strokeWidth="0.45" />
+                  <line x1="75" y1="0" x2="75" y2="100" stroke="rgba(255,255,255,0.28)" strokeWidth="0.3" strokeDasharray="1 1" />
+                </>
+              )}
+            </svg>
+          )}
+
+          {/* Dedicated Geometry Architectural Alignment Grid */}
+          {activeTool === 'geometry' && geometryGridPreset !== 'none' && (
+            <svg
+              aria-hidden="true"
+              data-geometry-grid={geometryGridPreset}
+              className="absolute inset-0 w-full h-full pointer-events-none z-16"
+              viewBox="0 0 100 100"
+              preserveAspectRatio="none"
+            >
+              {geometryGridPreset === 'thirds' && (
+                <>
+                  <line x1="33.33" y1="0" x2="33.33" y2="100" stroke="rgba(56,189,248,0.55)" strokeWidth="0.35" />
+                  <line x1="66.66" y1="0" x2="66.66" y2="100" stroke="rgba(56,189,248,0.55)" strokeWidth="0.35" />
+                  <line x1="0" y1="33.33" x2="100" y2="33.33" stroke="rgba(56,189,248,0.55)" strokeWidth="0.35" />
+                  <line x1="0" y1="66.66" x2="100" y2="66.66" stroke="rgba(56,189,248,0.55)" strokeWidth="0.35" />
+                </>
+              )}
+              {(geometryGridPreset === 'architectural' || geometryGridPreset === 'fine') &&
+                (() => {
+                  const divs = geometryGridPreset === 'fine' ? 12 : 8;
+                  const lines: React.ReactNode[] = [];
+                  for (let i = 1; i < divs; i++) {
+                    const pos = (i / divs) * 100;
+                    const isCenter = i === divs / 2;
+                    lines.push(
+                      <line
+                        key={`vx_${i}`}
+                        x1={pos}
+                        y1="0"
+                        x2={pos}
+                        y2="100"
+                        stroke={isCenter ? 'rgba(56,189,248,0.72)' : 'rgba(56,189,248,0.34)'}
+                        strokeWidth={isCenter ? '0.45' : '0.25'}
+                      />,
+                      <line
+                        key={`hx_${i}`}
+                        x1="0"
+                        y1={pos}
+                        x2="100"
+                        y2={pos}
+                        stroke={isCenter ? 'rgba(56,189,248,0.72)' : 'rgba(56,189,248,0.34)'}
+                        strokeWidth={isCenter ? '0.45' : '0.25'}
+                      />
+                    );
+                  }
+                  return lines;
+                })()}
+            </svg>
+          )}
+
+          {/* Clone Stamp Source Point Crosshair Indicator */}
+          {activeTool === 'clone' && targetImageLayer && retouchSettings.cloneSource && (
+            <div
+              style={{
+                left: `${(targetImageLayer.transform.x / projectState.project.width) * 100}%`,
+                top: `${(targetImageLayer.transform.y / projectState.project.height) * 100}%`,
+                width: `${Math.abs(targetImageLayer.transform.width * targetImageLayer.transform.scaleX) * zoom}px`,
+                height: `${Math.abs(targetImageLayer.transform.height * targetImageLayer.transform.scaleY) * zoom}px`,
+                transform: `translate(-50%, -50%) rotate(${targetImageLayer.transform.rotation}deg)`,
+              }}
+              className="absolute pointer-events-none z-20"
+            >
+              <div
+                style={{
+                  left: `${retouchSettings.cloneSource.x * 100}%`,
+                  top: `${retouchSettings.cloneSource.y * 100}%`,
+                }}
+                className="absolute -translate-x-1/2 -translate-y-1/2 w-5 h-5 rounded-full border-2 border-amber-400 shadow-[0_0_6px_rgba(0,0,0,0.85)] flex items-center justify-center"
+              >
+                <div className="w-1.5 h-1.5 rounded-full bg-amber-400" />
+              </div>
             </div>
           )}
 
@@ -998,6 +1829,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                     onPointerDown={(e) => {
                       e.stopPropagation();
                       e.currentTarget.setPointerCapture(e.pointerId);
+                      onBeginTransaction('mask_update', '调整线性渐变范围');
                       dragRef.current = {
                         kind: 'mask-linear-handle',
                         maskId: selectedMask.id,
@@ -1017,6 +1849,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                     onPointerDown={(e) => {
                       e.stopPropagation();
                       e.currentTarget.setPointerCapture(e.pointerId);
+                      onBeginTransaction('mask_update', '调整线性渐变范围');
                       dragRef.current = {
                         kind: 'mask-linear-handle',
                         maskId: selectedMask.id,
@@ -1050,6 +1883,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                     onPointerDown={(e) => {
                       e.stopPropagation();
                       e.currentTarget.setPointerCapture(e.pointerId);
+                      onBeginTransaction('mask_update', '调整径向渐变范围');
                       dragRef.current = {
                         kind: 'mask-radial-handle',
                         maskId: selectedMask.id,
@@ -1069,6 +1903,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                     onPointerDown={(e) => {
                       e.stopPropagation();
                       e.currentTarget.setPointerCapture(e.pointerId);
+                      onBeginTransaction('mask_update', '调整径向渐变范围');
                       dragRef.current = {
                         kind: 'mask-radial-handle',
                         maskId: selectedMask.id,
@@ -1084,6 +1919,297 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                   />
                 </>
               )}
+            </div>
+          )}
+
+          {/* Interactive Film Lab Vignette / Light Leak Position Handle */}
+          {targetImageLayer &&
+            activeFilmHandleMode &&
+            targetImageLayer.filmLab && (
+              <div
+                style={{
+                  left: `${(targetImageLayer.transform.x / projectState.project.width) * 100}%`,
+                  top: `${(targetImageLayer.transform.y / projectState.project.height) * 100}%`,
+                  width: `${Math.abs(targetImageLayer.transform.width * targetImageLayer.transform.scaleX) * zoom}px`,
+                  height: `${Math.abs(targetImageLayer.transform.height * targetImageLayer.transform.scaleY) * zoom}px`,
+                  transform: `translate(-50%, -50%) rotate(${targetImageLayer.transform.rotation}deg)`,
+                }}
+                className="absolute pointer-events-none z-25"
+              >
+                {(() => {
+                  const ptX =
+                    activeFilmHandleMode === 'vignette'
+                      ? targetImageLayer.filmLab.effects.vignette.cx
+                      : targetImageLayer.filmLab.effects.lightLeak.x;
+                  const ptY =
+                    activeFilmHandleMode === 'vignette'
+                      ? targetImageLayer.filmLab.effects.vignette.cy
+                      : targetImageLayer.filmLab.effects.lightLeak.y;
+                  return (
+                    <button
+                      type="button"
+                      aria-label={
+                        activeFilmHandleMode === 'vignette'
+                          ? '拖动暗角中心点'
+                          : '拖动漏光中心点'
+                      }
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        e.currentTarget.setPointerCapture(e.pointerId);
+                        onBeginTransaction(
+                          'film_effect',
+                          activeFilmHandleMode === 'vignette'
+                            ? '拖动暗角中心位置'
+                            : '拖动漏光中心位置'
+                        );
+                        dragRef.current = {
+                          kind: 'film-point-handle',
+                          mode: activeFilmHandleMode,
+                        };
+                      }}
+                      style={{
+                        left: `${ptX * 100}%`,
+                        top: `${ptY * 100}%`,
+                      }}
+                      className="absolute -translate-x-1/2 -translate-y-1/2 w-5 h-5 rounded-full bg-amber-400 border-2 border-white shadow-[0_2px_10px_rgba(0,0,0,0.8)] pointer-events-auto cursor-move flex items-center justify-center"
+                    >
+                      <span className="w-1.5 h-1.5 rounded-full bg-black" />
+                    </button>
+                  );
+                })()}
+              </div>
+            )}
+
+          {/* Interactive Geometry Tool Overlays (Horizon Line / Building Verticals / 4-Point Quad) */}
+          {activeTool === 'geometry' && targetImageLayer && (
+            <div
+              style={{
+                left: `${(targetImageLayer.transform.x / projectState.project.width) * 100}%`,
+                top: `${(targetImageLayer.transform.y / projectState.project.height) * 100}%`,
+                width: `${Math.abs(targetImageLayer.transform.width * targetImageLayer.transform.scaleX) * zoom}px`,
+                height: `${Math.abs(targetImageLayer.transform.height * targetImageLayer.transform.scaleY) * zoom}px`,
+                transform: `translate(-50%, -50%) rotate(${targetImageLayer.transform.rotation}deg)`,
+              }}
+              className="absolute pointer-events-none z-25"
+            >
+              {geometryMode === 'horizon-line' && (() => {
+                const aspect =
+                  targetImageLayer.transform.width /
+                  Math.max(1, targetImageLayer.transform.height);
+                const previewDelta = computeStraightenFromLine(
+                  { x: horizonGuideLine.x1, y: horizonGuideLine.y1 },
+                  { x: horizonGuideLine.x2, y: horizonGuideLine.y2 },
+                  aspect
+                );
+                const midX = (horizonGuideLine.x1 + horizonGuideLine.x2) * 50;
+                const midY = (horizonGuideLine.y1 + horizonGuideLine.y2) * 50;
+                return (
+                  <>
+                    <svg className="absolute inset-0 w-full h-full overflow-visible pointer-events-none">
+                      <line
+                        x1={`${horizonGuideLine.x1 * 100}%`}
+                        y1={`${horizonGuideLine.y1 * 100}%`}
+                        x2={`${horizonGuideLine.x2 * 100}%`}
+                        y2={`${horizonGuideLine.y2 * 100}%`}
+                        stroke="#FBBF24"
+                        strokeWidth="2"
+                      />
+                    </svg>
+                    <div
+                      style={{ left: `${midX}%`, top: `${midY}%` }}
+                      className="absolute -translate-x-1/2 -translate-y-7 px-2 py-0.5 rounded bg-black/80 border border-amber-400/50 text-[10px] font-mono-tabular text-amber-200 whitespace-nowrap shadow"
+                    >
+                      参考线校正 {previewDelta >= 0 ? '+' : ''}
+                      {previewDelta.toFixed(1)}°
+                    </div>
+                    <button
+                      type="button"
+                      aria-label="水平线起点"
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        e.currentTarget.setPointerCapture(e.pointerId);
+                        dragRef.current = {
+                          kind: 'horizon-endpoint',
+                          endpoint: 'p1',
+                          origLine: { ...horizonGuideLine },
+                        };
+                      }}
+                      style={{
+                        left: `${horizonGuideLine.x1 * 100}%`,
+                        top: `${horizonGuideLine.y1 * 100}%`,
+                      }}
+                      className="absolute -translate-x-1/2 -translate-y-1/2 w-4 h-4 rounded-full bg-amber-400 border-2 border-white shadow-md pointer-events-auto cursor-move"
+                    />
+                    <button
+                      type="button"
+                      aria-label="水平线终点"
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        e.currentTarget.setPointerCapture(e.pointerId);
+                        dragRef.current = {
+                          kind: 'horizon-endpoint',
+                          endpoint: 'p2',
+                          origLine: { ...horizonGuideLine },
+                        };
+                      }}
+                      style={{
+                        left: `${horizonGuideLine.x2 * 100}%`,
+                        top: `${horizonGuideLine.y2 * 100}%`,
+                      }}
+                      className="absolute -translate-x-1/2 -translate-y-1/2 w-4 h-4 rounded-full bg-amber-400 border-2 border-white shadow-md pointer-events-auto cursor-move"
+                    />
+                  </>
+                );
+              })()}
+
+              {geometryMode === 'vertical-guides' && (
+                <>
+                  <svg className="absolute inset-0 w-full h-full overflow-visible pointer-events-none">
+                    <line
+                      x1={`${verticalGuides.left.x1 * 100}%`}
+                      y1={`${verticalGuides.left.y1 * 100}%`}
+                      x2={`${verticalGuides.left.x2 * 100}%`}
+                      y2={`${verticalGuides.left.y2 * 100}%`}
+                      stroke="#38BDF8"
+                      strokeWidth="2"
+                    />
+                    <line
+                      x1={`${verticalGuides.right.x1 * 100}%`}
+                      y1={`${verticalGuides.right.y1 * 100}%`}
+                      x2={`${verticalGuides.right.x2 * 100}%`}
+                      y2={`${verticalGuides.right.y2 * 100}%`}
+                      stroke="#FBBF24"
+                      strokeWidth="2"
+                    />
+                  </svg>
+                  {(['left', 'right'] as const).map((side) => {
+                    const g = verticalGuides[side];
+                    const cls =
+                      side === 'left'
+                        ? 'bg-sky-400 border-white'
+                        : 'bg-amber-400 border-white';
+                    return (
+                      <React.Fragment key={side}>
+                        <button
+                          type="button"
+                          aria-label={`${side === 'left' ? '左' : '右'}垂直线顶端`}
+                          onPointerDown={(e) => {
+                            e.stopPropagation();
+                            e.currentTarget.setPointerCapture(e.pointerId);
+                            dragRef.current = {
+                              kind: 'vertical-guide-handle',
+                              side,
+                              endpoint: 'p1',
+                              origGuide: { ...g },
+                            };
+                          }}
+                          style={{ left: `${g.x1 * 100}%`, top: `${g.y1 * 100}%` }}
+                          className={`absolute -translate-x-1/2 -translate-y-1/2 w-4 h-4 rounded-full border-2 shadow-md pointer-events-auto cursor-move ${cls}`}
+                        />
+                        <button
+                          type="button"
+                          aria-label={`${side === 'left' ? '左' : '右'}垂直线底端`}
+                          onPointerDown={(e) => {
+                            e.stopPropagation();
+                            e.currentTarget.setPointerCapture(e.pointerId);
+                            dragRef.current = {
+                              kind: 'vertical-guide-handle',
+                              side,
+                              endpoint: 'p2',
+                              origGuide: { ...g },
+                            };
+                          }}
+                          style={{ left: `${g.x2 * 100}%`, top: `${g.y2 * 100}%` }}
+                          className={`absolute -translate-x-1/2 -translate-y-1/2 w-4 h-4 rounded-full border-2 shadow-md pointer-events-auto cursor-move ${cls}`}
+                        />
+                      </React.Fragment>
+                    );
+                  })}
+                </>
+              )}
+
+              {geometryMode === 'four-point' && (() => {
+                const quad =
+                  targetImageLayer.geometry?.fourPoint ?? createDefaultFourPointQuad();
+                const corners: Array<{ key: keyof FourPointQuad; label: string }> = [
+                  { key: 'tl', label: '四点透视左上角' },
+                  { key: 'tr', label: '四点透视右上角' },
+                  { key: 'br', label: '四点透视右下角' },
+                  { key: 'bl', label: '四点透视左下角' },
+                ];
+                return (
+                  <>
+                    <svg className="absolute inset-0 w-full h-full overflow-visible pointer-events-none">
+                      <line
+                        x1={`${quad.tl.x * 100}%`}
+                        y1={`${quad.tl.y * 100}%`}
+                        x2={`${quad.tr.x * 100}%`}
+                        y2={`${quad.tr.y * 100}%`}
+                        stroke="#38BDF8"
+                        strokeWidth="1.75"
+                        strokeDasharray="4 3"
+                      />
+                      <line
+                        x1={`${quad.tr.x * 100}%`}
+                        y1={`${quad.tr.y * 100}%`}
+                        x2={`${quad.br.x * 100}%`}
+                        y2={`${quad.br.y * 100}%`}
+                        stroke="#38BDF8"
+                        strokeWidth="1.75"
+                        strokeDasharray="4 3"
+                      />
+                      <line
+                        x1={`${quad.br.x * 100}%`}
+                        y1={`${quad.br.y * 100}%`}
+                        x2={`${quad.bl.x * 100}%`}
+                        y2={`${quad.bl.y * 100}%`}
+                        stroke="#38BDF8"
+                        strokeWidth="1.75"
+                        strokeDasharray="4 3"
+                      />
+                      <line
+                        x1={`${quad.bl.x * 100}%`}
+                        y1={`${quad.bl.y * 100}%`}
+                        x2={`${quad.tl.x * 100}%`}
+                        y2={`${quad.tl.y * 100}%`}
+                        stroke="#38BDF8"
+                        strokeWidth="1.75"
+                        strokeDasharray="4 3"
+                      />
+                    </svg>
+                    {corners.map((c) => {
+                      const ptCorner = quad[c.key];
+                      return (
+                        <button
+                          key={c.key}
+                          type="button"
+                          aria-label={c.label}
+                          onPointerDown={(e) => {
+                            e.stopPropagation();
+                            e.currentTarget.setPointerCapture(e.pointerId);
+                            onBeginTransaction('four_point_perspective', '四点透视校正');
+                            dragRef.current = {
+                              kind: 'four-point-handle',
+                              corner: c.key,
+                              origQuad: {
+                                tl: { ...quad.tl },
+                                tr: { ...quad.tr },
+                                br: { ...quad.br },
+                                bl: { ...quad.bl },
+                              },
+                            };
+                          }}
+                          style={{
+                            left: `${ptCorner.x * 100}%`,
+                            top: `${ptCorner.y * 100}%`,
+                          }}
+                          className="absolute -translate-x-1/2 -translate-y-1/2 w-4 h-4 rounded-sm bg-sky-400 border-2 border-white shadow-md pointer-events-auto cursor-move"
+                        />
+                      );
+                    })}
+                  </>
+                );
+              })()}
             </div>
           )}
 
@@ -1112,6 +2238,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                   onPointerDown={(e) => {
                     e.stopPropagation();
                     e.currentTarget.setPointerCapture(e.pointerId);
+                    onBeginTransaction('layer_transform', '旋转图层');
                     dragRef.current = {
                       kind: 'rotate-layer',
                       layerId: selectedLayer.id,
@@ -1144,6 +2271,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                       onPointerDown={(e) => {
                         e.stopPropagation();
                         e.currentTarget.setPointerCapture(e.pointerId);
+                        onBeginTransaction('layer_transform', '缩放图层');
                         dragRef.current = {
                           kind: 'resize-layer',
                           layerId: selectedLayer.id,
