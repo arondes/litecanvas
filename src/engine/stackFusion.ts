@@ -70,6 +70,42 @@ function clampU8(v: number): number {
   return Math.round(v);
 }
 
+export const MAX_STACK_MEMORY_BYTES = 512 * 1024 * 1024;
+
+export function estimateStackMemoryBytes(
+  width: number,
+  height: number,
+  frameCount: number,
+  mode: 'focus' | 'hdr' | 'denoise' | 'blend'
+): number {
+  const w = Math.max(0, Math.round(width));
+  const h = Math.max(0, Math.round(height));
+  const n = Math.max(1, Math.round(frameCount));
+  const total = w * h;
+  if (total === 0) return 0;
+  if (mode === 'focus' || mode === 'hdr') {
+    // Pyramid RGB float buffers + normalized weight pyramids + gradient/scratch maps
+    return total * (n * 44 + 32);
+  }
+  return total * (n * 4 + 20);
+}
+
+export function assertStackMemoryBudget(
+  width: number,
+  height: number,
+  frameCount: number,
+  mode: 'focus' | 'hdr' | 'denoise' | 'blend'
+): void {
+  if (frameCount <= 1) return;
+  const est = estimateStackMemoryBytes(width, height, frameCount, mode);
+  if (est > MAX_STACK_MEMORY_BYTES) {
+    const estMb = Math.round(est / (1024 * 1024));
+    throw new RangeError(
+      `堆栈合成预计内存占用约 ${estMb} MB，超过安全上限 512 MB。请减少合成张数或降低分辨率后重试。`
+    );
+  }
+}
+
 function clampVal(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
 }
@@ -341,6 +377,7 @@ export function fuseFocusStack(
   }
 
   const n = frames.length;
+  assertStackMemoryBudget(width, height, n, 'focus');
   const total = width * height;
   const rad = clampVal(Math.round(params.sharpnessRadius), 1, 5);
   const smoothPasses = Math.max(1, Math.round((params.blendSmoothness / 100) * 5));
@@ -479,6 +516,7 @@ export function fuseHdrExposure(
   }
 
   const n = frames.length;
+  assertStackMemoryBudget(width, height, n, 'hdr');
   const total = width * height;
   const refIdx = clampVal(referenceIndex, 0, n - 1);
 
@@ -780,6 +818,7 @@ export function fuseDenoiseStack(
   }
 
   const n = frames.length;
+  assertStackMemoryBudget(width, height, n, 'denoise');
   const total = width * height;
   const out = new Uint8ClampedArray(total * 4);
   const refIdx = clampVal(referenceIndex, 0, n - 1);
@@ -921,8 +960,9 @@ export function fusePixelBlend(
     return { rgba: new Uint8ClampedArray(width * height * 4), width, height };
   }
   const total = width * height;
-  const out = new Uint8ClampedArray(total * 4);
   const n = frames.length;
+  assertStackMemoryBudget(width, height, n, 'blend');
+  const out = new Uint8ClampedArray(total * 4);
   const op = clampVal(params.opacity, 0.05, 1);
 
   for (let i = 0; i < total; i++) {

@@ -1,28 +1,57 @@
 const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
+function bytesToBlobUrl(bytes, mime) {
+  if (!bytes) return '';
+  const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const blob = new Blob([view], { type: mime || 'image/png' });
+  return URL.createObjectURL(blob);
+}
+
 contextBridge.exposeInMainWorld('litecanvasDesktop', {
   isElectron: true,
   platform: process.platform,
   getFilePath: (file) => {
     try {
-      if (webUtils && typeof webUtils.getPathForFile === 'function') {
-        return webUtils.getPathForFile(file);
+      if (webUtils && typeof webUtils.getPathForFile === 'function' && file) {
+        return webUtils.getPathForFile(file) || null;
       }
     } catch {
-      // Fallback
+      // Fallback disabled when webUtils rejects invalid objects
     }
-    return file?.path || null;
+    return null;
+  },
+  authorizeDroppedFile: async (file) => {
+    try {
+      if (webUtils && typeof webUtils.getPathForFile === 'function' && file) {
+        const osPath = webUtils.getPathForFile(file);
+        if (osPath) {
+          return await ipcRenderer.invoke('desktop:authorizeDroppedFile', osPath);
+        }
+      }
+    } catch {
+      return null;
+    }
+    return null;
   },
   pickDirectory: () => ipcRenderer.invoke('desktop:pickDirectory'),
   pickFilesDialog: (options) =>
     ipcRenderer.invoke('desktop:pickFilesDialog', options),
-  readImageFileFromPath: (filePath) =>
-    ipcRenderer.invoke('desktop:readImageFileFromPath', filePath),
-  writeFile: (dirPath, fileName, data) =>
+  readImageFileFromPath: async (filePath) => {
+    const res = await ipcRenderer.invoke('desktop:readImageFileFromPath', filePath);
+    if (!res) return null;
+    const dataUrl = res.bytes ? bytesToBlobUrl(res.bytes, res.mime) : res.dataUrl;
+    return {
+      ...res,
+      dataUrl,
+      bytes: undefined,
+    };
+  },
+  writeFile: (dirPath, fileName, data, options) =>
     ipcRenderer.invoke('desktop:writeFile', {
       dirPath,
       fileName,
       data,
+      deduplicate: Boolean(options?.deduplicate),
     }),
   saveFileDialog: (options) =>
     ipcRenderer.invoke('desktop:saveFileDialog', options),
@@ -32,5 +61,14 @@ contextBridge.exposeInMainWorld('litecanvasDesktop', {
     ipcRenderer.on('desktop:openLcpFile', listener);
     return () => ipcRenderer.removeListener('desktop:openLcpFile', listener);
   },
-  decodeRaw: (filePath) => ipcRenderer.invoke('desktop:decodeRaw', filePath),
+  decodeRaw: async (filePath) => {
+    const res = await ipcRenderer.invoke('desktop:decodeRaw', filePath);
+    if (!res) return null;
+    const dataUrl = res.bytes ? bytesToBlobUrl(res.bytes, res.mime) : res.dataUrl;
+    return {
+      ...res,
+      dataUrl,
+      bytes: undefined,
+    };
+  },
 });

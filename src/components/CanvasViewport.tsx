@@ -26,12 +26,17 @@ import {
   LoadedImageCache,
   renderClippingOverlay,
   renderProjectToCanvas,
+  renderProjectToCanvasAsync,
 } from '../engine/canvasRenderer';
 import {
   cloneGeometry,
   computeStraightenFromLine,
   createDefaultFourPointQuad,
 } from '../engine/geometryAndRetouch';
+import {
+  computeViewportRoiRect,
+  type ViewportRoiRect,
+} from '../engine/webglPipeline';
 import type {
   BrushSettings,
   ColorSamplePoint,
@@ -51,6 +56,7 @@ import type {
   LocalMask,
   MaskBrushStroke,
   PaintStroke,
+  PointColorSwatch,
   ProjectState,
   RetouchSettings,
   RetouchStroke,
@@ -69,12 +75,15 @@ interface CanvasViewportProps {
   selectedMask: LocalMask | null;
   showMaskOverlay: boolean;
   isMaskBrushMode: boolean;
+  maskBrushMode?: 'add' | 'subtract';
   zoom: number;
   pan: { x: number; y: number };
   guideType: GuideOverlayType;
   showHighlightWarning: boolean;
   showShadowWarning: boolean;
   compareMode: CompareMode;
+  showOriginalPeek?: boolean;
+  onChangeCompareMode?: (mode: CompareMode) => void;
   splitPosition: number;
   brushSettings: BrushSettings;
   retouchSettings: RetouchSettings;
@@ -103,12 +112,19 @@ interface CanvasViewportProps {
   onSetCloneSource: (nx: number, ny: number) => void;
   onSampleColor: (sample: ColorSamplePoint) => void;
   onMaskBrushStroke: (maskId: string, stroke: MaskBrushStroke, commit: boolean) => void;
+  onCreateMaskWithGeometry?: (
+    type: 'linear' | 'radial',
+    geometry: Partial<Pick<LocalMask, 'linear' | 'radial'>>,
+    asTransaction?: boolean
+  ) => string | null;
   onUpdateMaskGeometry: (
     maskId: string,
     patch: Partial<LocalMask>,
     commitLabel?: string
   ) => void;
   onPickWhiteBalance: (r: number, g: number, b: number) => void;
+  previewPointColorSwatch?: PointColorSwatch | null;
+  onPickPointColor?: (r: number, g: number, b: number) => void;
   onChangeCropAspect: (aspect: CropAspectRatio) => void;
   onChangeCustomCropRatio: (ratio: { w: number; h: number }) => void;
   onChangeCropRect: (rect: CropRect) => void;
@@ -118,6 +134,7 @@ interface CanvasViewportProps {
   onCancelCrop: () => void;
   onDoubleClickTextLayer: (layerId: string) => void;
   onDropImageFile: (file: File) => void;
+  onDropImageFiles?: (files: File[]) => void;
   onCanvasRendered?: (canvas: HTMLCanvasElement) => void;
   activeFilmHandleMode?: FilmCanvasHandleMode;
   onUpdateFilmPoint?: (mode: 'vignette' | 'lightLeak', nx: number, ny: number) => void;
@@ -209,6 +226,18 @@ type DragState =
       stroke: MaskBrushStroke;
     }
   | {
+      kind: 'mask-linear-draw';
+      startNorm: { x: number; y: number };
+      curNorm: { x: number; y: number };
+      createdMaskId: string | null;
+    }
+  | {
+      kind: 'mask-radial-draw';
+      centerNorm: { x: number; y: number };
+      curNorm: { x: number; y: number };
+      createdMaskId: string | null;
+    }
+  | {
       kind: 'mask-linear-handle';
       maskId: string;
       pointKey: 'start' | 'end';
@@ -285,12 +314,15 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   selectedMask,
   showMaskOverlay,
   isMaskBrushMode,
+  maskBrushMode = 'add',
   zoom,
   pan,
   guideType,
   showHighlightWarning,
   showShadowWarning,
   compareMode,
+  showOriginalPeek = false,
+  onChangeCompareMode,
   splitPosition,
   brushSettings,
   retouchSettings,
@@ -315,8 +347,11 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   onSetCloneSource,
   onSampleColor,
   onMaskBrushStroke,
+  onCreateMaskWithGeometry,
   onUpdateMaskGeometry,
   onPickWhiteBalance,
+  previewPointColorSwatch = null,
+  onPickPointColor,
   onChangeCropAspect,
   onChangeCustomCropRatio,
   onChangeCropRect,
@@ -326,6 +361,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   onCancelCrop,
   onDoubleClickTextLayer,
   onDropImageFile,
+  onDropImageFiles,
   onCanvasRendered,
   activeFilmHandleMode = null,
   onUpdateFilmPoint,
@@ -357,9 +393,78 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   const clipOverlayCanvasRef = useRef<HTMLCanvasElement>(null);
   const originalCanvasRef = useRef<HTMLCanvasElement>(null);
   const artboardRef = useRef<HTMLDivElement>(null);
+  const committedRoiRef = useRef<ViewportRoiRect | null>(null);
   const dragRef = useRef<DragState | null>(null);
   const [spacePressed, setSpacePressed] = useState(false);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const [isInteracting, setIsInteracting] = useState(false);
+  const [vpSize, setVpSize] = useState<{ width: number; height: number }>({
+    width: 0,
+    height: 0,
+  });
+  const interactTimerRef = useRef<number | null>(null);
+  const lastHistogramEmitRef = useRef(0);
+
+  // Measure viewport dimensions for viewport ROI tiled rendering
+  useEffect(() => {
+    const vp = viewportRef.current;
+    if (!vp) return;
+    const syncSize = () => {
+      const rect = vp.getBoundingClientRect();
+      setVpSize((prev) =>
+        prev.width === Math.round(rect.width) && prev.height === Math.round(rect.height)
+          ? prev
+          : { width: Math.round(rect.width), height: Math.round(rect.height) }
+      );
+    };
+    syncSize();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', syncSize);
+      return () => window.removeEventListener('resize', syncSize);
+    }
+    const ro = new ResizeObserver(syncSize);
+    ro.observe(vp);
+    return () => ro.disconnect();
+  }, [viewportRef]);
+
+  // Track active slider / canvas drag interactions for 2-tier fast interactive preview -> crisp settle
+  useEffect(() => {
+    const bumpInteraction = () => {
+      setIsInteracting(true);
+      if (interactTimerRef.current !== null) {
+        window.clearTimeout(interactTimerRef.current);
+      }
+      interactTimerRef.current = window.setTimeout(() => {
+        setIsInteracting(false);
+        interactTimerRef.current = null;
+      }, 140);
+    };
+    const settleSoon = () => {
+      if (interactTimerRef.current !== null) {
+        window.clearTimeout(interactTimerRef.current);
+      }
+      interactTimerRef.current = window.setTimeout(() => {
+        setIsInteracting(false);
+        interactTimerRef.current = null;
+      }, 40);
+    };
+    const onInput = (e: Event) => {
+      if (e.target instanceof HTMLInputElement && e.target.type === 'range') {
+        bumpInteraction();
+      }
+    };
+    window.addEventListener('input', onInput, true);
+    window.addEventListener('pointerup', settleSoon, true);
+    window.addEventListener('pointercancel', settleSoon, true);
+    return () => {
+      window.removeEventListener('input', onInput, true);
+      window.removeEventListener('pointerup', settleSoon, true);
+      window.removeEventListener('pointercancel', settleSoon, true);
+      if (interactTimerRef.current !== null) {
+        window.clearTimeout(interactTimerRef.current);
+      }
+    };
+  }, []);
 
   // Track Spacebar for temporary pan
   useEffect(() => {
@@ -384,54 +489,164 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     };
   }, []);
 
-  // Re-render primary canvas whenever project state, images, mask overlay, clipping warnings, or compare mode changes
+  const maxProjectDim = Math.max(projectState.project.width, projectState.project.height, 1);
+  const dpr = typeof window !== 'undefined' ? Math.min(2, window.devicePixelRatio || 1) : 1;
+  const displayedMaxDim = Math.ceil(maxProjectDim * zoom * dpr);
+  const baseFullRes = zoom >= 0.85 || maxProjectDim <= 2400;
+  const basePreviewDim = Math.min(
+    maxProjectDim,
+    Math.max(1800, Math.min(3200, Math.ceil(displayedMaxDim * 1.35)))
+  );
+  const effectiveShowOriginal = compareMode === 'toggle' || showOriginalPeek;
+  const useFullRes = isInteracting && !effectiveShowOriginal ? false : baseFullRes;
+  const dynamicPreviewDim =
+    isInteracting && !effectiveShowOriginal
+      ? Math.min(1150, basePreviewDim)
+      : basePreviewDim;
+
+  const activeRoiRect: ViewportRoiRect | null =
+    compareMode !== 'side-by-side' &&
+    activeTool !== 'crop' &&
+    maxProjectDim > 2400 &&
+    vpSize.width > 0 &&
+    vpSize.height > 0
+      ? computeViewportRoiRect({
+          projectWidth: projectState.project.width,
+          projectHeight: projectState.project.height,
+          viewportWidth: vpSize.width,
+          viewportHeight: vpSize.height,
+          zoom,
+          panX: pan.x,
+          panY: pan.y,
+        })
+      : null;
+
+  const applyCanvasRoiPlacement = (
+    el: HTMLCanvasElement | null,
+    roi: ViewportRoiRect | null,
+    projW: number,
+    projH: number
+  ) => {
+    if (!el) return;
+    if (!roi) {
+      el.style.left = '0%';
+      el.style.top = '0%';
+      el.style.width = '100%';
+      el.style.height = '100%';
+      return;
+    }
+    el.style.left = `${(roi.x / Math.max(1, projW)) * 100}%`;
+    el.style.top = `${(roi.y / Math.max(1, projH)) * 100}%`;
+    el.style.width = `${(roi.width / Math.max(1, projW)) * 100}%`;
+    el.style.height = `${(roi.height / Math.max(1, projH)) * 100}%`;
+  };
+
+  // Coalesce renders via requestAnimationFrame + offscreen Web Worker cancellation
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    renderProjectToCanvas(canvas, projectState, imageCache, {
-      fullResolution: false,
-      showOriginal: compareMode === 'toggle',
-      presets,
-      skipBackgroundFill: projectState.project.background === 'transparent',
-      overlayMaskLayerId:
-        showMaskOverlay && selectedMask && targetImageLayer
-          ? targetImageLayer.id
-          : null,
-      overlayMask: showMaskOverlay ? selectedMask : null,
-    });
-    onCanvasRendered?.(canvas);
+    const abortCtrl = new AbortController();
+    const roiSnapshot = activeRoiRect;
+    const rafId = window.requestAnimationFrame(() => {
+      if (abortCtrl.signal.aborted) return;
 
-    if (clipOverlayCanvasRef.current && (showHighlightWarning || showShadowWarning)) {
-      renderClippingOverlay(
-        canvas,
-        clipOverlayCanvasRef.current,
-        showHighlightWarning,
-        showShadowWarning
-      );
-    }
-
-    if (
-      (compareMode === 'side-by-side' || compareMode === 'split') &&
-      originalCanvasRef.current
-    ) {
-      renderProjectToCanvas(originalCanvasRef.current, projectState, imageCache, {
-        fullResolution: false,
-        showOriginal: true,
+      void renderProjectToCanvasAsync(canvas, projectState, imageCache, {
+        fullResolution: useFullRes,
+        maxPreviewDim: dynamicPreviewDim,
+        showOriginal: effectiveShowOriginal,
         presets,
         skipBackgroundFill: projectState.project.background === 'transparent',
+        overlayMaskLayerId:
+          showMaskOverlay && selectedMask && targetImageLayer
+            ? targetImageLayer.id
+            : null,
+        overlayMask: showMaskOverlay ? selectedMask : null,
+        previewPointColorLayerId:
+          previewPointColorSwatch && targetImageLayer
+            ? targetImageLayer.id
+            : null,
+        previewPointColor: previewPointColorSwatch,
+        roiRect: roiSnapshot,
+        signal: abortCtrl.signal,
+      }).then((committed) => {
+        if (!committed || abortCtrl.signal.aborted) return;
+
+        committedRoiRef.current = roiSnapshot;
+        applyCanvasRoiPlacement(
+          canvas,
+          roiSnapshot,
+          projectState.project.width,
+          projectState.project.height
+        );
+
+        const now = performance.now();
+        if (!isInteracting || now - lastHistogramEmitRef.current >= 90) {
+          lastHistogramEmitRef.current = now;
+          onCanvasRendered?.(canvas);
+        }
+
+        if (clipOverlayCanvasRef.current && (showHighlightWarning || showShadowWarning)) {
+          renderClippingOverlay(
+            canvas,
+            clipOverlayCanvasRef.current,
+            showHighlightWarning,
+            showShadowWarning
+          );
+          applyCanvasRoiPlacement(
+            clipOverlayCanvasRef.current,
+            roiSnapshot,
+            projectState.project.width,
+            projectState.project.height
+          );
+        }
+
+        if (
+          (compareMode === 'side-by-side' || compareMode === 'split') &&
+          originalCanvasRef.current
+        ) {
+          const origRoi = compareMode === 'split' ? roiSnapshot : null;
+          renderProjectToCanvas(originalCanvasRef.current, projectState, imageCache, {
+            fullResolution: useFullRes,
+            maxPreviewDim: dynamicPreviewDim,
+            showOriginal: true,
+            presets,
+            skipBackgroundFill: projectState.project.background === 'transparent',
+            roiRect: origRoi,
+          });
+          applyCanvasRoiPlacement(
+            originalCanvasRef.current,
+            origRoi,
+            projectState.project.width,
+            projectState.project.height
+          );
+        }
       });
-    }
+    });
+
+    return () => {
+      abortCtrl.abort();
+      window.cancelAnimationFrame(rafId);
+    };
   }, [
     projectState,
     imageCache,
+    useFullRes,
+    dynamicPreviewDim,
+    isInteracting,
     compareMode,
+    effectiveShowOriginal,
     presets,
     showMaskOverlay,
     selectedMask,
+    previewPointColorSwatch,
     targetImageLayer,
     showHighlightWarning,
     showShadowWarning,
     onCanvasRendered,
+    activeRoiRect?.x,
+    activeRoiRect?.y,
+    activeRoiRect?.width,
+    activeRoiRect?.height,
   ]);
 
   const clientToCanvas = (clientX: number, clientY: number) => {
@@ -448,8 +663,17 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     if (!canvas || canvas.width === 0 || canvas.height === 0) return;
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) return;
-    const px = clamp(Math.round(canvasX), 0, canvas.width - 1);
-    const py = clamp(Math.round(canvasY), 0, canvas.height - 1);
+    const projX = clamp(Math.round(canvasX), 0, Math.max(0, projectState.project.width - 1));
+    const projY = clamp(Math.round(canvasY), 0, Math.max(0, projectState.project.height - 1));
+    const roi = committedRoiRef.current;
+    const srcX = roi ? roi.x : 0;
+    const srcY = roi ? roi.y : 0;
+    const srcW = roi ? roi.width : projectState.project.width;
+    const srcH = roi ? roi.height : projectState.project.height;
+    const sx = canvas.width / Math.max(1, srcW);
+    const sy = canvas.height / Math.max(1, srcH);
+    const px = clamp(Math.round((canvasX - srcX) * sx), 0, canvas.width - 1);
+    const py = clamp(Math.round((canvasY - srcY) * sy), 0, canvas.height - 1);
     const data = ctx.getImageData(px, py, 1, 1).data;
     const r = data[0];
     const g = data[1];
@@ -457,8 +681,8 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     const toHex = (v: number) => v.toString(16).padStart(2, '0').toUpperCase();
     const luma = Math.round(0.2126 * r + 0.7152 * g + 0.0722 * b);
     onSampleColor({
-      x: px,
-      y: py,
+      x: projX,
+      y: projY,
       r,
       g,
       b,
@@ -471,14 +695,17 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     const off = document.createElement('canvas');
     renderProjectToCanvas(off, projectState, imageCache, {
       fullResolution: false,
+      maxPreviewDim: 1200,
       showOriginal: true,
       presets,
       skipBackgroundFill: false,
     });
     const ctx = off.getContext('2d', { willReadFrequently: true });
     if (!ctx) return;
-    const px = clamp(Math.round(canvasX), 0, Math.max(0, off.width - 1));
-    const py = clamp(Math.round(canvasY), 0, Math.max(0, off.height - 1));
+    const sx = off.width / Math.max(1, projectState.project.width);
+    const sy = off.height / Math.max(1, projectState.project.height);
+    const px = clamp(Math.round(canvasX * sx), 0, Math.max(0, off.width - 1));
+    const py = clamp(Math.round(canvasY * sy), 0, Math.max(0, off.height - 1));
     const data = ctx.getImageData(px, py, 1, 1).data;
     onPickWhiteBalance(data[0], data[1], data[2]);
   };
@@ -503,6 +730,27 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
 
     if (activeTool === 'wb') {
       sampleOriginalPixelAt(pt.x, pt.y);
+      return;
+    }
+
+    if (activeTool === 'point-color-picker') {
+      const canvas = canvasRef.current;
+      if (canvas && canvas.width > 0 && canvas.height > 0 && onPickPointColor) {
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (ctx) {
+          const roi = committedRoiRef.current;
+          const srcX = roi ? roi.x : 0;
+          const srcY = roi ? roi.y : 0;
+          const srcW = roi ? roi.width : projectState.project.width;
+          const srcH = roi ? roi.height : projectState.project.height;
+          const sx = canvas.width / Math.max(1, srcW);
+          const sy = canvas.height / Math.max(1, srcH);
+          const px = clamp(Math.round((pt.x - srcX) * sx), 0, canvas.width - 1);
+          const py = clamp(Math.round((pt.y - srcY) * sy), 0, canvas.height - 1);
+          const data = ctx.getImageData(px, py, 1, 1).data;
+          onPickPointColor(data[0], data[1], data[2]);
+        }
+      }
       return;
     }
 
@@ -542,11 +790,14 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       targetImageLayer
     ) {
       e.currentTarget.setPointerCapture(e.pointerId);
-      onBeginTransaction('mask_brush', '绘制画笔蒙版');
+      onBeginTransaction(
+        'mask_brush',
+        maskBrushMode === 'subtract' ? '擦除画笔蒙版' : '绘制画笔蒙版'
+      );
       const norm = canvasPtToImageNorm(pt.x, pt.y, targetImageLayer);
       const stroke: MaskBrushStroke = {
         id: `mstroke_${Date.now()}`,
-        mode: 'add',
+        mode: maskBrushMode,
         size: brushSettings.size * 2.5,
         feather: selectedMask.feather,
         points: [{ x: norm.nx, y: norm.ny }],
@@ -645,6 +896,30 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       };
       dragRef.current = { kind: 'paint', stroke };
       onPaintStroke(stroke, false);
+      return;
+    }
+
+    if (
+      (activeTool === 'linear-mask' || activeTool === 'radial-mask') &&
+      targetImageLayer
+    ) {
+      e.currentTarget.setPointerCapture(e.pointerId);
+      const norm = canvasPtToImageNorm(pt.x, pt.y, targetImageLayer);
+      if (activeTool === 'linear-mask') {
+        dragRef.current = {
+          kind: 'mask-linear-draw',
+          startNorm: { x: norm.nx, y: norm.ny },
+          curNorm: { x: norm.nx, y: norm.ny },
+          createdMaskId: null,
+        };
+      } else {
+        dragRef.current = {
+          kind: 'mask-radial-draw',
+          centerNorm: { x: norm.nx, y: norm.ny },
+          curNorm: { x: norm.nx, y: norm.ny },
+          createdMaskId: null,
+        };
+      }
       return;
     }
 
@@ -781,6 +1056,56 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       };
       drag.stroke = updated;
       onMaskBrushStroke(drag.maskId, updated, false);
+      return;
+    }
+
+    if (drag.kind === 'mask-linear-draw' && targetImageLayer) {
+      const norm = canvasPtToImageNorm(pt.x, pt.y, targetImageLayer);
+      drag.curNorm = { x: norm.nx, y: norm.ny };
+      const dist = Math.hypot(norm.nx - drag.startNorm.x, norm.ny - drag.startNorm.y);
+      const linearGeom = {
+        x1: drag.startNorm.x,
+        y1: drag.startNorm.y,
+        x2: norm.nx,
+        y2: norm.ny,
+      };
+      if (!drag.createdMaskId && dist > 0.015 && onCreateMaskWithGeometry) {
+        drag.createdMaskId = onCreateMaskWithGeometry(
+          'linear',
+          { linear: linearGeom },
+          true
+        );
+      } else if (drag.createdMaskId) {
+        onUpdateMaskGeometry(drag.createdMaskId, { linear: linearGeom });
+      }
+      return;
+    }
+
+    if (drag.kind === 'mask-radial-draw' && targetImageLayer) {
+      const norm = canvasPtToImageNorm(pt.x, pt.y, targetImageLayer);
+      drag.curNorm = { x: norm.nx, y: norm.ny };
+      const dx = Math.abs(norm.nx - drag.centerNorm.x);
+      const dy = Math.abs(norm.ny - drag.centerNorm.y);
+      const dist = Math.hypot(dx, dy);
+      const rx = clamp(Math.max(0.05, dx || dist), 0.05, 0.95);
+      const ry = clamp(Math.max(0.05, dy || dist), 0.05, 0.95);
+      const radialGeom = {
+        cx: drag.centerNorm.x,
+        cy: drag.centerNorm.y,
+        rx,
+        ry,
+        feather: 50,
+        invert: false,
+      };
+      if (!drag.createdMaskId && dist > 0.015 && onCreateMaskWithGeometry) {
+        drag.createdMaskId = onCreateMaskWithGeometry(
+          'radial',
+          { radial: radialGeom },
+          true
+        );
+      } else if (drag.createdMaskId) {
+        onUpdateMaskGeometry(drag.createdMaskId, { radial: radialGeom });
+      }
       return;
     }
 
@@ -959,6 +1284,14 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       onCommitTransaction('橡皮擦清除修复笔触', 'retouch_stroke');
     } else if (drag.kind === 'mask-brush') {
       onMaskBrushStroke(drag.maskId, drag.stroke, true);
+    } else if (drag.kind === 'mask-linear-draw') {
+      if (drag.createdMaskId) {
+        onCommitTransaction('新建线性渐变蒙版', 'mask_create');
+      }
+    } else if (drag.kind === 'mask-radial-draw') {
+      if (drag.createdMaskId) {
+        onCommitTransaction('新建径向渐变蒙版', 'mask_create');
+      }
     } else if (drag.kind === 'mask-linear-handle') {
       onCommitTransaction('调整线性渐变范围', 'mask_update');
     } else if (drag.kind === 'mask-radial-handle') {
@@ -993,7 +1326,8 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     (l) => l.id === selectedLayerId
   );
   const showTransformBox =
-    compareMode !== 'side-by-side' &&
+    compareMode === 'off' &&
+    !showOriginalPeek &&
     activeTool === 'move' &&
     selectedLayer &&
     selectedLayer.visible &&
@@ -1020,12 +1354,15 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         ? 'cursor-crosshair'
         : activeTool === 'wb' ||
             activeTool === 'picker' ||
+            activeTool === 'point-color-picker' ||
             activeTool === 'heal' ||
             activeTool === 'clone' ||
             activeTool === 'blur-brush' ||
             activeTool === 'sharpen-brush' ||
             activeTool === 'brush' ||
             activeTool === 'eraser' ||
+            activeTool === 'linear-mask' ||
+            activeTool === 'radial-mask' ||
             activeTool === 'text' ||
             activeTool === 'shape'
           ? 'cursor-crosshair'
@@ -1086,8 +1423,13 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       onDrop={(e) => {
         e.preventDefault();
         setIsDraggingFile(false);
-        const file = e.dataTransfer.files?.[0];
-        if (file) onDropImageFile(file);
+        const files = Array.from(e.dataTransfer.files ?? []);
+        if (files.length === 0) return;
+        if (onDropImageFiles) {
+          onDropImageFiles(files);
+        } else {
+          onDropImageFile(files[0]);
+        }
       }}
       onWheel={(e) => {
         if (Math.abs(e.deltaY) > 0) {
@@ -1533,10 +1875,61 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         );
       })()}
 
-      {/* Before / After Compare Indicator */}
-      {compareMode === 'toggle' && (
-        <div className="absolute top-3 left-1/2 -translate-x-1/2 z-30 bg-amber-500/90 text-black text-xs font-semibold px-3 py-1 rounded-md shadow-lg pointer-events-none">
-          正在预览原图效果（按 \ 键或点击「对比原图」恢复）
+      {/* Before / After Compare HUD */}
+      {(compareMode !== 'off' || showOriginalPeek) && (
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          data-testid="compare-hud"
+          className="absolute top-3 left-1/2 -translate-x-1/2 z-30 bg-[#1B1E25]/95 backdrop-blur-md border border-white/[0.14] rounded-lg px-2.5 py-1 shadow-2xl flex items-center gap-2 text-[11px]"
+        >
+          <span
+            className={`px-2 py-0.5 rounded font-semibold ${
+              effectiveShowOriginal
+                ? 'bg-amber-500 text-black'
+                : 'bg-blue-600/80 text-white'
+            }`}
+          >
+            {effectiveShowOriginal
+              ? showOriginalPeek
+                ? '临时预览原图 (松开 ` 恢复)'
+                : '原图对比（调整前）'
+              : compareMode === 'split'
+                ? '左右滑动分割对比'
+                : '双栏并排对比'}
+          </span>
+
+          {onChangeCompareMode && !showOriginalPeek && (
+            <div className="flex items-center gap-1">
+              {(
+                [
+                  { id: 'toggle', label: '全图切换' },
+                  { id: 'side-by-side', label: '并排' },
+                  { id: 'split', label: '分割线' },
+                ] as const
+              ).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => onChangeCompareMode(item.id)}
+                  className={`px-2 py-0.5 rounded transition-colors ${
+                    compareMode === item.id
+                      ? 'bg-white/20 text-white font-medium'
+                      : 'text-[#9BA3B0] hover:text-white hover:bg-white/10'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => onChangeCompareMode('off')}
+                aria-label="退出前后对比"
+                className="p-0.5 rounded text-[#9BA3B0] hover:text-white hover:bg-white/10"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -1605,19 +1998,17 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           }`}
         >
           {compareMode === 'split' && (
-            <canvas
-              ref={originalCanvasRef}
-              style={{ width: '100%', height: '100%' }}
-              className="absolute inset-0 block"
-            />
+            <div className="absolute inset-0 overflow-hidden pointer-events-none">
+              <canvas
+                ref={originalCanvasRef}
+                style={{ left: '0%', top: '0%', width: '100%', height: '100%' }}
+                className="absolute block"
+              />
+            </div>
           )}
 
-          <canvas
-            ref={canvasRef}
-            data-testid="editor-canvas"
+          <div
             style={{
-              width: '100%',
-              height: '100%',
               clipPath:
                 compareMode === 'split'
                   ? `inset(0 0 0 ${splitPosition * 100}%)`
@@ -1627,24 +2018,40 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                   ? `rotate(${straightenAngle}deg)`
                   : undefined,
             }}
-            className="block relative"
-          />
+            className="absolute inset-0 overflow-hidden"
+          >
+            <canvas
+              ref={canvasRef}
+              data-testid="editor-canvas"
+              style={{
+                left: '0%',
+                top: '0%',
+                width: '100%',
+                height: '100%',
+                imageRendering: zoom >= 2 ? 'pixelated' : 'auto',
+              }}
+              className="block absolute"
+            />
+          </div>
 
           {/* Non-destructive Highlight / Shadow Clipping Warning Overlay */}
           {(showHighlightWarning || showShadowWarning) && (
-            <canvas
-              ref={clipOverlayCanvasRef}
-              aria-label="高光与阴影溢出警告图层"
+            <div
               style={{
-                width: '100%',
-                height: '100%',
                 clipPath:
                   compareMode === 'split'
                     ? `inset(0 0 0 ${splitPosition * 100}%)`
                     : undefined,
               }}
-              className="absolute inset-0 pointer-events-none z-10"
-            />
+              className="absolute inset-0 overflow-hidden pointer-events-none z-10"
+            >
+              <canvas
+                ref={clipOverlayCanvasRef}
+                aria-label="高光与阴影溢出警告图层"
+                style={{ left: '0%', top: '0%', width: '100%', height: '100%' }}
+                className="absolute block"
+              />
+            </div>
           )}
 
           {/* Split-wipe Draggable Divider */}

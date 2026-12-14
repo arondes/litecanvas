@@ -36,6 +36,7 @@ import {
   type StackFusionOutput,
 } from '../engine/stackFusion';
 import { loadLocalImageFile } from '../utils/exif';
+import { getRegisteredRawThumbnail, isRawBitmapUri } from '../utils/rawBitmapCache';
 import {
   BUILTIN_STACK_SETS,
   decodeAssetToPixelFrame,
@@ -445,36 +446,42 @@ export const StackStudioModal: React.FC<StackStudioModalProps> = ({
     }
 
     let rawOutput: StackFusionOutput;
-    if (mode === 'focus') {
-      rawOutput = fuseFocusStack(
-        activeFrames,
-        refF.width,
-        refF.height,
-        focusParams
-      );
-    } else if (mode === 'hdr') {
-      rawOutput = fuseHdrExposure(
-        activeFrames,
-        refF.width,
-        refF.height,
-        mappedRefIdx,
-        hdrParams
-      );
-    } else if (mode === 'denoise') {
-      rawOutput = fuseDenoiseStack(
-        activeFrames,
-        refF.width,
-        refF.height,
-        mappedRefIdx,
-        denoiseParams
-      );
-    } else {
-      rawOutput = fusePixelBlend(
-        activeFrames,
-        refF.width,
-        refF.height,
-        blendParams
-      );
+    try {
+      if (mode === 'focus') {
+        rawOutput = fuseFocusStack(
+          activeFrames,
+          refF.width,
+          refF.height,
+          focusParams
+        );
+      } else if (mode === 'hdr') {
+        rawOutput = fuseHdrExposure(
+          activeFrames,
+          refF.width,
+          refF.height,
+          mappedRefIdx,
+          hdrParams
+        );
+      } else if (mode === 'denoise') {
+        rawOutput = fuseDenoiseStack(
+          activeFrames,
+          refF.width,
+          refF.height,
+          mappedRefIdx,
+          denoiseParams
+        );
+      } else {
+        rawOutput = fusePixelBlend(
+          activeFrames,
+          refF.width,
+          refF.height,
+          blendParams
+        );
+      }
+      setProcessError(null);
+    } catch (err) {
+      setProcessError(err instanceof Error ? err.message : '堆栈合成计算超出资源限制');
+      return;
     }
 
     const croppedMain = cropRgbaRegion(
@@ -667,7 +674,9 @@ export const StackStudioModal: React.FC<StackStudioModalProps> = ({
         added.push({
           assetId: id,
           name: loaded.name,
-          src: loaded.dataUrl,
+          src: isRawBitmapUri(loaded.dataUrl)
+            ? getRegisteredRawThumbnail(loaded.dataUrl) || loaded.dataUrl
+            : loaded.dataUrl,
           exif: loaded.exif,
           pixelFrame: pf,
         });

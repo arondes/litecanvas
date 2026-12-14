@@ -3,15 +3,40 @@ import {
   BUILTIN_FILTER_PRESETS,
   composeEffectiveProfile,
   DEFAULT_ADJUSTMENTS,
+  type EffectiveImageProfile,
   evaluateMaskAlphaAt,
   hashEffectiveProfile,
   isProfileNeutral,
 } from './adjustments';
+import type {
+  PixelWorkerRequest,
+  PixelWorkerResponse,
+} from '../workers/pixelProcessWorker';
+import { applyPointColorMaskOverlay } from './colorScience';
 import {
+  convertSrgbRgbaColorSpace,
   encodeRgbaToTiffBuffer,
   injectJpegMetadata,
   injectPngMetadata,
 } from './exportBinary';
+import { resolveExportExifSource } from './exportPresets';
+import { applyFilmLabToPixels, isFilmLabNeutral } from './filmEngine';
+import {
+  applyGeometryAndLensToPixels,
+  applyRetouchStrokesToPixels,
+  isGeometryNeutral,
+} from './geometryAndRetouch';
+import {
+  type ByteBudgetCacheStats,
+  ByteBudgetLruCache,
+} from './renderCache';
+import {
+  type CachedImageSource,
+  computeScaledPreviewDimensions,
+  isWebGL2ProfileSupported,
+  type ViewportRoiRect,
+  webgl2Engine,
+} from './webglPipeline';
 import type {
   BlendMode,
   ColorSpaceProfile,
@@ -20,25 +45,77 @@ import type {
   Layer,
   LocalMask,
   PaintLayer,
+  PointColorSwatch,
   ProjectState,
   ShapeLayer,
   TextLayer,
 } from '../types/editor';
 
+export type { CachedImageSource, ViewportRoiRect };
+
 export interface LoadedImageCache {
-  [assetId: string]: HTMLImageElement;
+  [assetId: string]: CachedImageSource;
+}
+
+export function getImageSourceDimensions(
+  src: CachedImageSource | HTMLCanvasElement
+): { width: number; height: number } {
+  if (typeof HTMLImageElement !== 'undefined' && src instanceof HTMLImageElement) {
+    return {
+      width: src.naturalWidth || src.width,
+      height: src.naturalHeight || src.height,
+    };
+  }
+  return {
+    width: src.width,
+    height: src.height,
+  };
+}
+
+export function isImageSourceReady(
+  src: CachedImageSource | null | undefined
+): src is CachedImageSource {
+  if (!src) return false;
+  if (typeof HTMLImageElement !== 'undefined' && src instanceof HTMLImageElement) {
+    return src.complete && (src.naturalWidth || src.width) > 0;
+  }
+  return src.width > 0 && src.height > 0;
 }
 
 interface ProcessedLayerCacheEntry {
   key: string;
+  layerId: string;
+  assetId: string;
   canvas: HTMLCanvasElement;
 }
 
-const processedCache = new Map<string, ProcessedLayerCacheEntry>();
-const previewSourceCache = new Map<
-  string,
-  { width: number; height: number; imageData: ImageData }
->();
+interface PreviewSourceCacheEntry {
+  assetId: string;
+  width: number;
+  height: number;
+  imageData: ImageData;
+}
+
+interface PreStageCacheEntry {
+  assetId: string;
+  width: number;
+  height: number;
+  canvas: HTMLCanvasElement;
+}
+
+// 128 MB max processed layer cache (up to 24 entries) + 96 MB source pyramid cache (up to 10 entries)
+const processedCache = new ByteBudgetLruCache<ProcessedLayerCacheEntry>({
+  maxEntries: 24,
+  maxBytes: 128 * 1024 * 1024,
+});
+const previewSourceCache = new ByteBudgetLruCache<PreviewSourceCacheEntry>({
+  maxEntries: 10,
+  maxBytes: 96 * 1024 * 1024,
+});
+const preStageCache = new ByteBudgetLruCache<PreStageCacheEntry>({
+  maxEntries: 10,
+  maxBytes: 96 * 1024 * 1024,
+});
 
 function toCompositeOp(mode: BlendMode): GlobalCompositeOperation {
   switch (mode) {
@@ -58,24 +135,43 @@ export function clearLayerRenderCache(layerId?: string): void {
     processedCache.clear();
     return;
   }
-  for (const key of processedCache.keys()) {
-    if (key.startsWith(`${layerId}::`)) {
-      processedCache.delete(key);
-    }
+  processedCache.deleteMatching((key, value) => value.layerId === layerId || key.startsWith(`${layerId}::`));
+}
+
+export function clearAssetRenderCache(assetIds?: string[]): void {
+  webgl2Engine.clearAsset(assetIds);
+  if (!assetIds || assetIds.length === 0) {
+    processedCache.clear();
+    previewSourceCache.clear();
+    preStageCache.clear();
+    return;
   }
+  const set = new Set(assetIds);
+  processedCache.deleteMatching((_, value) => set.has(value.assetId));
+  previewSourceCache.deleteMatching((_, value) => set.has(value.assetId));
+  preStageCache.deleteMatching((_, value) => set.has(value.assetId));
+}
+
+export function getRenderCacheStats(): {
+  processed: ByteBudgetCacheStats;
+  previewSources: ByteBudgetCacheStats;
+} {
+  return {
+    processed: processedCache.getStats(),
+    previewSources: previewSourceCache.getStats(),
+  };
 }
 
 function getPreviewSource(
   assetId: string,
-  img: HTMLImageElement,
+  img: CachedImageSource,
   maxPreviewDim: number
-): { width: number; height: number; imageData: ImageData } {
+): PreviewSourceCacheEntry {
   const cacheKey = `${assetId}::${maxPreviewDim}`;
   const existing = previewSourceCache.get(cacheKey);
   if (existing) return existing;
 
-  const natW = img.naturalWidth || img.width;
-  const natH = img.naturalHeight || img.height;
+  const { width: natW, height: natH } = getImageSourceDimensions(img);
   const scale = Math.min(1, maxPreviewDim / Math.max(natW, natH, 1));
   const w = Math.max(1, Math.round(natW * scale));
   const h = Math.max(1, Math.round(natH * scale));
@@ -89,76 +185,18 @@ function getPreviewSource(
   }
   ctx.drawImage(img, 0, 0, w, h);
   const imageData = ctx.getImageData(0, 0, w, h);
-  const entry = { width: w, height: h, imageData };
-  previewSourceCache.set(cacheKey, entry);
+  const entry: PreviewSourceCacheEntry = { assetId, width: w, height: h, imageData };
+  previewSourceCache.set(cacheKey, entry, w * h * 4);
   return entry;
 }
 
-function getProcessedImageCanvas(
-  layer: ImageLayer,
-  img: HTMLImageElement,
-  allPresets: FilterPreset[],
+function applyNonDestructiveOverlays(
+  baseCanvas: HTMLCanvasElement,
   fullResolution: boolean,
   showOriginal: boolean,
-  overlayMask?: LocalMask | null
-): HTMLCanvasElement {
-  const maxDim = fullResolution ? Math.max(img.naturalWidth, img.naturalHeight, 1) : 1200;
-  const profile = showOriginal
-    ? composeEffectiveProfile(DEFAULT_ADJUSTMENTS, { presetId: null, intensity: 100 }, allPresets)
-    : composeEffectiveProfile(
-        layer.adjustments,
-        layer.filter,
-        allPresets,
-        layer.curves,
-        layer.hsl,
-        layer.masks,
-        layer.geometry,
-        layer.retouchStrokes,
-        layer.filmLab
-      );
-
-  const profileHash = hashEffectiveProfile(profile);
-  const maskHash = overlayMask ? JSON.stringify(overlayMask) : 'no-mask-overlay';
-  const cacheKey = `${layer.id}::${layer.assetId}::${maxDim}::${profileHash}::${maskHash}`;
-
-  if (!fullResolution) {
-    const cached = processedCache.get(cacheKey);
-    if (cached) return cached.canvas;
-  }
-
-  let baseCanvas: HTMLCanvasElement;
-
-  if (isProfileNeutral(profile)) {
-    const off = document.createElement('canvas');
-    const natW = img.naturalWidth || img.width;
-    const natH = img.naturalHeight || img.height;
-    const scale = Math.min(1, maxDim / Math.max(natW, natH, 1));
-    off.width = Math.max(1, Math.round(natW * scale));
-    off.height = Math.max(1, Math.round(natH * scale));
-    const ctx = off.getContext('2d');
-    ctx?.drawImage(img, 0, 0, off.width, off.height);
-    baseCanvas = off;
-  } else {
-    const srcBundle = getPreviewSource(layer.assetId, img, maxDim);
-    const outCanvas = document.createElement('canvas');
-    outCanvas.width = srcBundle.width;
-    outCanvas.height = srcBundle.height;
-    const outCtx = outCanvas.getContext('2d');
-    if (outCtx) {
-      const outImgData = outCtx.createImageData(srcBundle.width, srcBundle.height);
-      applyProfileToPixels(
-        srcBundle.imageData.data,
-        outImgData.data,
-        srcBundle.width,
-        srcBundle.height,
-        profile
-      );
-      outCtx.putImageData(outImgData, 0, 0);
-    }
-    baseCanvas = outCanvas;
-  }
-
-  // Render translucent ruby mask visualization overlay if requested
+  overlayMask?: LocalMask | null,
+  previewPointColor?: PointColorSwatch | null
+): void {
   if (overlayMask && !fullResolution) {
     const ctx = baseCanvas.getContext('2d', { willReadFrequently: true });
     if (ctx) {
@@ -184,10 +222,399 @@ function getProcessedImageCanvas(
     }
   }
 
-  if (!fullResolution) {
-    clearLayerRenderCache(layer.id);
-    processedCache.set(cacheKey, { key: cacheKey, canvas: baseCanvas });
+  if (previewPointColor && !fullResolution && !showOriginal) {
+    const ctx = baseCanvas.getContext('2d', { willReadFrequently: true });
+    if (ctx) {
+      const imgData = ctx.getImageData(0, 0, baseCanvas.width, baseCanvas.height);
+      applyPointColorMaskOverlay(imgData.data, previewPointColor);
+      ctx.putImageData(imgData, 0, 0);
+    }
   }
+}
+
+function buildLayerCacheKey(
+  layer: ImageLayer,
+  img: CachedImageSource,
+  allPresets: FilterPreset[],
+  fullResolution: boolean,
+  showOriginal: boolean,
+  overlayMask?: LocalMask | null,
+  maxPreviewDim = 1600,
+  previewPointColor?: PointColorSwatch | null,
+  roiRect?: ViewportRoiRect | null
+) {
+  const { width: natW, height: natH } = getImageSourceDimensions(img);
+  const natMax = roiRect
+    ? Math.max(roiRect.width, roiRect.height, 1)
+    : Math.max(natW, natH, 1);
+  const maxDim = fullResolution ? natMax : Math.min(natMax, Math.max(400, maxPreviewDim));
+  const profile = showOriginal
+    ? composeEffectiveProfile(DEFAULT_ADJUSTMENTS, { presetId: null, intensity: 100 }, allPresets)
+    : composeEffectiveProfile(
+        layer.adjustments,
+        layer.filter,
+        allPresets,
+        layer.curves,
+        layer.hsl,
+        layer.masks,
+        layer.geometry,
+        layer.retouchStrokes,
+        layer.filmLab,
+        layer.colorGrading,
+        layer.pointColors
+      );
+
+  const profileHash = hashEffectiveProfile(profile);
+  const maskHash = overlayMask ? JSON.stringify(overlayMask) : 'no-mask-overlay';
+  const pointMaskHash =
+    previewPointColor && !fullResolution && !showOriginal
+      ? `pc:${previewPointColor.id}:${previewPointColor.range}:${previewPointColor.targetHue}`
+      : 'no-pc';
+  const roiHash = roiRect
+    ? `roi:${roiRect.x},${roiRect.y},${roiRect.width}x${roiRect.height}`
+    : 'full';
+  const cacheKey = `${layer.id}::${layer.assetId}::${roiHash}::${maxDim}::${profileHash}::${maskHash}::${pointMaskHash}`;
+  return { cacheKey, maxDim, profile };
+}
+
+function getPreStageSourceCanvas(
+  assetId: string,
+  img: CachedImageSource,
+  maxPreviewDim: number,
+  profile: EffectiveImageProfile
+): { canvas: HTMLCanvasElement; sourceKey: string; width: number; height: number } {
+  const preHash = JSON.stringify([profile.geometry, profile.retouchStrokes]);
+  const cacheKey = `${assetId}::${maxPreviewDim}::${preHash}`;
+  const existing = preStageCache.get(cacheKey);
+  if (existing) {
+    return {
+      canvas: existing.canvas,
+      sourceKey: `${assetId}::${preHash}`,
+      width: existing.width,
+      height: existing.height,
+    };
+  }
+
+  const srcBundle = getPreviewSource(assetId, img, maxPreviewDim);
+  const working = new Uint8ClampedArray(srcBundle.imageData.data.length);
+  if (!isGeometryNeutral(profile.geometry)) {
+    applyGeometryAndLensToPixels(
+      srcBundle.imageData.data,
+      working,
+      srcBundle.width,
+      srcBundle.height,
+      profile.geometry
+    );
+  } else {
+    working.set(srcBundle.imageData.data);
+  }
+
+  if (profile.retouchStrokes.length > 0) {
+    applyRetouchStrokesToPixels(
+      working,
+      srcBundle.width,
+      srcBundle.height,
+      profile.retouchStrokes
+    );
+  }
+
+  const off = document.createElement('canvas');
+  off.width = srcBundle.width;
+  off.height = srcBundle.height;
+  const octx = off.getContext('2d');
+  if (octx) {
+    const outImgData = octx.createImageData(srcBundle.width, srcBundle.height);
+    outImgData.data.set(working);
+    octx.putImageData(outImgData, 0, 0);
+  }
+  preStageCache.set(
+    cacheKey,
+    { assetId, width: srcBundle.width, height: srcBundle.height, canvas: off },
+    srcBundle.width * srcBundle.height * 4
+  );
+
+  return {
+    canvas: off,
+    sourceKey: `${assetId}::${preHash}`,
+    width: srcBundle.width,
+    height: srcBundle.height,
+  };
+}
+
+function computeLayerSourceRoi(
+  layer: ImageLayer,
+  projectRoi: ViewportRoiRect,
+  natW: number,
+  natH: number
+): {
+  visible: boolean;
+  sourceRoi: ViewportRoiRect | null;
+  destX: number;
+  destY: number;
+  destW: number;
+  destH: number;
+} {
+  const { transform } = layer;
+  if (
+    transform.rotation !== 0 ||
+    transform.flipH ||
+    transform.flipV ||
+    transform.scaleX <= 0 ||
+    transform.scaleY <= 0
+  ) {
+    return {
+      visible: true,
+      sourceRoi: null,
+      destX: -transform.width / 2,
+      destY: -transform.height / 2,
+      destW: transform.width,
+      destH: transform.height,
+    };
+  }
+
+  const layerW = Math.max(1, transform.width * transform.scaleX);
+  const layerH = Math.max(1, transform.height * transform.scaleY);
+  const layerLeft = transform.x - layerW * 0.5;
+  const layerTop = transform.y - layerH * 0.5;
+
+  const ix0 = Math.max(layerLeft, projectRoi.x);
+  const iy0 = Math.max(layerTop, projectRoi.y);
+  const ix1 = Math.min(layerLeft + layerW, projectRoi.x + projectRoi.width);
+  const iy1 = Math.min(layerTop + layerH, projectRoi.y + projectRoi.height);
+
+  if (ix1 <= ix0 || iy1 <= iy0) {
+    return {
+      visible: false,
+      sourceRoi: null,
+      destX: 0,
+      destY: 0,
+      destW: 0,
+      destH: 0,
+    };
+  }
+
+  const sx = Math.max(0, Math.floor(((ix0 - layerLeft) / layerW) * natW));
+  const sy = Math.max(0, Math.floor(((iy0 - layerTop) / layerH) * natH));
+  const sxEnd = Math.min(natW, Math.ceil(((ix1 - layerLeft) / layerW) * natW));
+  const syEnd = Math.min(natH, Math.ceil(((iy1 - layerTop) / layerH) * natH));
+  const sw = Math.max(1, sxEnd - sx);
+  const sh = Math.max(1, syEnd - sy);
+
+  return {
+    visible: true,
+    sourceRoi: { x: sx, y: sy, width: sw, height: sh },
+    destX: -transform.width / 2 + (sx / natW) * transform.width,
+    destY: -transform.height / 2 + (sy / natH) * transform.height,
+    destW: (sw / natW) * transform.width,
+    destH: (sh / natH) * transform.height,
+  };
+}
+
+function getProcessedImageCanvas(
+  layer: ImageLayer,
+  img: CachedImageSource,
+  allPresets: FilterPreset[],
+  fullResolution: boolean,
+  showOriginal: boolean,
+  overlayMask?: LocalMask | null,
+  maxPreviewDim = 1600,
+  previewPointColor?: PointColorSwatch | null,
+  roiRect?: ViewportRoiRect | null
+): HTMLCanvasElement {
+  const preCheckProfile = showOriginal
+    ? composeEffectiveProfile(DEFAULT_ADJUSTMENTS, { presetId: null, intensity: 100 }, allPresets)
+    : composeEffectiveProfile(
+        layer.adjustments,
+        layer.filter,
+        allPresets,
+        layer.curves,
+        layer.hsl,
+        layer.masks,
+        layer.geometry,
+        layer.retouchStrokes,
+        layer.filmLab,
+        layer.colorGrading,
+        layer.pointColors
+      );
+  const hasPreStage =
+    !isGeometryNeutral(preCheckProfile.geometry) || preCheckProfile.retouchStrokes.length > 0;
+  const effectiveRoi =
+    roiRect && !hasPreStage && isFilmLabNeutral(preCheckProfile.filmLab) ? roiRect : null;
+
+  const { cacheKey, maxDim, profile } = buildLayerCacheKey(
+    layer,
+    img,
+    allPresets,
+    fullResolution,
+    showOriginal,
+    overlayMask,
+    maxPreviewDim,
+    previewPointColor,
+    effectiveRoi
+  );
+
+  const cached = processedCache.get(cacheKey);
+  if (cached) return cached.canvas;
+
+  const { width: natW, height: natH } = getImageSourceDimensions(img);
+  const srcSpanW = effectiveRoi ? effectiveRoi.width : natW;
+  const srcSpanH = effectiveRoi ? effectiveRoi.height : natH;
+  const scaledDims = computeScaledPreviewDimensions(
+    srcSpanW,
+    srcSpanH,
+    fullResolution,
+    maxDim
+  );
+  const targetW = scaledDims.width;
+  const targetH = scaledDims.height;
+
+  let baseCanvas: HTMLCanvasElement | null = null;
+  let overlaysAlreadyApplied = false;
+
+  if (isProfileNeutral(profile)) {
+    const off = document.createElement('canvas');
+    off.width = targetW;
+    off.height = targetH;
+    const ctx = off.getContext('2d');
+    if (ctx) {
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      if (effectiveRoi) {
+        ctx.drawImage(
+          img,
+          effectiveRoi.x,
+          effectiveRoi.y,
+          effectiveRoi.width,
+          effectiveRoi.height,
+          0,
+          0,
+          targetW,
+          targetH
+        );
+      } else {
+        ctx.drawImage(img, 0, 0, targetW, targetH);
+      }
+    }
+    baseCanvas = off;
+  } else if (
+    webgl2Engine.isAvailable() &&
+    isWebGL2ProfileSupported(profile) &&
+    targetW <= webgl2Engine.getMaxTextureSize() &&
+    targetH <= webgl2Engine.getMaxTextureSize()
+  ) {
+    let sourceEl: CachedImageSource | HTMLCanvasElement = img;
+    let sourceKey = layer.assetId;
+    if (hasPreStage) {
+      const pre = getPreStageSourceCanvas(layer.assetId, img, maxDim, profile);
+      sourceEl = pre.canvas;
+      sourceKey = pre.sourceKey;
+    }
+
+    const filmNeutral = isFilmLabNeutral(profile.filmLab);
+    const gpuRes = webgl2Engine.render(
+      sourceEl,
+      sourceKey,
+      layer.assetId,
+      targetW,
+      targetH,
+      profile,
+      {
+        ...(filmNeutral
+          ? {
+              overlayMask: !fullResolution ? overlayMask : null,
+              previewPointColor:
+                !fullResolution && !showOriginal ? previewPointColor : null,
+            }
+          : {}),
+        roi: effectiveRoi,
+        fullWidth: natW,
+        fullHeight: natH,
+      }
+    );
+
+    if (gpuRes.ok && gpuRes.canvas) {
+      const outCanvas = document.createElement('canvas');
+      outCanvas.width = targetW;
+      outCanvas.height = targetH;
+      const outCtx = outCanvas.getContext(
+        '2d',
+        filmNeutral ? undefined : { willReadFrequently: true }
+      );
+      if (outCtx) {
+        outCtx.drawImage(gpuRes.canvas, 0, 0);
+        if (!filmNeutral) {
+          const imgData = outCtx.getImageData(0, 0, targetW, targetH);
+          applyFilmLabToPixels(imgData.data, targetW, targetH, profile.filmLab);
+          outCtx.putImageData(imgData, 0, 0);
+        } else {
+          overlaysAlreadyApplied = true;
+        }
+        baseCanvas = outCanvas;
+      }
+    }
+  }
+
+  if (!baseCanvas) {
+    if (effectiveRoi) {
+      const outCanvas = document.createElement('canvas');
+      outCanvas.width = targetW;
+      outCanvas.height = targetH;
+      const outCtx = outCanvas.getContext('2d', { willReadFrequently: true });
+      if (outCtx) {
+        outCtx.drawImage(
+          img,
+          effectiveRoi.x,
+          effectiveRoi.y,
+          effectiveRoi.width,
+          effectiveRoi.height,
+          0,
+          0,
+          targetW,
+          targetH
+        );
+        const srcImgData = outCtx.getImageData(0, 0, targetW, targetH);
+        const outImgData = outCtx.createImageData(targetW, targetH);
+        applyProfileToPixels(srcImgData.data, outImgData.data, targetW, targetH, profile);
+        outCtx.putImageData(outImgData, 0, 0);
+      }
+      baseCanvas = outCanvas;
+    } else {
+      const srcBundle = getPreviewSource(layer.assetId, img, maxDim);
+      const outCanvas = document.createElement('canvas');
+      outCanvas.width = srcBundle.width;
+      outCanvas.height = srcBundle.height;
+      const outCtx = outCanvas.getContext('2d');
+      if (outCtx) {
+        const outImgData = outCtx.createImageData(srcBundle.width, srcBundle.height);
+        applyProfileToPixels(
+          srcBundle.imageData.data,
+          outImgData.data,
+          srcBundle.width,
+          srcBundle.height,
+          profile
+        );
+        outCtx.putImageData(outImgData, 0, 0);
+      }
+      baseCanvas = outCanvas;
+    }
+  }
+
+  if (!overlaysAlreadyApplied) {
+    applyNonDestructiveOverlays(
+      baseCanvas,
+      fullResolution,
+      showOriginal,
+      overlayMask,
+      previewPointColor
+    );
+  }
+
+  clearLayerRenderCache(layer.id);
+  processedCache.set(
+    cacheKey,
+    { key: cacheKey, layerId: layer.id, assetId: layer.assetId, canvas: baseCanvas },
+    baseCanvas.width * baseCanvas.height * 4
+  );
   return baseCanvas;
 }
 
@@ -331,11 +758,15 @@ function drawPaintLayer(
 
 export interface RenderOptions {
   fullResolution?: boolean;
+  maxPreviewDim?: number;
   showOriginal?: boolean;
   presets?: FilterPreset[];
   skipBackgroundFill?: boolean;
   overlayMaskLayerId?: string | null;
   overlayMask?: LocalMask | null;
+  previewPointColorLayerId?: string | null;
+  previewPointColor?: PointColorSwatch | null;
+  roiRect?: ViewportRoiRect | null;
 }
 
 export function renderProjectToCanvas(
@@ -346,21 +777,41 @@ export function renderProjectToCanvas(
 ): void {
   const {
     fullResolution = false,
+    maxPreviewDim = 1600,
     showOriginal = false,
     presets = BUILTIN_FILTER_PRESETS,
     skipBackgroundFill = false,
     overlayMaskLayerId = null,
     overlayMask = null,
+    previewPointColorLayerId = null,
+    previewPointColor = null,
+    roiRect = null,
   } = options;
 
   const { width, height, background } = state.project;
-  if (targetCanvas.width !== width) targetCanvas.width = width;
-  if (targetCanvas.height !== height) targetCanvas.height = height;
+  const activeRoi = roiRect ?? null;
+  const scaled = activeRoi
+    ? computeScaledPreviewDimensions(
+        activeRoi.width,
+        activeRoi.height,
+        fullResolution,
+        maxPreviewDim
+      )
+    : computeScaledPreviewDimensions(width, height, fullResolution, maxPreviewDim);
+  if (targetCanvas.width !== scaled.width) targetCanvas.width = scaled.width;
+  if (targetCanvas.height !== scaled.height) targetCanvas.height = scaled.height;
 
-  const ctx = targetCanvas.getContext('2d', { willReadFrequently: true });
+  const ctx = targetCanvas.getContext('2d');
   if (!ctx) return;
 
-  ctx.clearRect(0, 0, width, height);
+  ctx.save();
+  ctx.clearRect(0, 0, scaled.width, scaled.height);
+  if (scaled.scale !== 1) {
+    ctx.scale(scaled.scale, scaled.scale);
+  }
+  if (activeRoi) {
+    ctx.translate(-activeRoi.x, -activeRoi.y);
+  }
 
   if (!skipBackgroundFill && background !== 'transparent') {
     ctx.fillStyle =
@@ -369,19 +820,292 @@ export function renderProjectToCanvas(
         : background === 'black'
           ? '#000000'
           : background;
-    ctx.fillRect(0, 0, width, height);
+    if (activeRoi) {
+      ctx.fillRect(activeRoi.x, activeRoi.y, activeRoi.width, activeRoi.height);
+    } else {
+      ctx.fillRect(0, 0, width, height);
+    }
   }
 
   for (const layer of state.layers) {
     if (!layer.visible) continue;
     drawSingleLayer(ctx, layer, state, imageCache, {
       fullResolution,
+      maxPreviewDim,
       showOriginal,
       presets,
       overlayMask:
         overlayMaskLayerId === layer.id ? overlayMask : null,
+      previewPointColor:
+        previewPointColorLayerId === layer.id ? previewPointColor : null,
+      roiRect: activeRoi,
     });
   }
+  ctx.restore();
+}
+
+let sharedPixelWorker: Worker | null = null;
+let pixelWorkerDisabled = false;
+let nextPixelJobId = 1;
+const pendingWorkerJobs = new Map<
+  number,
+  {
+    resolve: (res: PixelWorkerResponse) => void;
+    reject: (err: Error) => void;
+  }
+>();
+
+function getPixelWorker(): Worker | null {
+  if (pixelWorkerDisabled || typeof Worker === 'undefined') return null;
+  if (sharedPixelWorker) return sharedPixelWorker;
+  try {
+    const worker = new Worker(
+      new URL('../workers/pixelProcessWorker.ts', import.meta.url),
+      { type: 'module' }
+    );
+    worker.onmessage = (ev: MessageEvent<PixelWorkerResponse>) => {
+      const pending = pendingWorkerJobs.get(ev.data.jobId);
+      if (!pending) return;
+      pendingWorkerJobs.delete(ev.data.jobId);
+      pending.resolve(ev.data);
+    };
+    worker.onerror = () => {
+      pixelWorkerDisabled = true;
+      sharedPixelWorker = null;
+      for (const [jobId, pending] of pendingWorkerJobs.entries()) {
+        pending.reject(new Error('Worker failed'));
+        pendingWorkerJobs.delete(jobId);
+      }
+    };
+    sharedPixelWorker = worker;
+    return worker;
+  } catch {
+    pixelWorkerDisabled = true;
+    return null;
+  }
+}
+
+function runWorkerPixelJob(
+  width: number,
+  height: number,
+  srcData: Uint8ClampedArray,
+  profile: EffectiveImageProfile,
+  signal?: AbortSignal
+): Promise<Uint8ClampedArray> {
+  const worker = getPixelWorker();
+  if (!worker) {
+    return Promise.reject(new Error('Worker unavailable'));
+  }
+  const jobId = nextPixelJobId++;
+  const copy = new Uint8ClampedArray(srcData);
+  const req: PixelWorkerRequest = {
+    jobId,
+    width,
+    height,
+    srcBuffer: copy.buffer,
+    profile,
+  };
+
+  return new Promise<Uint8ClampedArray>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const onAbort = () => {
+      if (pendingWorkerJobs.has(jobId)) {
+        pendingWorkerJobs.delete(jobId);
+        reject(new DOMException('Aborted', 'AbortError'));
+      }
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    pendingWorkerJobs.set(jobId, {
+      resolve: (res) => {
+        signal?.removeEventListener('abort', onAbort);
+        if (res.error || !res.dstBuffer) {
+          reject(new Error(res.error || 'Empty worker buffer'));
+        } else {
+          resolve(new Uint8ClampedArray(res.dstBuffer));
+        }
+      },
+      reject: (err) => {
+        signal?.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    });
+    worker.postMessage(req, [copy.buffer]);
+  });
+}
+
+/**
+ * Offloads heavy pixel pipeline passes to a Web Worker when available,
+ * warming the processed layer cache before compositing onto `targetCanvas`.
+ * Supports AbortSignal cancellation for stale slider frames and falls back cleanly
+ * to synchronous rendering in non-worker environments.
+ */
+export async function renderProjectToCanvasAsync(
+  targetCanvas: HTMLCanvasElement,
+  state: ProjectState,
+  imageCache: LoadedImageCache,
+  options: RenderOptions & { signal?: AbortSignal } = {}
+): Promise<boolean> {
+  const {
+    fullResolution = false,
+    maxPreviewDim = 1600,
+    showOriginal = false,
+    presets = BUILTIN_FILTER_PRESETS,
+    overlayMaskLayerId = null,
+    overlayMask = null,
+    previewPointColorLayerId = null,
+    previewPointColor = null,
+    roiRect = null,
+    signal,
+  } = options;
+
+  if (signal?.aborted) return false;
+
+  const worker = getPixelWorker();
+  if (worker) {
+    for (const layer of state.layers) {
+      if (signal?.aborted) return false;
+      if (!layer.visible || layer.type !== 'image') continue;
+      const img = imageCache[layer.assetId];
+      if (!isImageSourceReady(img)) continue;
+
+      const layerOverlayMask = overlayMaskLayerId === layer.id ? overlayMask : null;
+      const layerPointColor =
+        previewPointColorLayerId === layer.id ? previewPointColor : null;
+      const { width: natW, height: natH } = getImageSourceDimensions(img);
+
+      const preProfile = showOriginal
+        ? composeEffectiveProfile(DEFAULT_ADJUSTMENTS, { presetId: null, intensity: 100 }, presets)
+        : composeEffectiveProfile(
+            layer.adjustments,
+            layer.filter,
+            presets,
+            layer.curves,
+            layer.hsl,
+            layer.masks,
+            layer.geometry,
+            layer.retouchStrokes,
+            layer.filmLab,
+            layer.colorGrading,
+            layer.pointColors
+          );
+      if (isProfileNeutral(preProfile)) continue;
+
+      const hasPreStage =
+        !isGeometryNeutral(preProfile.geometry) || preProfile.retouchStrokes.length > 0;
+      const roiPlacement = roiRect
+        ? computeLayerSourceRoi(layer, roiRect, natW, natH)
+        : null;
+      if (roiPlacement && !roiPlacement.visible) continue;
+      const effectiveRoi =
+        roiPlacement?.sourceRoi && !hasPreStage && isFilmLabNeutral(preProfile.filmLab)
+          ? roiPlacement.sourceRoi
+          : null;
+
+      const { cacheKey, maxDim, profile } = buildLayerCacheKey(
+        layer,
+        img,
+        presets,
+        fullResolution,
+        showOriginal,
+        layerOverlayMask,
+        maxPreviewDim,
+        layerPointColor,
+        effectiveRoi
+      );
+      if (processedCache.get(cacheKey)) continue;
+
+      const spanW = effectiveRoi ? effectiveRoi.width : natW;
+      const spanH = effectiveRoi ? effectiveRoi.height : natH;
+      const scaled = computeScaledPreviewDimensions(spanW, spanH, fullResolution, maxDim);
+      const targetW = scaled.width;
+      const targetH = scaled.height;
+      if (
+        webgl2Engine.isAvailable() &&
+        isWebGL2ProfileSupported(profile) &&
+        targetW <= webgl2Engine.getMaxTextureSize() &&
+        targetH <= webgl2Engine.getMaxTextureSize()
+      ) {
+        // WebGL2 GPU renders directly inside renderProjectToCanvas without Worker buffer copies
+        continue;
+      }
+
+      try {
+        let jobWidth: number;
+        let jobHeight: number;
+        let jobData: Uint8ClampedArray;
+        if (effectiveRoi) {
+          const cropCanvas = document.createElement('canvas');
+          cropCanvas.width = targetW;
+          cropCanvas.height = targetH;
+          const cctx = cropCanvas.getContext('2d', { willReadFrequently: true });
+          if (!cctx) continue;
+          cctx.drawImage(
+            img,
+            effectiveRoi.x,
+            effectiveRoi.y,
+            effectiveRoi.width,
+            effectiveRoi.height,
+            0,
+            0,
+            targetW,
+            targetH
+          );
+          jobWidth = targetW;
+          jobHeight = targetH;
+          jobData = cctx.getImageData(0, 0, targetW, targetH).data;
+        } else {
+          const srcBundle = getPreviewSource(layer.assetId, img, maxDim);
+          jobWidth = srcBundle.width;
+          jobHeight = srcBundle.height;
+          jobData = srcBundle.imageData.data;
+        }
+
+        const dstData = await runWorkerPixelJob(
+          jobWidth,
+          jobHeight,
+          jobData,
+          profile,
+          signal
+        );
+        if (signal?.aborted) return false;
+
+        const outCanvas = document.createElement('canvas');
+        outCanvas.width = jobWidth;
+        outCanvas.height = jobHeight;
+        const outCtx = outCanvas.getContext('2d');
+        if (outCtx) {
+          const outImgData = outCtx.createImageData(jobWidth, jobHeight);
+          outImgData.data.set(dstData);
+          outCtx.putImageData(outImgData, 0, 0);
+        }
+        applyNonDestructiveOverlays(
+          outCanvas,
+          fullResolution,
+          showOriginal,
+          layerOverlayMask,
+          layerPointColor
+        );
+        clearLayerRenderCache(layer.id);
+        processedCache.set(
+          cacheKey,
+          { key: cacheKey, layerId: layer.id, assetId: layer.assetId, canvas: outCanvas },
+          outCanvas.width * outCanvas.height * 4
+        );
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError' || signal?.aborted) {
+          return false;
+        }
+        // Fall through to synchronous render on single-layer worker fallback
+      }
+    }
+  }
+
+  if (signal?.aborted) return false;
+  renderProjectToCanvas(targetCanvas, state, imageCache, options);
+  return true;
 }
 
 function drawSingleLayer(
@@ -391,9 +1115,12 @@ function drawSingleLayer(
   imageCache: LoadedImageCache,
   opts: {
     fullResolution: boolean;
+    maxPreviewDim: number;
     showOriginal: boolean;
     presets: FilterPreset[];
     overlayMask: LocalMask | null;
+    previewPointColor: PointColorSwatch | null;
+    roiRect: ViewportRoiRect | null;
   }
 ): void {
   const { transform } = layer;
@@ -411,22 +1138,99 @@ function drawSingleLayer(
 
   if (layer.type === 'image') {
     const img = imageCache[layer.assetId];
-    if (img && img.complete && img.naturalWidth > 0) {
-      const processed = getProcessedImageCanvas(
-        layer,
-        img,
-        opts.presets,
-        opts.fullResolution,
-        opts.showOriginal,
-        opts.overlayMask
-      );
-      ctx.drawImage(
-        processed,
-        -transform.width / 2,
-        -transform.height / 2,
-        transform.width,
-        transform.height
-      );
+    if (isImageSourceReady(img)) {
+      const { width: natW, height: natH } = getImageSourceDimensions(img);
+      const profile = opts.showOriginal
+        ? composeEffectiveProfile(DEFAULT_ADJUSTMENTS, { presetId: null, intensity: 100 }, opts.presets)
+        : composeEffectiveProfile(
+            layer.adjustments,
+            layer.filter,
+            opts.presets,
+            layer.curves,
+            layer.hsl,
+            layer.masks,
+            layer.geometry,
+            layer.retouchStrokes,
+            layer.filmLab,
+            layer.colorGrading,
+            layer.pointColors
+          );
+
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+
+      const hasPreStage =
+        !isGeometryNeutral(profile.geometry) || profile.retouchStrokes.length > 0;
+      const roiPlacement = opts.roiRect
+        ? computeLayerSourceRoi(layer, opts.roiRect, natW, natH)
+        : null;
+      if (roiPlacement && !roiPlacement.visible) {
+        ctx.restore();
+        return;
+      }
+
+      const layerRoi =
+        roiPlacement?.sourceRoi && !hasPreStage && isFilmLabNeutral(profile.filmLab)
+          ? roiPlacement.sourceRoi
+          : null;
+
+      if (
+        isProfileNeutral(profile) &&
+        !opts.overlayMask &&
+        !opts.previewPointColor &&
+        (opts.fullResolution || layerRoi)
+      ) {
+        if (layerRoi && roiPlacement) {
+          ctx.drawImage(
+            img,
+            layerRoi.x,
+            layerRoi.y,
+            layerRoi.width,
+            layerRoi.height,
+            roiPlacement.destX,
+            roiPlacement.destY,
+            roiPlacement.destW,
+            roiPlacement.destH
+          );
+        } else {
+          ctx.drawImage(
+            img,
+            -transform.width / 2,
+            -transform.height / 2,
+            transform.width,
+            transform.height
+          );
+        }
+      } else {
+        const processed = getProcessedImageCanvas(
+          layer,
+          img,
+          opts.presets,
+          opts.fullResolution,
+          opts.showOriginal,
+          opts.overlayMask,
+          opts.maxPreviewDim,
+          opts.previewPointColor,
+          layerRoi
+        );
+        if (layerRoi && roiPlacement) {
+          ctx.drawImage(
+            processed,
+            roiPlacement.destX,
+            roiPlacement.destY,
+            roiPlacement.destW,
+            roiPlacement.destH
+          );
+        } else {
+          ctx.drawImage(
+            processed,
+            -transform.width / 2,
+            -transform.height / 2,
+            transform.width,
+            transform.height
+          );
+        }
+      }
     }
   } else if (layer.type === 'text') {
     drawTextLayer(ctx, layer);
@@ -440,15 +1244,14 @@ function drawSingleLayer(
 }
 
 export function renderFilterThumbnail(
-  img: HTMLImageElement,
+  img: CachedImageSource,
   preset: FilterPreset,
   thumbSize = 96
 ): string {
-  const natW = img.naturalWidth || img.width || 100;
-  const natH = img.naturalHeight || img.height || 100;
-  const scale = Math.min(1, thumbSize / Math.max(natW, natH));
-  const w = Math.max(16, Math.round(natW * scale));
-  const h = Math.max(16, Math.round(natH * scale));
+  const { width: natW, height: natH } = getImageSourceDimensions(img);
+  const scale = Math.min(1, thumbSize / Math.max(natW || 100, natH || 100));
+  const w = Math.max(16, Math.round((natW || 100) * scale));
+  const h = Math.max(16, Math.round((natH || 100) * scale));
 
   const canvas = document.createElement('canvas');
   canvas.width = w;
@@ -531,7 +1334,7 @@ export function renderClippingOverlay(
 
 /**
  * Exports full-resolution composite image into Blob (PNG, JPEG, WebP, or 8/16-bit TIFF)
- * with independent DPI metadata, optional custom pixel dimensions, and ICC embedding.
+ * with independent DPI metadata, optional custom pixel dimensions, gamut conversion, ICC & EXIF.
  */
 export async function exportProjectToBlob(
   state: ProjectState,
@@ -546,7 +1349,10 @@ export async function exportProjectToBlob(
     dpi?: number;
     bitDepth?: 8 | 16;
     embedIcc?: boolean;
+    preserveExif?: boolean;
+    stripGps?: boolean;
     colorSpace?: ColorSpaceProfile;
+    exifSourceLayerId?: string | null;
   }
 ): Promise<Blob> {
   const exportCanvas = document.createElement('canvas');
@@ -559,6 +1365,10 @@ export async function exportProjectToBlob(
     Math.round(options.targetHeight ?? state.project.height * options.scale)
   );
   const exportDpi = Math.max(1, Math.round(options.dpi ?? state.project.dpi ?? 72));
+  const colorSpace: ColorSpaceProfile = options.colorSpace ?? 'sRGB';
+
+  const resolvedExif = resolveExportExifSource(state, options.exifSourceLayerId);
+  const primaryExif = resolvedExif.exif;
 
   const baseCanvas = document.createElement('canvas');
   renderProjectToCanvas(baseCanvas, state, imageCache, {
@@ -572,8 +1382,8 @@ export async function exportProjectToBlob(
   exportCanvas.width = outW;
   exportCanvas.height = outH;
   const ectx = exportCanvas.getContext('2d', {
-    colorSpace: options.colorSpace === 'Display P3' ? 'display-p3' : 'srgb',
-    willReadFrequently: options.format === 'image/tiff',
+    colorSpace: colorSpace === 'Display P3' ? 'display-p3' : 'srgb',
+    willReadFrequently: options.format === 'image/tiff' || colorSpace === 'Adobe RGB',
   });
   if (!ectx) throw new Error('无法创建导出画布');
 
@@ -585,13 +1395,36 @@ export async function exportProjectToBlob(
   ectx.imageSmoothingQuality = 'high';
   ectx.drawImage(baseCanvas, 0, 0, outW, outH);
 
+  // Convert working sRGB pixels when exporting Adobe RGB (or Display P3 fallback)
+  const actualCtxSpace =
+    typeof ectx.getContextAttributes === 'function'
+      ? ectx.getContextAttributes()?.colorSpace
+      : 'srgb';
+  const needsManualColorTransform =
+    colorSpace === 'Adobe RGB' ||
+    (colorSpace === 'Display P3' && actualCtxSpace !== 'display-p3');
+
   if (options.format === 'image/tiff') {
     const imgData = ectx.getImageData(0, 0, outW, outH);
+    if (needsManualColorTransform) {
+      convertSrgbRgbaColorSpace(imgData.data, colorSpace);
+    }
     const buf = encodeRgbaToTiffBuffer(imgData.data, outW, outH, {
       dpi: exportDpi,
       bitDepth: options.bitDepth ?? 16,
+      colorSpace,
+      embedIcc: options.embedIcc,
+      preserveExif: options.preserveExif,
+      stripGps: options.stripGps,
+      exif: primaryExif,
     });
     return new Blob([buf], { type: 'image/tiff' });
+  }
+
+  if (needsManualColorTransform) {
+    const imgData = ectx.getImageData(0, 0, outW, outH);
+    convertSrgbRgbaColorSpace(imgData.data, colorSpace);
+    ectx.putImageData(imgData, 0, 0);
   }
 
   const rawBlob = await new Promise<Blob>((resolve, reject) => {
@@ -609,13 +1442,23 @@ export async function exportProjectToBlob(
   if (options.format === 'image/png') {
     const patched = injectPngMetadata(rawBytes, {
       dpi: exportDpi,
-      colorSpace: options.colorSpace,
+      colorSpace,
       embedIcc: options.embedIcc,
+      preserveExif: options.preserveExif,
+      stripGps: options.stripGps,
+      exif: primaryExif,
     });
     return new Blob([patched.buffer as ArrayBuffer], { type: 'image/png' });
   }
   if (options.format === 'image/jpeg') {
-    const patched = injectJpegMetadata(rawBytes, { dpi: exportDpi });
+    const patched = injectJpegMetadata(rawBytes, {
+      dpi: exportDpi,
+      colorSpace,
+      embedIcc: options.embedIcc,
+      preserveExif: options.preserveExif,
+      stripGps: options.stripGps,
+      exif: primaryExif,
+    });
     return new Blob([patched.buffer as ArrayBuffer], { type: 'image/jpeg' });
   }
   return rawBlob;

@@ -15,6 +15,10 @@ import {
   Upload,
 } from 'lucide-react';
 import {
+  type CachedImageSource,
+  isImageSourceReady,
+} from '../engine/canvasRenderer';
+import {
   BUILTIN_FILM_PRESETS,
   BUILTIN_FILM_RECIPES,
   cloneFilmLabConfig,
@@ -41,7 +45,7 @@ export type FilmCanvasHandleMode = 'vignette' | 'lightLeak' | null;
 
 interface FilmLabTabProps {
   imageLayer: ImageLayer | null;
-  sourceImage: HTMLImageElement | null;
+  sourceImage: CachedImageSource | null;
   customRecipes: FilmRecipe[];
   compareMode: CompareMode;
   hasCopiedParams: boolean;
@@ -204,7 +208,7 @@ export const FilmLabTab: React.FC<FilmLabTabProps> = ({
   // Live thumbnail previews rendered directly from the active image
   const presetThumbnails = useMemo(() => {
     const map: Record<string, string> = {};
-    if (!sourceImage || !sourceImage.complete || sourceImage.naturalWidth === 0) {
+    if (!isImageSourceReady(sourceImage)) {
       return map;
     }
     for (const preset of BUILTIN_FILM_PRESETS) {
@@ -226,7 +230,7 @@ export const FilmLabTab: React.FC<FilmLabTabProps> = ({
 
   const recipeThumbnails = useMemo(() => {
     const map: Record<string, string> = {};
-    if (!sourceImage || !sourceImage.complete || sourceImage.naturalWidth === 0) {
+    if (!isImageSourceReady(sourceImage)) {
       return map;
     }
     for (const recipe of allRecipes) {

@@ -30,6 +30,7 @@ const TOOL_NAMES: Record<ToolType, string> = {
   geometry: '几何与透视校正',
   wb: '白平衡吸管',
   picker: '取色器',
+  'point-color-picker': '点颜色吸管',
   heal: '修复画笔',
   clone: '仿制图章',
   'blur-brush': '模糊画笔',

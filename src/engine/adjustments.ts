@@ -13,8 +13,20 @@ import {
   hashFilmLabConfig,
   isFilmLabNeutral,
 } from './filmEngine';
+import {
+  applyColorGradingToPixel,
+  applyDehazeToPixels,
+  applyPointColorsToPixel,
+  applyTextureToPixels,
+  cloneColorGrading,
+  clonePointColors,
+  hasActivePointColors,
+  isColorGradingNeutral,
+  prepareColorGrading,
+} from './colorScience';
 import type {
   Adjustments,
+  ColorGradingConfig,
   CropAspectRatio,
   CropRect,
   CurvePoint,
@@ -27,6 +39,7 @@ import type {
   Layer,
   LocalMask,
   LocalMaskAdjustments,
+  PointColorSwatch,
   ProjectState,
   RetouchStroke,
   SerializedEditSnapshot,
@@ -47,6 +60,8 @@ export const DEFAULT_ADJUSTMENTS: Adjustments = {
   temperature: 0,
   tint: 0,
   clarity: 0,
+  texture: 0,
+  dehaze: 0,
   sharpen: 0,
   sharpenRadius: 1.0,
   sharpenThreshold: 12,
@@ -543,6 +558,8 @@ export interface EffectiveImageProfile {
   adjustments: Adjustments;
   curves: ToneCurves;
   hsl: HslAdjustments;
+  colorGrading: ColorGradingConfig;
+  pointColors: PointColorSwatch[];
   masks: LocalMask[];
   geometry: GeometryConfig;
   retouchStrokes: RetouchStroke[];
@@ -563,7 +580,9 @@ export function composeEffectiveProfile(
   masks?: LocalMask[],
   geometry?: GeometryConfig,
   retouchStrokes?: RetouchStroke[],
-  filmLab?: FilmLabConfig
+  filmLab?: FilmLabConfig,
+  colorGrading?: ColorGradingConfig,
+  pointColors?: PointColorSwatch[]
 ): EffectiveImageProfile {
   const result: Adjustments = { ...DEFAULT_ADJUSTMENTS, ...base };
   let grayscale = 0;
@@ -600,6 +619,8 @@ export function composeEffectiveProfile(
     adjustments: result,
     curves: curves ?? DEFAULT_CURVES,
     hsl: hsl ?? DEFAULT_HSL,
+    colorGrading: cloneColorGrading(colorGrading),
+    pointColors: clonePointColors(pointColors),
     masks: masks ?? [],
     geometry: cloneGeometry(geometry),
     retouchStrokes: retouchStrokes ?? [],
@@ -634,6 +655,8 @@ export function isProfileNeutral(profile: EffectiveImageProfile): boolean {
     a.temperature === 0 &&
     a.tint === 0 &&
     a.clarity === 0 &&
+    a.texture === 0 &&
+    a.dehaze === 0 &&
     a.sharpen === 0 &&
     a.denoiseLuma === 0 &&
     a.denoiseColor === 0 &&
@@ -644,6 +667,8 @@ export function isProfileNeutral(profile: EffectiveImageProfile): boolean {
     profile.vignette === 0 &&
     curvesNeutral &&
     !hasActiveHsl(profile.hsl) &&
+    isColorGradingNeutral(profile.colorGrading) &&
+    !hasActivePointColors(profile.pointColors) &&
     masksNeutral &&
     isGeometryNeutral(profile.geometry) &&
     profile.retouchStrokes.length === 0 &&
@@ -666,6 +691,8 @@ export function hashEffectiveProfile(profile: EffectiveImageProfile): string {
     a.temperature,
     a.tint,
     a.clarity,
+    a.texture,
+    a.dehaze,
     a.sharpen,
     a.sharpenRadius,
     a.sharpenThreshold,
@@ -678,6 +705,8 @@ export function hashEffectiveProfile(profile: EffectiveImageProfile): string {
     profile.vignette,
     profile.curves,
     profile.hsl,
+    profile.colorGrading,
+    profile.pointColors,
     profile.masks,
     profile.geometry,
     profile.retouchStrokes,
@@ -849,6 +878,13 @@ export function applyProfileToPixels(
     workingSrc = denoised;
   }
 
+  // Stage 1B: Physical Dehaze (Dark Channel Prior atmospheric veil recovery)
+  if (adj.dehaze !== 0 && width > 4 && height > 4) {
+    const dehazed = workingSrc === src ? new Uint8ClampedArray(workingSrc) : workingSrc;
+    applyDehazeToPixels(dehazed, width, height, adj.dehaze);
+    workingSrc = dehazed;
+  }
+
   const exposureMult = Math.pow(2, adj.exposure);
   const brightOffset = (adj.brightness / 100) * 85;
   const contrastFactor =
@@ -876,6 +912,8 @@ export function applyProfileToPixels(
   const blueLut = useCurves ? buildCurveLut(profile.curves.blue) : null;
 
   const useHsl = hasActiveHsl(profile.hsl);
+  const usePointColor = hasActivePointColors(profile.pointColors);
+  const preparedGrading = prepareColorGrading(profile.colorGrading);
   const activeMasks = profile.masks.filter((m) => m.visible && m.opacity > 0);
 
   const grayAmt = profile.grayscale;
@@ -925,7 +963,7 @@ export function applyProfileToPixels(
       b = rgbLut[blueLut[clampByte(b)]];
     }
 
-    // Stage 3: 8-Channel HSL
+    // Stage 3A: 8-Channel HSL
     if (useHsl) {
       [r, g, b] = applyHslAdjustmentsToPixel(
         clampByte(r),
@@ -933,6 +971,21 @@ export function applyProfileToPixels(
         clampByte(b),
         profile.hsl
       );
+    }
+
+    // Stage 3B: Point Color (sampled chromatic targets)
+    if (usePointColor) {
+      [r, g, b] = applyPointColorsToPixel(
+        clampByte(r),
+        clampByte(g),
+        clampByte(b),
+        profile.pointColors
+      );
+    }
+
+    // Stage 3C: 3-Way Color Grading (Shadows / Midtones / Highlights)
+    if (preparedGrading.active) {
+      [r, g, b] = applyColorGradingToPixel(r, g, b, preparedGrading);
     }
 
     // Stage 4: Local Mask Adjustments
@@ -1018,7 +1071,12 @@ export function applyProfileToPixels(
     dst[idx + 3] = alpha;
   }
 
-  // Stage 6: Clarity + Thresholded Sharpen / Soften
+  // Stage 6A: Texture (Band-pass micro-detail enhancement / smoothing)
+  if (adj.texture !== 0 && width > 4 && height > 4) {
+    applyTextureToPixels(dst, width, height, adj.texture);
+  }
+
+  // Stage 6B: Clarity + Thresholded Sharpen / Soften
   const sharpenBoost = adj.sharpen * 0.011 * clamp(adj.sharpenRadius, 0.5, 3);
   const clarityBoost = adj.clarity * 0.0055 - profile.soften * 0.0065;
   const thresh = (adj.sharpenThreshold / 100) * 28;
@@ -1258,6 +1316,23 @@ export function hitTestLayers(
   return null;
 }
 
+export interface WorkspaceLcpDoc {
+  state: ProjectState;
+  history?: SerializedHistoryState;
+  snapshots?: SerializedEditSnapshot[];
+  selectedLayerId?: string | null;
+  selectedMaskId?: string | null;
+}
+
+export interface ParsedLcpBundle {
+  kind: 'single' | 'workspace';
+  state: ProjectState;
+  history?: SerializedHistoryState;
+  snapshots?: SerializedEditSnapshot[];
+  docs?: WorkspaceLcpDoc[];
+  activeDocIndex?: number;
+}
+
 export function serializeProjectToLcp(
   state: ProjectState,
   history?: SerializedHistoryState,
@@ -1272,31 +1347,133 @@ export function serializeProjectToLcp(
   return JSON.stringify(payload, null, 2);
 }
 
+export function serializeWorkspaceToLcp(
+  docs: WorkspaceLcpDoc[],
+  activeDocIndex = 0
+): string {
+  const safeIdx = Math.max(0, Math.min(activeDocIndex, Math.max(0, docs.length - 1)));
+  const primary = docs[safeIdx];
+  const payload = {
+    version: '1.1-workspace' as const,
+    kind: 'workspace' as const,
+    activeDocIndex: safeIdx,
+    docs,
+    ...(primary ? primary.state : {}),
+  };
+  return JSON.stringify(payload, null, 2);
+}
+
 export function parseProjectFromLcp(raw: string): ProjectState {
   return parseProjectBundleFromLcp(raw).state;
 }
 
-export function parseProjectBundleFromLcp(raw: string): {
-  state: ProjectState;
-  history?: SerializedHistoryState;
-  snapshots?: SerializedEditSnapshot[];
-} {
+const MAX_LCP_JSON_CHARS = 64 * 1024 * 1024;
+const MAX_PROJECT_DIM = 16384;
+const MAX_PROJECT_LAYERS = 100;
+const MAX_WORKSPACE_DOCS = 50;
+
+const SAFE_RASTER_DATA_URI_RE =
+  /^data:image\/(png|jpe?g|webp|gif|bmp|tiff?);base64,(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{4})$/i;
+const SAFE_LOCAL_ASSET_PATH_RE =
+  /^(\.?\/src\/assets\/|\.?\/assets\/)[a-zA-Z0-9_./-]+$/;
+
+export function isSafeProjectAssetSrc(src: unknown): boolean {
+  if (typeof src !== 'string') return false;
+  const trimmed = src.trim();
+  if (!trimmed) return false;
+  if (SAFE_RASTER_DATA_URI_RE.test(trimmed)) return true;
+  if (/^blob:(https?:\/\/|file:\/\/|null)/i.test(trimmed)) return true;
+  if (/^litecanvas-bitmap:\/\/[a-zA-Z0-9_-]+$/.test(trimmed)) return true;
+  if (trimmed.includes('..')) return false;
+  return SAFE_LOCAL_ASSET_PATH_RE.test(trimmed);
+}
+
+function validateProjectStateSchema(candidate: unknown): asserts candidate is ProjectState {
+  const p = candidate as ProjectState | null | undefined;
+  if (
+    !p ||
+    !p.project ||
+    typeof p.project.width !== 'number' ||
+    typeof p.project.height !== 'number' ||
+    !Number.isFinite(p.project.width) ||
+    !Number.isFinite(p.project.height) ||
+    p.project.width < 1 ||
+    p.project.height < 1 ||
+    p.project.width > MAX_PROJECT_DIM ||
+    p.project.height > MAX_PROJECT_DIM ||
+    !Array.isArray(p.layers) ||
+    p.layers.length > MAX_PROJECT_LAYERS ||
+    !p.assets ||
+    typeof p.assets !== 'object'
+  ) {
+    throw new Error('无效的 LiteCanvas (.lcp) 项目文件格式或尺寸/图层数超出限制');
+  }
+  for (const asset of Object.values(p.assets)) {
+    if (!asset || typeof asset !== 'object' || !isSafeProjectAssetSrc(asset.src)) {
+      throw new Error('项目包含不受支持的外部或非安全素材路径，已阻止加载');
+    }
+  }
+}
+
+export function parseProjectBundleFromLcp(raw: string): ParsedLcpBundle {
+  if (typeof raw !== 'string' || raw.length === 0) {
+    throw new Error('项目文件内容为空');
+  }
+  if (raw.length > MAX_LCP_JSON_CHARS) {
+    throw new Error('项目文件体积超出 64 MB 安全限制');
+  }
   const parsed = JSON.parse(raw) as ProjectState & {
+    kind?: string;
+    docs?: WorkspaceLcpDoc[];
+    activeDocIndex?: number;
     history?: SerializedHistoryState;
     snapshots?: SerializedEditSnapshot[];
   };
-  if (
-    !parsed ||
-    !parsed.project ||
-    typeof parsed.project.width !== 'number' ||
-    typeof parsed.project.height !== 'number' ||
-    !Array.isArray(parsed.layers) ||
-    typeof parsed.assets !== 'object'
-  ) {
-    throw new Error('无效的 LiteCanvas (.lcp) 项目文件格式');
+
+  if (parsed?.kind === 'workspace' && Array.isArray(parsed.docs)) {
+    if (parsed.docs.length === 0 || parsed.docs.length > MAX_WORKSPACE_DOCS) {
+      throw new Error('工作区项目文件标签页数量无效或超出限制');
+    }
+    const validatedDocs: WorkspaceLcpDoc[] = parsed.docs.map((entry) => {
+      if (!entry || typeof entry !== 'object') {
+        throw new Error('工作区文档条目损坏');
+      }
+      validateProjectStateSchema(entry.state);
+      return {
+        state: entry.state,
+        history:
+          entry.history &&
+          Array.isArray(entry.history.entries) &&
+          typeof entry.history.currentIndex === 'number'
+            ? entry.history
+            : undefined,
+        snapshots: Array.isArray(entry.snapshots) ? entry.snapshots : undefined,
+        selectedLayerId: entry.selectedLayerId ?? null,
+        selectedMaskId: entry.selectedMaskId ?? null,
+      };
+    });
+    const safeIdx = Math.max(
+      0,
+      Math.min(
+        typeof parsed.activeDocIndex === 'number' ? Math.floor(parsed.activeDocIndex) : 0,
+        validatedDocs.length - 1
+      )
+    );
+    const primary = validatedDocs[safeIdx];
+    return {
+      kind: 'workspace',
+      state: primary.state,
+      history: primary.history,
+      snapshots: primary.snapshots,
+      docs: validatedDocs,
+      activeDocIndex: safeIdx,
+    };
   }
+
+  validateProjectStateSchema(parsed);
   const { history, snapshots, ...stateOnly } = parsed;
   return {
+    kind: 'single',
     state: stateOnly as ProjectState,
     history:
       history && Array.isArray(history.entries) && typeof history.currentIndex === 'number'

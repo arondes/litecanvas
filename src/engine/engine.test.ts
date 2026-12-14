@@ -19,7 +19,9 @@ import {
   parseProjectBundleFromLcp,
   parseProjectFromLcp,
   serializeProjectToLcp,
+  serializeWorkspaceToLcp,
 } from './adjustments';
+import { findLargestEmbeddedJpeg, parseExifFromBuffer } from '../utils/exif';
 import { HistoryManager } from './historyManager';
 import {
   analyzeImageStatistics,
@@ -68,10 +70,19 @@ import {
   solveQuadHomography,
 } from './geometryAndRetouch';
 import {
+  buildExifTiffPayload,
+  buildIccProfileBytes,
+  convertSrgbRgbaColorSpace,
   encodeRgbaToTiffBuffer,
   injectJpegMetadata,
   injectPngMetadata,
+  inspectJpegSegments,
 } from './exportBinary';
+import { mapLibRawMetadataToExif } from '../utils/rawMetadataMapper';
+import { compactAutosaveDocsForBudget } from '../utils/storage';
+
+const TEST_PNG_DATA_URI =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAG0lEQVR4nGO4E6Dx32ZV1H8GjbxL/z88u/MfAFQiCqvcG/+OAAAAAElFTkSuQmCC';
 import {
   alignFrameToReference,
   alignImageSequence,
@@ -80,10 +91,12 @@ import {
   type StackPixelFrame,
 } from './stackRegistration';
 import {
+  assertStackMemoryBudget,
   DEFAULT_BLEND_PARAMS,
   DEFAULT_DENOISE_PARAMS,
   DEFAULT_FOCUS_PARAMS,
   DEFAULT_HDR_PARAMS,
+  estimateStackMemoryBytes,
   fuseDenoiseStack,
   fuseFocusStack,
   fuseHdrExposure,
@@ -246,7 +259,7 @@ test('crop aspect ratio and non-destructive canvas crop work accurately', () => 
 
   const { state } = createProjectFromImage({
     name: 'photo.jpg',
-    src: 'data:image/png;base64,AAA',
+    src: TEST_PNG_DATA_URI,
     width: 1000,
     height: 800,
   });
@@ -266,7 +279,7 @@ test('canvas rotation, flip, copy/paste params, and layer ops work accurately', 
 
   const { state } = createProjectFromImage({
     name: 'test.jpg',
-    src: 'data:image/png;base64,AAA',
+    src: TEST_PNG_DATA_URI,
     width: 1200,
     height: 800,
   });
@@ -283,7 +296,7 @@ test('canvas rotation, flip, copy/paste params, and layer ops work accurately', 
   const copied = extractEditParams(layer);
   const blankTarget = createProjectFromImage({
     name: 'target.jpg',
-    src: 'data:image/png;base64,BBB',
+    src: TEST_PNG_DATA_URI,
     width: 800,
     height: 600,
   }).state.layers[0] as ImageLayer;
@@ -295,7 +308,7 @@ test('layer ops, hit testing, resize modes, and history branching', () => {
   let state = createBlankProject({ width: 1000, height: 1000, background: 'white' });
   const imgAdded = addImageLayerToProject(state, {
     name: 'bg.png',
-    src: 'data:image/png;base64,BBB',
+    src: TEST_PNG_DATA_URI,
     width: 500,
     height: 500,
   });
@@ -437,7 +450,7 @@ test('autoEnhance Gray World & White Patch WB neutralize color cast and preserve
 test('HistoryManager tracks command entries, shares heavy pixel assets, and handles jumpTo + branch truncation', () => {
   const { state, layerId } = createProjectFromImage({
     name: '45mp_raw.dng',
-    src: 'data:image/png;base64,HUGE_PIXEL_PAYLOAD_REFERENCE',
+    src: TEST_PNG_DATA_URI,
     width: 8256,
     height: 5504,
   });
@@ -515,7 +528,7 @@ test('HistoryManager tracks command entries, shares heavy pixel assets, and hand
 test('HistoryManager coalesces slider transactions, skips no-op commits, enforces maxHistory, and persists cleanly in .lcp', () => {
   const { state, layerId } = createProjectFromImage({
     name: 'sunset.jpg',
-    src: 'data:image/png;base64,SUNSET_ASSET',
+    src: TEST_PNG_DATA_URI,
     width: 1920,
     height: 1080,
   });
@@ -753,7 +766,7 @@ test('DPI metadata injection preserves pixel dimensions and 16-bit TIFF encoder 
 test('.lcp bundle preserves geometry, retouchStrokes, rating, and snapshots', () => {
   const { state, layerId } = createProjectFromImage({
     name: 'arch.jpg',
-    src: 'data:image/png;base64,ARCH',
+    src: TEST_PNG_DATA_URI,
     width: 1600,
     height: 1200,
   });
@@ -1127,8 +1140,8 @@ test('fuseDenoiseStack suppresses noise std-dev and fusePixelBlend max keeps bri
 
 test('StackDocument preserves source assets non-destructively across updates, HistoryManager, and .lcp round-trip', () => {
   const sourceAssets = [
-    { id: 'src_1', name: 'Focus_1.jpg', src: 'data:image/png;base64,SRC1', naturalWidth: 800, naturalHeight: 600 },
-    { id: 'src_2', name: 'Focus_2.jpg', src: 'data:image/png;base64,SRC2', naturalWidth: 800, naturalHeight: 600 },
+    { id: 'src_1', name: 'Focus_1.jpg', src: TEST_PNG_DATA_URI, naturalWidth: 800, naturalHeight: 600 },
+    { id: 'src_2', name: 'Focus_2.jpg', src: TEST_PNG_DATA_URI, naturalWidth: 800, naturalHeight: 600 },
   ];
   const baseStackMeta = {
     version: '1.0' as const,
@@ -1186,7 +1199,7 @@ test('StackDocument preserves source assets non-destructively across updates, Hi
   const created = createStackProject({
     title: '景深合成 · Focus_1',
     sourceAssets,
-    resultAsset: { name: 'stack_result.png', src: 'data:image/png;base64,RES_V1', width: 780, height: 580 },
+    resultAsset: { name: 'stack_result.png', src: TEST_PNG_DATA_URI, width: 780, height: 580 },
     stackMetadata: baseStackMeta,
   });
 
@@ -1200,7 +1213,7 @@ test('StackDocument preserves source assets non-destructively across updates, Hi
   });
 
   const updated = updateStackProject(created.state, {
-    resultAsset: { name: 'stack_result_v2.png', src: 'data:image/png;base64,RES_V2', width: 760, height: 560 },
+    resultAsset: { name: 'stack_result_v2.png', src: TEST_PNG_DATA_URI, width: 760, height: 560 },
     stackMetadata: { ...baseStackMeta, mode: 'hdr', referenceAssetId: 'src_2' },
   });
   mgr.commit('更新堆栈合成参数', updated.state, 'stack_update', updated.layerId);
@@ -1515,8 +1528,774 @@ test('standalone geometry solvers: horizon line, building verticals, 4-point hom
   assert.ok(sampleTopCorner > 180, `4-point homography should stretch inset trapezoid to fill output corners, got ${sampleTopCorner}`);
 });
 
+test('findLargestEmbeddedJpeg skips nested APP1 thumbnails and extracts full-res RAW preview', () => {
+  const buildMinimalJpeg = (w: number, h: number, nestedApp1Thumb?: Uint8Array): Uint8Array => {
+    const parts: number[] = [0xff, 0xd8]; // SOI
+    if (nestedApp1Thumb) {
+      // APP1 segment wrapping a nested thumbnail (FF D8 ... FF D9)
+      const segLen = 2 + nestedApp1Thumb.length;
+      parts.push(0xff, 0xe1, (segLen >> 8) & 0xff, segLen & 0xff, ...nestedApp1Thumb);
+    } else {
+      parts.push(0xff, 0xe0, 0x00, 0x06, 0x4a, 0x46, 0x49, 0x46);
+    }
+    // SOF0 marker: length=11, precision=8, height(2), width(2), components=1(3bytes)
+    parts.push(
+      0xff, 0xc0,
+      0x00, 0x0b,
+      0x08,
+      (h >> 8) & 0xff, h & 0xff,
+      (w >> 8) & 0xff, w & 0xff,
+      0x01, 0x01, 0x11, 0x00
+    );
+    // SOS marker + byte-stuffed 0xFF 0x00 + EOI
+    parts.push(0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00);
+    parts.push(0xaa, 0xff, 0x00, 0xbb, 0xff, 0xd9);
+    return new Uint8Array(parts);
+  };
 
+  const tinyThumb = buildMinimalJpeg(160, 120);
+  const medPreview = buildMinimalJpeg(570, 375);
+  const fullPreview = buildMinimalJpeg(6000, 4000, tinyThumb);
 
+  // Synthetic NEF byte layout: TIFF header + tinyThumb + medPreview + fullPreview
+  const combined = new Uint8Array(64 + tinyThumb.length + medPreview.length + fullPreview.length);
+  combined[0] = 0x49; combined[1] = 0x49; combined[2] = 0x2a; combined[3] = 0x00;
+  let offset = 64;
+  combined.set(tinyThumb, offset); offset += tinyThumb.length;
+  combined.set(medPreview, offset); offset += medPreview.length;
+  combined.set(fullPreview, offset);
 
+  const extracted = findLargestEmbeddedJpeg(combined.buffer);
+  assert.ok(extracted, 'should extract an embedded JPEG');
+  assert.equal(extracted.width, 6000);
+  assert.equal(extracted.height, 4000);
+  assert.equal(extracted.blob.size, fullPreview.length);
+});
 
+test('HistoryManager records rating, cullFlag, and colorLabel transitions cleanly', () => {
+  const { state, layerId } = createProjectFromImage({
+    name: 'cull_test.nef',
+    src: TEST_PNG_DATA_URI,
+    width: 1200,
+    height: 800,
+  });
+
+  const hm = new HistoryManager(state, '打开照片', { selectedLayerId: layerId });
+  const pickedState = {
+    ...state,
+    project: { ...state.project, cullFlag: 'pick' as const },
+  };
+  const pickEntry = hm.commit('标记为精选', pickedState, 'cull_flag_change', layerId);
+  assert.ok(pickEntry, 'cullFlag change must not be deduplicated by areEditStatesEqual');
+
+  const labeledState = {
+    ...pickedState,
+    project: { ...pickedState.project, colorLabel: 'green' as const },
+  };
+  const labelEntry = hm.commit('颜色标签: 绿色', labeledState, 'color_label_change', layerId);
+  assert.ok(labelEntry, 'colorLabel change must commit a new history entry');
+
+  const ratedState = {
+    ...labeledState,
+    layers: labeledState.layers.map((l) =>
+      l.type === 'image' ? { ...l, rating: 5 as const } : l
+    ),
+  };
+  const rateEntry = hm.commit('评星: 5 星', ratedState, 'rating_change', layerId);
+  assert.ok(rateEntry);
+
+  const u1 = hm.undo();
+  assert.equal((u1?.layers[0] as ImageLayer).rating ?? 0, 0);
+  const u2 = hm.undo();
+  assert.equal(u2?.project.colorLabel ?? 'none', 'none');
+  const u3 = hm.undo();
+  assert.equal(u3?.project.cullFlag ?? 'unflagged', 'unflagged');
+});
+
+test('parseProjectBundleFromLcp rejects oversized project dimensions and excessive layers', () => {
+  const { state } = createProjectFromImage({
+    name: 'bounds.jpg',
+    src: TEST_PNG_DATA_URI,
+    width: 800,
+    height: 600,
+  });
+
+  const badDim = {
+    ...state,
+    project: { ...state.project, width: 32000 },
+  };
+  assert.throws(
+    () => parseProjectBundleFromLcp(serializeProjectToLcp(badDim)),
+    /尺寸\/图层数超出限制/
+  );
+
+  const tooManyLayers = {
+    ...state,
+    layers: Array.from({ length: 120 }, (_, i) => ({
+      ...state.layers[0],
+      id: `layer_${i}`,
+    })),
+  };
+  assert.throws(
+    () => parseProjectBundleFromLcp(serializeProjectToLcp(tooManyLayers)),
+    /尺寸\/图层数超出限制/
+  );
+});
+
+test('mapLibRawMetadataToExif maps camera, lens, exposure, GPS, and RAW sensor parameters accurately', () => {
+  const mapped = mapLibRawMetadataToExif({
+    width: 6048,
+    height: 4024,
+    raw_width: 6064,
+    raw_height: 4040,
+    camera_make: 'NIKON CORPORATION',
+    camera_model: 'NIKON Z 6_2',
+    iso_speed: 400,
+    shutter: 0.004,
+    aperture: 2.8,
+    focal_len: 50,
+    timestamp: new Date('2025-09-14T16:30:12Z'),
+    cdesc: 'RGGB',
+    dng_version: 0x01040000,
+    gps_data: {
+      gpsparsed: true,
+      latitude: [62, 6, 0],
+      latref: 'N',
+      longitude: [7, 6, 0],
+      longref: 'E',
+      altitude: 120.5,
+      altref: 0,
+    },
+    color_data: {
+      raw_bps: 14,
+      black: 1008,
+      maximum: 16383,
+      ExifColorSpace: 2,
+      cam_mul: [2.1, 1.0, 1.45, 1.0],
+      dng_levels: { asshotneutral: [0.476, 1.0, 0.689] },
+    },
+    lens: {
+      Lens: 'NIKKOR Z 50mm f/1.8 S',
+      FocalLengthIn35mmFormat: 50,
+    },
+    shootinginfo: {
+      ExposureProgram: 3,
+      MeteringMode: 5,
+    },
+  });
+
+  assert.equal(mapped.cameraMake, 'NIKON CORPORATION');
+  assert.equal(mapped.cameraModel, 'NIKON Z 6_2');
+  assert.equal(mapped.lensModel, 'NIKKOR Z 50mm f/1.8 S');
+  assert.equal(mapped.iso, 400);
+  assert.equal(mapped.shutterSpeed, '1/250s');
+  assert.equal(mapped.aperture, 'f/2.8');
+  assert.equal(mapped.focalLength, '50 mm');
+  assert.equal(mapped.focalLengthIn35mm, '50 mm');
+  assert.equal(mapped.bitDepth, 14);
+  assert.equal(mapped.colorProfile, 'Adobe RGB');
+  assert.ok(mapped.gps && Math.abs(mapped.gps.latitude - 62.1) < 0.01);
+  assert.equal(mapped.gps?.altitudeMeters, 120.5);
+  assert.equal(mapped.rawParams?.cfaPattern, 'RGGB');
+  assert.equal(mapped.rawParams?.dngVersion, '1.4.0.0');
+  assert.equal(mapped.rawParams?.blackLevel, '1008');
+});
+
+test('exportBinary embeds real ICC v2, EXIF/GPS, and performs sRGB -> Adobe RGB conversion', () => {
+  const iccAdobe = buildIccProfileBytes('Adobe RGB');
+  assert.equal(new DataView(iccAdobe.buffer).getUint32(0, false), iccAdobe.length);
+  assert.equal(String.fromCharCode(...iccAdobe.slice(36, 40)), 'acsp');
+
+  const sampleExif = {
+    fileName: 'fjord.nef',
+    fileFormat: 'RAW (NEF)',
+    width: 100,
+    height: 80,
+    bitDepth: 14,
+    cameraMake: 'NIKON',
+    cameraModel: 'Z 6_2',
+    lensModel: '24-70mm f/2.8',
+    dateTimeOriginal: '2025:09:14 16:30:12',
+    iso: 200,
+    aperture: 'f/4.0',
+    shutterSpeed: '1/125s',
+    focalLength: '35 mm',
+    gps: {
+      latitude: 62.1,
+      longitude: 7.1,
+      altitudeMeters: 42,
+      formatted: '62.1000° N, 7.1000° E',
+    },
+  };
+
+  const exifPayload = buildExifTiffPayload(sampleExif, 300);
+  assert.ok(exifPayload && exifPayload.length > 40);
+  assert.equal(new DataView(exifPayload.buffer).getUint16(0, true), 0x4949);
+
+  // PNG: verify iCCP + eXIf + pHYs when enabled, and omission of eXIf when preserveExif=false
+  const pngSig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  const makeSimpleChunk = (t: string, d: number[]) => {
+    const out = new Uint8Array(12 + d.length);
+    new DataView(out.buffer).setUint32(0, d.length, false);
+    for (let i = 0; i < 4; i++) out[4 + i] = t.charCodeAt(i);
+    for (let i = 0; i < d.length; i++) out[8 + i] = d[i];
+    return out;
+  };
+  const ihdr = makeSimpleChunk('IHDR', [0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0]);
+  const iend = makeSimpleChunk('IEND', []);
+  const rawPng = new Uint8Array(8 + ihdr.length + iend.length);
+  rawPng.set(pngSig, 0);
+  rawPng.set(ihdr, 8);
+  rawPng.set(iend, 8 + ihdr.length);
+
+  const pngWithMeta = injectPngMetadata(rawPng, {
+    dpi: 300,
+    colorSpace: 'Adobe RGB',
+    embedIcc: true,
+    preserveExif: true,
+    exif: sampleExif,
+  });
+  const pngText = new TextDecoder('latin1').decode(pngWithMeta);
+  assert.ok(pngText.includes('pHYs'));
+  assert.ok(pngText.includes('iCCP'));
+  assert.ok(pngText.includes('eXIf'));
+  assert.equal(pngText.includes('sRGB'), false);
+
+  const pngNoExif = injectPngMetadata(rawPng, {
+    dpi: 72,
+    colorSpace: 'sRGB',
+    embedIcc: false,
+    preserveExif: false,
+    exif: sampleExif,
+  });
+  const pngNoExifText = new TextDecoder('latin1').decode(pngNoExif);
+  assert.equal(pngNoExifText.includes('eXIf'), false);
+  assert.equal(pngNoExifText.includes('iCCP'), false);
+
+  // JPEG: verify APP1 Exif & APP2 ICC_PROFILE
+  const rawJpg = new Uint8Array([
+    0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 1, 1, 0, 0, 72, 0, 72, 0, 0, 0xff, 0xd9,
+  ]);
+  const jpgWithMeta = injectJpegMetadata(rawJpg, {
+    dpi: 300,
+    colorSpace: 'Display P3',
+    embedIcc: true,
+    preserveExif: true,
+    exif: sampleExif,
+  });
+  const jpgText = new TextDecoder('latin1').decode(jpgWithMeta);
+  assert.ok(jpgText.includes('Exif'));
+  assert.ok(jpgText.includes('ICC_PROFILE'));
+
+  // TIFF: verify tag 34675 ICC + EXIF/GPS
+  const tiffBuf = encodeRgbaToTiffBuffer(
+    new Uint8ClampedArray([100, 150, 200, 255]),
+    1,
+    1,
+    {
+      dpi: 300,
+      bitDepth: 16,
+      colorSpace: 'Adobe RGB',
+      embedIcc: true,
+      preserveExif: true,
+      exif: sampleExif,
+    }
+  );
+  const tiffText = new TextDecoder('latin1').decode(tiffBuf);
+  assert.ok(tiffText.includes('LiteCanvas'));
+  assert.ok(tiffText.includes('Adobe RGB (1998)'));
+
+  // Pixel gamut conversion: Adobe RGB preserves neutral gray & adapts saturated green
+  const pixels = new Uint8ClampedArray([
+    128, 128, 128, 255,
+    0, 255, 0, 255,
+  ]);
+  convertSrgbRgbaColorSpace(pixels, 'Adobe RGB');
+  assert.ok(Math.abs(pixels[0] - pixels[1]) <= 2 && Math.abs(pixels[1] - pixels[2]) <= 2);
+  // Under wider Adobe RGB primaries, pure sRGB green maps to nonzero R (desaturated in Adobe primaries)
+  assert.ok(pixels[4] > 100 && pixels[5] === 255);
+});
+
+test('Stack Studio memory budget guard rejects excessive allocations gracefully', () => {
+  assert.ok(estimateStackMemoryBytes(720, 480, 5, 'focus') < 512 * 1024 * 1024);
+  assert.throws(
+    () => assertStackMemoryBudget(6000, 4000, 6, 'hdr'),
+    RangeError
+  );
+});
+
+function buildSyntheticDngBuffer(opts: {
+  ifd0BitsPerSample: number[];
+  subIfds: Array<{
+    newSubfileType: number;
+    width: number;
+    height: number;
+    bitsPerSample?: number;
+    cfaPattern?: number[];
+    compression?: number;
+  }>;
+}): ArrayBuffer {
+  const buf = new Uint8Array(1024);
+  const view = new DataView(buf.buffer);
+  // TIFF little-endian header "II*" + IFD0 at 8
+  view.setUint16(0, 0x4949, false);
+  view.setUint16(2, 42, true);
+  view.setUint32(4, 8, true);
+
+  let dataCursor = 700;
+  const writeIfd = (
+    offset: number,
+    entries: Array<{ tag: number; type: number; count: number; valueOrBytes: number | number[] }>
+  ) => {
+    view.setUint16(offset, entries.length, true);
+    entries.forEach((ent, i) => {
+      const base = offset + 2 + i * 12;
+      view.setUint16(base, ent.tag, true);
+      view.setUint16(base + 2, ent.type, true);
+      view.setUint32(base + 4, ent.count, true);
+      if (typeof ent.valueOrBytes === 'number') {
+        view.setUint32(base + 8, ent.valueOrBytes, true);
+      } else {
+        const typeSize = ent.type === 3 ? 2 : ent.type === 4 ? 4 : 1;
+        const total = ent.count * typeSize;
+        const targetOffset = total <= 4 ? base + 8 : dataCursor;
+        if (total > 4) {
+          view.setUint32(base + 8, targetOffset, true);
+          dataCursor += total + (total % 2);
+        }
+        ent.valueOrBytes.forEach((v, idx) => {
+          if (ent.type === 3) view.setUint16(targetOffset + idx * 2, v, true);
+          else if (ent.type === 4) view.setUint32(targetOffset + idx * 4, v, true);
+          else buf[targetOffset + idx] = v;
+        });
+      }
+    });
+    view.setUint32(offset + 2 + entries.length * 12, 0, true);
+  };
+
+  const subIfdOffsets: number[] = [];
+  let subCursor = 160;
+  for (const sub of opts.subIfds) {
+    subIfdOffsets.push(subCursor);
+    const subEntries: Array<{
+      tag: number;
+      type: number;
+      count: number;
+      valueOrBytes: number | number[];
+    }> = [
+      { tag: 0x00fe, type: 4, count: 1, valueOrBytes: sub.newSubfileType },
+      { tag: 0x0100, type: 4, count: 1, valueOrBytes: sub.width },
+      { tag: 0x0101, type: 4, count: 1, valueOrBytes: sub.height },
+      { tag: 0x0103, type: 3, count: 1, valueOrBytes: sub.compression ?? 7 },
+    ];
+    if (sub.bitsPerSample !== undefined) {
+      subEntries.push({ tag: 0x0102, type: 3, count: 1, valueOrBytes: sub.bitsPerSample });
+    }
+    if (sub.cfaPattern) {
+      subEntries.push({
+        tag: 0x828e,
+        type: 1,
+        count: sub.cfaPattern.length,
+        valueOrBytes: sub.cfaPattern,
+      });
+    }
+    writeIfd(subCursor, subEntries);
+    subCursor += 140;
+  }
+
+  writeIfd(8, [
+    { tag: 0x00fe, type: 4, count: 1, valueOrBytes: 1 }, // Reduced-res IFD0 preview
+    {
+      tag: 0x0102,
+      type: 3,
+      count: opts.ifd0BitsPerSample.length,
+      valueOrBytes: opts.ifd0BitsPerSample,
+    },
+    {
+      tag: 0x014a,
+      type: 4,
+      count: subIfdOffsets.length,
+      valueOrBytes: subIfdOffsets,
+    },
+    { tag: 0xc612, type: 1, count: 4, valueOrBytes: [1, 4, 0, 0] }, // DNGVersion
+  ]);
+
+  return buf.buffer;
+}
+
+test('parseExifFromBuffer prioritizes 14-bit CFA SubIFD and prevents 8-bit IFD0 preview leak in DNG', () => {
+  // Case 1: IFD0 has 8-bit [8,8,8] preview; SubIFD#0 is 8-bit thumbnail, SubIFD#1 is 14-bit CFA RAW
+  const dngWith14BitRaw = buildSyntheticDngBuffer({
+    ifd0BitsPerSample: [8, 8, 8],
+    subIfds: [
+      { newSubfileType: 1, width: 320, height: 240, bitsPerSample: 8, compression: 7 },
+      {
+        newSubfileType: 0,
+        width: 6048,
+        height: 4024,
+        bitsPerSample: 14,
+        cfaPattern: [0, 1, 1, 2],
+        compression: 7,
+      },
+    ],
+  });
+  const res1 = parseExifFromBuffer(dngWith14BitRaw);
+  assert.equal(res1.exif.rawParams?.bitsPerSample, 14);
+  assert.equal(res1.exif.bitDepth, 14);
+  assert.equal(res1.exif.rawParams?.cfaPattern, 'RGGB');
+  assert.equal(res1.exif.rawParams?.dngVersion, '1.4.0.0');
+
+  // Case 2: DNG has DNGVersion & CFA SubIFD but omits BitsPerSample on RAW SubIFD -> 8-bit IFD0 preview must NOT leak
+  const dngMissingSubBits = buildSyntheticDngBuffer({
+    ifd0BitsPerSample: [8, 8, 8],
+    subIfds: [
+      {
+        newSubfileType: 0,
+        width: 4000,
+        height: 3000,
+        cfaPattern: [0, 1, 1, 2],
+        compression: 7,
+      },
+    ],
+  });
+  const res2 = parseExifFromBuffer(dngMissingSubBits);
+  assert.equal(res2.exif.rawParams?.bitsPerSample, undefined);
+  assert.equal(res2.exif.bitDepth, undefined);
+});
+
+test('parseProjectBundleFromLcp rejects unsafe asset URLs and allows safe raster/local sources', () => {
+  const { state } = createProjectFromImage({
+    name: 'safe.jpg',
+    src: TEST_PNG_DATA_URI,
+    width: 800,
+    height: 600,
+  });
+
+  // Safe raster data URL & local asset path should succeed
+  assert.doesNotThrow(() => parseProjectBundleFromLcp(serializeProjectToLcp(state)));
+
+  const localAssetState = {
+    ...state,
+    assets: {
+      ...state.assets,
+      [Object.keys(state.assets)[0]]: {
+        ...Object.values(state.assets)[0],
+        src: './src/assets/fjord_sunset.jpg',
+      },
+    },
+  };
+  assert.doesNotThrow(() =>
+    parseProjectBundleFromLcp(serializeProjectToLcp(localAssetState))
+  );
+
+  // Unsafe & malformed sources must be rejected
+  for (const badSrc of [
+    'https://evil.example.com/pixel.png',
+    'file:///etc/passwd',
+    'javascript:alert(1)',
+    'data:image/svg+xml;base64,PHN2Zy8+',
+    'data:image/png;foo',
+    'data:image/png;base64',
+    'data:image/png;base64,',
+    'data:image/png;base64,AAA',
+    'data:image/png;base64,not!valid@b64',
+    './src/assets/../../secret.png',
+  ]) {
+    const assetKey = Object.keys(state.assets)[0];
+    const unsafeState = {
+      ...state,
+      assets: {
+        ...state.assets,
+        [assetKey]: {
+          ...state.assets[assetKey],
+          src: badSrc,
+        },
+      },
+    };
+    assert.throws(
+      () => parseProjectBundleFromLcp(serializeProjectToLcp(unsafeState)),
+      /非安全素材路径/,
+      `expected rejection for unsafe source: ${badSrc}`
+    );
+  }
+});
+
+test('serializeWorkspaceToLcp and parseProjectBundleFromLcp round-trip multi-tab workspaces safely', () => {
+  const p1 = createProjectFromImage({
+    name: 'photo1.jpg',
+    src: TEST_PNG_DATA_URI,
+    width: 1200,
+    height: 800,
+  });
+  const p2 = createProjectFromImage({
+    name: 'photo2.jpg',
+    src: TEST_PNG_DATA_URI,
+    width: 1600,
+    height: 900,
+  });
+  const hm1 = new HistoryManager(p1.state, '打开 1');
+  hm1.commit(
+    '调色',
+    {
+      ...p1.state,
+      layers: p1.state.layers.map((l) =>
+        l.type === 'image'
+          ? { ...l, adjustments: { ...l.adjustments, exposure: 0.75 } }
+          : l
+      ),
+    },
+    'adjust_exposure',
+    p1.layerId
+  );
+
+  const rawWorkspace = serializeWorkspaceToLcp(
+    [
+      {
+        state: p1.state,
+        history: hm1.toSerialized(),
+        selectedLayerId: p1.layerId,
+        selectedMaskId: null,
+      },
+      {
+        state: p2.state,
+        selectedLayerId: p2.layerId,
+        selectedMaskId: null,
+      },
+    ],
+    1
+  );
+
+  const bundle = parseProjectBundleFromLcp(rawWorkspace);
+  assert.equal(bundle.kind, 'workspace');
+  assert.equal(bundle.activeDocIndex, 1);
+  assert.equal(bundle.docs?.length, 2);
+  assert.equal(bundle.docs?.[0].history?.entries.length, 2);
+  assert.equal(bundle.docs?.[1].state.project.name, 'photo2');
+
+  // Injecting an unsafe URL inside doc #2 of a workspace must still fail validation
+  const broken = JSON.parse(rawWorkspace);
+  const p2AssetId = Object.keys(broken.docs[1].state.assets)[0];
+  broken.docs[1].state.assets[p2AssetId].src = 'https://attacker.test/a.jpg';
+  assert.throws(
+    () => parseProjectBundleFromLcp(JSON.stringify(broken)),
+    /非安全素材路径/
+  );
+});
+
+test('exportBinary stripGps preserves camera/lens EXIF while removing GPS IFD', () => {
+  const sampleExif = {
+    fileName: 'privacy.jpg',
+    fileFormat: 'JPEG',
+    width: 100,
+    height: 80,
+    bitDepth: 8,
+    cameraMake: 'NIKON CORPORATION',
+    cameraModel: 'Z 6_2',
+    lensModel: 'NIKKOR Z 24-70mm f/2.8 S',
+    dateTimeOriginal: '2025:09:14 16:30:12',
+    iso: 200,
+    aperture: 'f/4.0',
+    shutterSpeed: '1/125s',
+    focalLength: '35 mm',
+    gps: {
+      latitude: 62.1,
+      longitude: 7.1,
+      altitudeMeters: 42,
+      formatted: '62.1000° N, 7.1000° E',
+    },
+  };
+
+  const withGps = buildExifTiffPayload(sampleExif, 300, { stripGps: false });
+  assert.ok(withGps);
+  const parsedWithGps = parseExifFromBuffer(new Uint8Array(withGps).buffer);
+  assert.equal(parsedWithGps.exif.cameraModel, 'Z 6_2');
+  assert.ok(parsedWithGps.exif.gps && Math.abs(parsedWithGps.exif.gps.latitude - 62.1) < 0.01);
+
+  const stripped = buildExifTiffPayload(sampleExif, 300, { stripGps: true });
+  assert.ok(stripped);
+  const parsedStripped = parseExifFromBuffer(new Uint8Array(stripped).buffer);
+  assert.equal(parsedStripped.exif.cameraModel, 'Z 6_2');
+  assert.equal(parsedStripped.exif.lensModel, 'NIKKOR Z 24-70mm f/2.8 S');
+  assert.equal(parsedStripped.exif.iso, 200);
+  assert.equal(parsedStripped.exif.gps, undefined);
+});
+
+test('HistoryManager transaction commit updates snapshot revision and currentIndex cleanly', () => {
+  const { state, layerId } = createProjectFromImage({
+    name: 'tx.jpg',
+    src: TEST_PNG_DATA_URI,
+    width: 600,
+    height: 400,
+  });
+  const hm = new HistoryManager(state, '打开');
+  const revBefore = hm.getSnapshot().revision;
+
+  hm.beginTransaction('adjust_exposure', '调整曝光 (EV)', state, layerId);
+  const modifiedState = {
+    ...state,
+    layers: state.layers.map((l) =>
+      l.type === 'image'
+        ? { ...l, adjustments: { ...l.adjustments, exposure: 1.25 } }
+        : l
+    ),
+  };
+  const committed = hm.commitTransaction(modifiedState, {
+    description: '调整曝光 (EV)',
+    actionType: 'adjust_exposure',
+    selectedLayerId: layerId,
+  });
+
+  assert.ok(committed);
+  const snap = hm.getSnapshot();
+  assert.ok(snap.revision > revBefore);
+  assert.equal(snap.entries.length, 2);
+  assert.equal(snap.currentIndex, 1);
+  assert.equal(hm.canUndo, true);
+});
+
+test('injectJpegMetadata deduplicates Chromium APP2/ICC & stale APP1/Exif and round-trips EXIF + GPS toggles', () => {
+  // Build a Chromium-like JPEG buffer containing: SOI + APP0(JFIF) + pre-existing APP2(ICC_PROFILE) + stale APP1(Exif) + DQT + SOS + EOI
+  const makeSeg = (markerByte: number, payload: number[]) => {
+    const len = payload.length + 2;
+    return [0xff, markerByte, (len >> 8) & 0xff, len & 0xff, ...payload];
+  };
+  const app0 = makeSeg(0xe0, [0x4a, 0x46, 0x49, 0x46, 0x00, 1, 1, 0, 0, 72, 0, 72, 0, 0]);
+  const staleIcc = makeSeg(0xe2, [
+    ...Array.from('ICC_PROFILE\0').map((c) => c.charCodeAt(0)),
+    1,
+    1,
+    0,
+    0,
+    0,
+    16,
+  ]);
+  const staleExif = makeSeg(0xe1, [
+    ...Array.from('Exif\0\0').map((c) => c.charCodeAt(0)),
+    0x49,
+    0x49,
+    42,
+    0,
+    8,
+    0,
+    0,
+    0,
+  ]);
+  const dqt = makeSeg(0xdb, [0, 16, 16, 16]);
+  const sosAndEoi = [0xff, 0xda, 0x00, 0x08, 1, 1, 0, 0, 0x3f, 0x00, 0xaa, 0xbb, 0xff, 0xd9];
+
+  const chromiumJpeg = new Uint8Array([0xff, 0xd8, ...app0, ...staleIcc, ...staleExif, ...dqt, ...sosAndEoi]);
+
+  const phoneExif = {
+    fileName: 'IMG_6897.jpg',
+    fileFormat: 'JPEG',
+    width: 2400,
+    height: 1800,
+    bitDepth: 8,
+    cameraMake: 'Apple',
+    cameraModel: 'iPhone 16 Pro Max',
+    lensModel: 'iPhone 16 Pro Max back triple camera 6.765mm f/1.78',
+    dateTimeOriginal: '2025:04:28 08:09:09',
+    iso: 80,
+    aperture: 'f/1.8',
+    shutterSpeed: '1/2900s',
+    focalLength: '6.8 mm',
+    gps: {
+      latitude: 40.000508,
+      longitude: 116.482856,
+      altitudeMeters: 34.8,
+      formatted: '40.0005° N, 116.4829° E',
+    },
+  };
+
+  // Case 1: embedIcc=true + preserveExif=true + stripGps=false -> exactly 1 APP2/ICC_PROFILE & 1 APP1/Exif with full fields
+  const withFullMeta = injectJpegMetadata(chromiumJpeg, {
+    dpi: 300,
+    colorSpace: 'Display P3',
+    embedIcc: true,
+    preserveExif: true,
+    stripGps: false,
+    exif: phoneExif,
+  });
+  const segsFull = inspectJpegSegments(withFullMeta);
+  assert.equal(segsFull.filter((s) => s.label === 'APP2/ICC_PROFILE').length, 1);
+  assert.equal(segsFull.filter((s) => s.label === 'APP1/Exif').length, 1);
+  assert.ok(segsFull.some((s) => s.label === '0xFFDB'), 'quantization table must be preserved');
+  assert.ok(segsFull.some((s) => s.label === 'SOS'), 'scan header must remain intact');
+
+  const parsedFull = parseExifFromBuffer(new Uint8Array(withFullMeta).buffer);
+  assert.equal(parsedFull.exif.cameraMake, 'Apple');
+  assert.equal(parsedFull.exif.cameraModel, 'iPhone 16 Pro Max');
+  assert.equal(parsedFull.exif.dateTimeOriginal, '2025:04:28 08:09:09');
+  assert.equal(parsedFull.exif.iso, 80);
+  assert.equal(parsedFull.exif.aperture, 'f/1.8');
+  assert.equal(parsedFull.exif.shutterSpeed, '1/2900s');
+  assert.equal(parsedFull.exif.focalLength, '6.8 mm');
+  assert.ok(parsedFull.exif.gps);
+  assert.ok(Math.abs(parsedFull.exif.gps.latitude - 40.000508) < 0.001);
+  assert.ok(Math.abs(parsedFull.exif.gps.longitude - 116.482856) < 0.001);
+
+  // Case 2: stripGps=true -> removes GPS while preserving camera/lens fields & single ICC
+  const withStrippedGps = injectJpegMetadata(chromiumJpeg, {
+    dpi: 300,
+    colorSpace: 'Display P3',
+    embedIcc: true,
+    preserveExif: true,
+    stripGps: true,
+    exif: phoneExif,
+  });
+  const segsStripped = inspectJpegSegments(withStrippedGps);
+  assert.equal(segsStripped.filter((s) => s.label === 'APP2/ICC_PROFILE').length, 1);
+  assert.equal(segsStripped.filter((s) => s.label === 'APP1/Exif').length, 1);
+  const parsedStripped = parseExifFromBuffer(new Uint8Array(withStrippedGps).buffer);
+  assert.equal(parsedStripped.exif.cameraMake, 'Apple');
+  assert.equal(parsedStripped.exif.cameraModel, 'iPhone 16 Pro Max');
+  assert.equal(parsedStripped.exif.iso, 80);
+  assert.equal(parsedStripped.exif.gps, undefined);
+
+  // Case 3: embedIcc=false + preserveExif=false -> strips Chromium's APP2/ICC & pre-existing APP1/Exif completely
+  const strippedAll = injectJpegMetadata(chromiumJpeg, {
+    dpi: 72,
+    embedIcc: false,
+    preserveExif: false,
+    exif: phoneExif,
+  });
+  const segsNone = inspectJpegSegments(strippedAll);
+  assert.equal(segsNone.filter((s) => s.label === 'APP2/ICC_PROFILE').length, 0);
+  assert.equal(segsNone.filter((s) => s.label === 'APP1/Exif').length, 0);
+});
+
+test('compactAutosaveDocsForBudget trims inactive history/tabs under tight budgets while preserving active tab', () => {
+  const bigStr = 'A'.repeat(2000);
+  const pActive = createProjectFromImage({
+    name: 'active.jpg',
+    src: TEST_PNG_DATA_URI,
+    width: 400,
+    height: 300,
+  });
+  const pBg1 = createProjectFromImage({
+    name: 'bg1.jpg',
+    src: `data:image/png;base64,${bigStr}`,
+    width: 400,
+    height: 300,
+  });
+  const pBg2 = createProjectFromImage({
+    name: 'bg2.jpg',
+    src: `data:image/png;base64,${bigStr}`,
+    width: 400,
+    height: 300,
+  });
+
+  const compacted = compactAutosaveDocsForBudget(
+    [
+      { state: pBg1.state, thumbnailSrc: bigStr, isDirty: true },
+      { state: pActive.state, thumbnailSrc: 'thumb', isDirty: true },
+      { state: pBg2.state, thumbnailSrc: bigStr, isDirty: false },
+    ],
+    1,
+    3000
+  );
+
+  assert.ok(compacted.some((d) => d.state.project.name === 'active'));
+  assert.ok(compacted.length < 3, 'oversized inactive docs should be trimmed cleanly');
+});
 

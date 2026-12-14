@@ -16,7 +16,8 @@ export type ToolType =
   | 'eraser'
   | 'text'
   | 'shape'
-  | 'hand';
+  | 'hand'
+  | 'point-color-picker';
 
 export type GuideOverlayType =
   | 'off'
@@ -27,6 +28,16 @@ export type GuideOverlayType =
   | 'vertical';
 
 export type PhotoRating = 0 | 1 | 2 | 3 | 4 | 5;
+
+export type CullFlag = 'unflagged' | 'pick' | 'reject';
+
+export type ColorLabel = 'none' | 'red' | 'yellow' | 'green' | 'blue' | 'purple';
+
+export type PhotoCompareViewMode =
+  | 'side-by-side'
+  | 'split-ab'
+  | 'flicker'
+  | 'multi-grid';
 
 export interface FourPointQuad {
   tl: { x: number; y: number };
@@ -113,6 +124,45 @@ export type CanvasBackground = 'white' | 'black' | 'transparent';
 
 export type ColorSpaceProfile = 'sRGB' | 'Adobe RGB' | 'Display P3';
 
+export interface ExifGpsMetadata {
+  latitude: number; // decimal degrees (+N, -S)
+  longitude: number; // decimal degrees (+E, -W)
+  altitudeMeters?: number;
+  formatted: string; // e.g. "62.1018° N, 7.1142° E"
+}
+
+export type RawDecodeEngine =
+  | 'libraw-native'
+  | 'dcraw-emu'
+  | 'libraw'
+  | 'libraw-wasm'
+  | 'dcraw'
+  | 'embedded-preview'
+  | 'web';
+
+export interface RawExifParameters {
+  rawFormat?: string; // e.g. 'NEF', 'ARW', 'CR2', 'CR3', 'DNG', 'RAF'
+  decodeEngine?: RawDecodeEngine;
+  decodeWarning?: string;
+  sensorWidth?: number;
+  sensorHeight?: number;
+  effectiveWidth?: number;
+  effectiveHeight?: number;
+  cfaPattern?: string; // e.g. 'RGGB', 'BGGR'
+  bitsPerSample?: number;
+  compression?: string;
+  whiteBalanceMode?: string;
+  asShotNeutral?: string;
+  cameraMultipliers?: string;
+  daylightMultipliers?: string;
+  blackLevel?: string;
+  whiteLevel?: string;
+  dngVersion?: string;
+  colorSpace?: string;
+  meteringMode?: string;
+  exposureProgram?: string;
+}
+
 export interface ExifMetadata {
   fileName: string;
   fileFormat: string;
@@ -129,7 +179,10 @@ export interface ExifMetadata {
   aperture?: string;
   shutterSpeed?: string;
   focalLength?: string;
+  focalLengthIn35mm?: string;
   exposureBias?: string;
+  gps?: ExifGpsMetadata;
+  rawParams?: RawExifParameters;
 }
 
 export interface Adjustments {
@@ -145,6 +198,8 @@ export interface Adjustments {
   temperature: number; // -100 ~ +100
   tint: number; // -100 ~ +100
   clarity: number; // -100 ~ +100
+  texture: number; // -100 ~ +100
+  dehaze: number; // -100 ~ +100
   sharpen: number; // 0 ~ 100
   sharpenRadius: number; // 0.5 ~ 3.0
   sharpenThreshold: number; // 0 ~ 100
@@ -181,6 +236,35 @@ export interface HslChannelAdjustment {
 }
 
 export type HslAdjustments = Record<HslColorKey, HslChannelAdjustment>;
+
+export interface ColorWheelGrade {
+  hue: number; // 0 ~ 360 deg
+  saturation: number; // 0 ~ 100
+  luminance: number; // -100 ~ +100
+}
+
+export interface ColorGradingConfig {
+  shadows: ColorWheelGrade;
+  midtones: ColorWheelGrade;
+  highlights: ColorWheelGrade;
+  blending: number; // 0 ~ 100 (default 50)
+  balance: number; // -100 ~ +100 (default 0)
+}
+
+export interface PointColorSwatch {
+  id: string;
+  name?: string;
+  sampleHex: string;
+  sampleRgb: [number, number, number];
+  targetHue: number; // 0 ~ 360
+  targetSat: number; // 0 ~ 1
+  targetLum: number; // 0 ~ 1
+  range: number; // 5 ~ 100 (default 45)
+  hueShift: number; // -100 ~ +100
+  satShift: number; // -100 ~ +100
+  lumShift: number; // -100 ~ +100
+  enabled: boolean;
+}
 
 export interface LocalMaskAdjustments {
   exposure: number; // -5 ~ +5
@@ -264,6 +348,8 @@ export interface ImageLayer extends BaseLayer {
   adjustments: Adjustments;
   curves?: ToneCurves;
   hsl?: HslAdjustments;
+  colorGrading?: ColorGradingConfig;
+  pointColors?: PointColorSwatch[];
   masks?: LocalMask[];
   geometry?: GeometryConfig;
   retouchStrokes?: RetouchStroke[];
@@ -327,6 +413,8 @@ export interface ProjectMeta {
   dpi: number;
   background: CanvasBackground;
   updatedAt: number;
+  cullFlag?: CullFlag;
+  colorLabel?: ColorLabel;
 }
 
 export interface ProjectState {
@@ -375,6 +463,9 @@ export type HistoryActionType =
   | 'adjust_detail'
   | 'adjust_curve'
   | 'adjust_hsl'
+  | 'adjust_color_grading'
+  | 'adjust_point_color'
+  | 'point_color_eyedropper'
   | 'adjust_geometry'
   | 'auto_straighten'
   | 'auto_vertical_perspective'
@@ -405,6 +496,9 @@ export type HistoryActionType =
   | 'film_effect'
   | 'film_recipe'
   | 'film_reset'
+  | 'rating_change'
+  | 'cull_flag_change'
+  | 'color_label_change'
   | 'generic';
 
 export interface EditState extends ProjectState {
@@ -497,12 +591,24 @@ export interface RecentFileEntry {
   thumbnailSrc: string;
   isSample?: boolean;
   sampleId?: string;
+  filePath?: string;
+  exif?: ExifMetadata;
+}
+
+export interface PhotoCatalogEntry {
+  id: string;
+  title: string;
+  sourceType: 'workspace' | 'scanned' | 'recent';
+  scannedAt: number;
+  exif: ExifMetadata;
 }
 
 export interface CopiedEditParams {
   adjustments: Adjustments;
   curves?: ToneCurves;
   hsl?: HslAdjustments;
+  colorGrading?: ColorGradingConfig;
+  pointColors?: PointColorSwatch[];
   geometry?: GeometryConfig;
   filter: FilterConfig;
   filmLab?: FilmLabConfig;

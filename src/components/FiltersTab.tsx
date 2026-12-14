@@ -1,6 +1,10 @@
 import React, { useMemo, useState } from 'react';
 import { Ban, Trash2 } from 'lucide-react';
-import { renderFilterThumbnail } from '../engine/canvasRenderer';
+import {
+  type CachedImageSource,
+  isImageSourceReady,
+  renderFilterThumbnail,
+} from '../engine/canvasRenderer';
 import type {
   FilterConfig,
   FilterPreset,
@@ -10,7 +14,7 @@ import type {
 
 interface FiltersTabProps {
   imageLayer: ImageLayer | null;
-  sourceImage: HTMLImageElement | null;
+  sourceImage: CachedImageSource | null;
   presets: FilterPreset[];
   onBeginTransaction: (actionType: HistoryActionType, description: string) => void;
   onCommitTransaction: (description?: string, actionType?: HistoryActionType) => void;
@@ -46,7 +50,7 @@ export const FiltersTab: React.FC<FiltersTabProps> = ({
 
   const thumbnails = useMemo(() => {
     const map: Record<string, string> = {};
-    if (!sourceImage || !sourceImage.complete || sourceImage.naturalWidth === 0) {
+    if (!isImageSourceReady(sourceImage)) {
       return map;
     }
     for (const preset of presets) {

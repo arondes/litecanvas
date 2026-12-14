@@ -1,6 +1,8 @@
-import type { ExifMetadata } from '../types/editor';
+import type { ExifMetadata, RawDecodeEngine } from '../types/editor';
+import { decodeRawInBrowserWorker } from './rawDecoder';
+import { getRegisteredRawBitmap, isRawBitmapUri, registerRawRgbaAsBitmap } from './rawBitmapCache';
 
-const RAW_EXTENSIONS = ['.nef', '.arw', '.cr2', '.cr3', '.raf', '.dng'];
+const RAW_EXTENSIONS = ['.nef', '.arw', '.cr2', '.cr3', '.raf', '.dng', '.orf', '.rw2', '.pef'];
 
 function readAscii(view: DataView, offset: number, length: number): string {
   let out = '';
@@ -11,6 +13,48 @@ function readAscii(view: DataView, offset: number, length: number): string {
   }
   return out.trim();
 }
+
+const CFA_COLOR_MAP: Record<number, string> = {
+  0: 'R',
+  1: 'G',
+  2: 'B',
+  3: 'C',
+  4: 'M',
+  5: 'Y',
+  6: 'W',
+};
+
+const COMPRESSION_LABELS: Record<number, string> = {
+  1: '未压缩 (Uncompressed)',
+  5: 'LZW 无损压缩',
+  6: 'JPEG (旧式)',
+  7: 'JPEG 无损 / 流压缩',
+  8: 'Deflate (ZIP)',
+  32767: 'Sony ARW 压缩',
+  34712: 'JPEG 2000',
+  34713: 'Nikon NEF 压缩',
+  34892: 'Lossy JPEG (DNG)',
+};
+
+const EXPOSURE_PROGRAM_LABELS: Record<number, string> = {
+  1: '手动曝光 (M)',
+  2: '程序自动 (P)',
+  3: '光圈优先 (A/Av)',
+  4: '快门优先 (S/Tv)',
+  5: '创意程序 (景深优先)',
+  6: '运动程序 (高速)',
+  7: '人像模式',
+  8: '风景模式',
+};
+
+const METERING_MODE_LABELS: Record<number, string> = {
+  1: '平均测光',
+  2: '中央重点平均测光',
+  3: '点测光',
+  4: '多点测光',
+  5: '评价 / 矩阵测光',
+  6: '局部测光',
+};
 
 function readRational(
   view: DataView,
@@ -30,11 +74,13 @@ function parseIfd(
   tiffStart: number,
   ifdOffset: number,
   little: boolean,
-  out: Record<number, unknown>
+  out: Record<number, unknown>,
+  arraysOut?: Record<number, number[]>
 ): void {
   const dirStart = tiffStart + ifdOffset;
-  if (dirStart + 2 > view.byteLength) return;
+  if (dirStart < 0 || dirStart + 2 > view.byteLength) return;
   const count = view.getUint16(dirStart, little);
+  if (count > 512) return;
   for (let i = 0; i < count; i++) {
     const entry = dirStart + 2 + i * 12;
     if (entry + 12 > view.byteLength) break;
@@ -56,20 +102,58 @@ function parseIfd(
     const valueOffset =
       totalBytes <= 4 ? entry + 8 : tiffStart + view.getUint32(entry + 8, little);
 
-    if (valueOffset + totalBytes > view.byteLength) continue;
+    if (valueOffset < 0 || valueOffset + totalBytes > view.byteLength) continue;
 
     if (type === 2) {
       out[tag] = readAscii(view, valueOffset, numValues);
+    } else if (type === 1 || type === 7) {
+      const first = view.getUint8(valueOffset);
+      if (out[tag] === undefined) out[tag] = first;
+      if (arraysOut && numValues > 0 && numValues <= 64) {
+        const arr: number[] = [];
+        for (let k = 0; k < numValues; k++) {
+          arr.push(view.getUint8(valueOffset + k));
+        }
+        arraysOut[tag] = arr;
+      }
     } else if (type === 3 && numValues >= 1) {
       out[tag] = view.getUint16(valueOffset, little);
+      if (arraysOut && numValues > 1 && numValues <= 32) {
+        const arr: number[] = [];
+        for (let k = 0; k < numValues; k++) {
+          arr.push(view.getUint16(valueOffset + k * 2, little));
+        }
+        arraysOut[tag] = arr;
+      }
     } else if (type === 4 && numValues >= 1) {
       out[tag] = view.getUint32(valueOffset, little);
-    } else if (type === 5) {
-      out[tag] = readRational(view, valueOffset, little, false);
-    } else if (type === 10) {
-      out[tag] = readRational(view, valueOffset, little, true);
+      if (arraysOut && numValues > 1 && numValues <= 32) {
+        const arr: number[] = [];
+        for (let k = 0; k < numValues; k++) {
+          arr.push(view.getUint32(valueOffset + k * 4, little));
+        }
+        arraysOut[tag] = arr;
+      }
+    } else if (type === 5 || type === 10) {
+      const signed = type === 10;
+      const firstVal = readRational(view, valueOffset, little, signed);
+      out[tag] = firstVal;
+      if (arraysOut && numValues >= 1 && numValues <= 16) {
+        const arr: number[] = [];
+        for (let k = 0; k < numValues; k++) {
+          const v = readRational(view, valueOffset + k * 8, little, signed);
+          if (v !== null && Number.isFinite(v)) arr.push(v);
+        }
+        arraysOut[tag] = arr;
+      }
     }
   }
+}
+
+export function formatGpsCoordinateString(latitude: number, longitude: number): string {
+  const latDir = latitude >= 0 ? 'N' : 'S';
+  const lngDir = longitude >= 0 ? 'E' : 'W';
+  return `${Math.abs(latitude).toFixed(4)}° ${latDir}, ${Math.abs(longitude).toFixed(4)}° ${lngDir}`;
 }
 
 export interface ParsedExifResult {
@@ -78,7 +162,7 @@ export interface ParsedExifResult {
 }
 
 /**
- * Parses Orientation + camera EXIF fields from a JPEG or TIFF/RAW buffer.
+ * Parses Orientation, camera EXIF, GPS IFD, and RAW TIFF/SubIFD tags from a JPEG or TIFF/RAW buffer.
  */
 export function parseExifFromBuffer(buffer: ArrayBuffer): ParsedExifResult {
   const view = new DataView(buffer);
@@ -119,12 +203,99 @@ export function parseExifFromBuffer(buffer: ArrayBuffer): ParsedExifResult {
   const little = endianMarker === 0x4949;
   const ifd0Offset = view.getUint32(tiffStart + 4, little);
 
-  const tags: Record<number, unknown> = {};
-  parseIfd(view, tiffStart, ifd0Offset, little, tags);
+  const ifd0Tags: Record<number, unknown> = {};
+  const ifd0Arrays: Record<number, number[]> = {};
+  parseIfd(view, tiffStart, ifd0Offset, little, ifd0Tags, ifd0Arrays);
 
-  const exifIfdPtr = tags[0x8769];
+  const tags: Record<number, unknown> = { ...ifd0Tags };
+  const arrays: Record<number, number[]> = { ...ifd0Arrays };
+
+  // Parse SubIFDs (0x014a) often used by NEF / ARW / DNG for full-res raw sensor metadata
+  const subIfdOffsets: number[] = [];
+  if (Array.isArray(ifd0Arrays[0x014a])) {
+    subIfdOffsets.push(...ifd0Arrays[0x014a]);
+  } else if (typeof ifd0Tags[0x014a] === 'number') {
+    subIfdOffsets.push(ifd0Tags[0x014a] as number);
+  }
+  const subTags: Record<number, unknown> = {};
+  const subArrays: Record<number, number[]> = {};
+  let bestScore = -1;
+  for (const subPtr of subIfdOffsets.slice(0, 8)) {
+    const tmpTags: Record<number, unknown> = {};
+    const tmpArrays: Record<number, number[]> = {};
+    parseIfd(view, tiffStart, subPtr, little, tmpTags, tmpArrays);
+
+    const hasCfa = tmpTags[0x828e] !== undefined || Array.isArray(tmpArrays[0x828e]);
+    const comp = typeof tmpTags[0x0103] === 'number' ? (tmpTags[0x0103] as number) : 0;
+    const isRawComp = comp === 34713 || comp === 32767 || comp === 34892 || comp === 7;
+    const newSubfileType = typeof tmpTags[0x00fe] === 'number' ? (tmpTags[0x00fe] as number) : undefined;
+    const tmpBitsArr = tmpArrays[0x0102];
+    const tmpBits =
+      Array.isArray(tmpBitsArr) && tmpBitsArr.length > 0
+        ? tmpBitsArr[0]
+        : typeof tmpTags[0x0102] === 'number'
+          ? (tmpTags[0x0102] as number)
+          : 0;
+    const w = typeof tmpTags[0x0100] === 'number' ? (tmpTags[0x0100] as number) : 0;
+    const h = typeof tmpTags[0x0101] === 'number' ? (tmpTags[0x0101] as number) : 0;
+    const areaScore = Math.min(400, (w * h) / 100_000);
+
+    // Strongly prefer full-resolution RAW sensor SubIFD over reduced-resolution 8-bit previews
+    const score =
+      (hasCfa ? 2000 : 0) +
+      (newSubfileType === 0 ? 1000 : newSubfileType === 1 ? -500 : 0) +
+      (isRawComp ? 600 : 0) +
+      (tmpBits >= 10 ? 400 : 0) +
+      areaScore;
+
+    if (score > bestScore && (w > 0 || hasCfa || isRawComp || tmpBits >= 10)) {
+      bestScore = score;
+      for (const k of Object.keys(subTags)) delete subTags[Number(k)];
+      for (const k of Object.keys(subArrays)) delete subArrays[Number(k)];
+      Object.assign(subTags, tmpTags);
+      Object.assign(subArrays, tmpArrays);
+    }
+  }
+
+  const exifIfdPtr = ifd0Tags[0x8769];
   if (typeof exifIfdPtr === 'number') {
-    parseIfd(view, tiffStart, exifIfdPtr, little, tags);
+    parseIfd(view, tiffStart, exifIfdPtr, little, tags, arrays);
+  }
+
+  // Parse GPS IFD (0x8825)
+  let gps: ExifMetadata['gps'] | undefined;
+  const gpsIfdPtr = ifd0Tags[0x8825];
+  if (typeof gpsIfdPtr === 'number') {
+    const gpsTags: Record<number, unknown> = {};
+    const gpsArrays: Record<number, number[]> = {};
+    parseIfd(view, tiffStart, gpsIfdPtr, little, gpsTags, gpsArrays);
+    const latArr = gpsArrays[0x0002];
+    const lngArr = gpsArrays[0x0004];
+    if (Array.isArray(latArr) && latArr.length >= 3 && Array.isArray(lngArr) && lngArr.length >= 3) {
+      const latSign = gpsTags[0x0001] === 'S' ? -1 : 1;
+      const lngSign = gpsTags[0x0003] === 'W' ? -1 : 1;
+      const latitude = latSign * (latArr[0] + latArr[1] / 60 + latArr[2] / 3600);
+      const longitude = lngSign * (lngArr[0] + lngArr[1] / 60 + lngArr[2] / 3600);
+      if (
+        Number.isFinite(latitude) &&
+        Number.isFinite(longitude) &&
+        Math.abs(latitude) <= 90 &&
+        Math.abs(longitude) <= 180
+      ) {
+        const altRaw = typeof gpsTags[0x0006] === 'number' ? (gpsTags[0x0006] as number) : undefined;
+        const altRef = gpsTags[0x0005] === 1 ? -1 : 1;
+        const altitudeMeters =
+          altRaw !== undefined && Number.isFinite(altRaw)
+            ? Number((altRaw * altRef).toFixed(1))
+            : undefined;
+        gps = {
+          latitude: Number(latitude.toFixed(6)),
+          longitude: Number(longitude.toFixed(6)),
+          ...(altitudeMeters !== undefined ? { altitudeMeters } : {}),
+          formatted: formatGpsCoordinateString(latitude, longitude),
+        };
+      }
+    }
   }
 
   const orientation =
@@ -132,23 +303,141 @@ export function parseExifFromBuffer(buffer: ArrayBuffer): ParsedExifResult {
       ? (tags[0x0112] as number)
       : 1;
 
-  const expTime = tags[0x829a];
+  // Exposure time (tag 0x829a or APEX 0x9201)
+  let expTime = typeof tags[0x829a] === 'number' ? (tags[0x829a] as number) : undefined;
+  if ((!expTime || expTime <= 0) && typeof tags[0x9201] === 'number') {
+    expTime = Math.pow(2, -(tags[0x9201] as number));
+  }
   let shutterSpeed: string | undefined;
-  if (typeof expTime === 'number' && expTime > 0) {
+  if (typeof expTime === 'number' && expTime > 0 && Number.isFinite(expTime)) {
     shutterSpeed =
-      expTime >= 1 ? `${expTime.toFixed(1)}s` : `1/${Math.round(1 / expTime)}s`;
+      expTime >= 1
+        ? `${Number.isInteger(expTime) ? expTime.toFixed(0) : expTime.toFixed(1)}s`
+        : `1/${Math.max(1, Math.round(1 / expTime))}s`;
   }
 
-  const fNum = tags[0x829d];
-  const focal = tags[0x920a];
-  const ev = tags[0x9204];
+  // F-Number (tag 0x829d or APEX 0x9202)
+  let fNum = typeof tags[0x829d] === 'number' ? (tags[0x829d] as number) : undefined;
+  if ((!fNum || fNum <= 0) && typeof tags[0x9202] === 'number') {
+    fNum = Math.pow(2, (tags[0x9202] as number) / 2);
+  }
+
+  const focal = typeof tags[0x920a] === 'number' ? (tags[0x920a] as number) : undefined;
+  const focal35 = typeof tags[0xa405] === 'number' ? (tags[0xa405] as number) : undefined;
+  const ev = typeof tags[0x9204] === 'number' ? (tags[0x9204] as number) : undefined;
+
+  const lensMake = typeof tags[0xa433] === 'string' ? tags[0xa433] : undefined;
+  const rawLensModel = typeof tags[0xa434] === 'string' ? tags[0xa434] : undefined;
+  const lensModel =
+    rawLensModel && lensMake && !rawLensModel.toLowerCase().includes(lensMake.toLowerCase())
+      ? `${lensMake} ${rawLensModel}`
+      : rawLensModel;
+
+  // RAW / shooting control parameters
+  const cfaArr = subArrays[0x828e] || arrays[0x828e];
+  const cfaPattern =
+    Array.isArray(cfaArr) && cfaArr.length >= 4
+      ? cfaArr.slice(0, 4).map((v) => CFA_COLOR_MAP[v] ?? '?').join('')
+      : undefined;
+
+  const subBitsArr = subArrays[0x0102];
+  const subBits =
+    Array.isArray(subBitsArr) && subBitsArr.length > 0
+      ? subBitsArr[0]
+      : typeof subTags[0x0102] === 'number'
+        ? (subTags[0x0102] as number)
+        : undefined;
+  const ifd0BitsArr = arrays[0x0102];
+  const ifd0Bits =
+    Array.isArray(ifd0BitsArr) && ifd0BitsArr.length > 0
+      ? ifd0BitsArr[0]
+      : typeof tags[0x0102] === 'number'
+        ? (tags[0x0102] as number)
+        : undefined;
+  const hasDngOrCfaRaw =
+    Boolean(cfaPattern) ||
+    Boolean(arrays[0xc612]) ||
+    subTags[0x00fe] === 0 ||
+    (typeof tags[0x00fe] === 'number' && tags[0x00fe] === 0);
+  // Avoid promoting IFD0 8-bit embedded thumbnail BitsPerSample as RAW sensor bit depth
+  const bitsPerSample =
+    subBits !== undefined
+      ? subBits
+      : ifd0Bits !== undefined && (!hasDngOrCfaRaw || ifd0Bits >= 10 || tags[0x00fe] === 0)
+        ? ifd0Bits
+        : undefined;
+
+  const compCode =
+    typeof subTags[0x0103] === 'number'
+      ? (subTags[0x0103] as number)
+      : typeof tags[0x0103] === 'number'
+        ? (tags[0x0103] as number)
+        : undefined;
+
+  const dngVerArr = arrays[0xc612];
+  const dngVersion =
+    Array.isArray(dngVerArr) && dngVerArr.length >= 4
+      ? dngVerArr.slice(0, 4).join('.')
+      : undefined;
+
+  const asShotArr = arrays[0xc628];
+  const asShotNeutral =
+    Array.isArray(asShotArr) && asShotArr.length >= 3
+      ? asShotArr.slice(0, 3).map((v) => v.toFixed(3)).join(' / ')
+      : undefined;
+
+  const blackLevelRaw = subArrays[0xc61a] ?? arrays[0xc61a] ?? subTags[0xc61a] ?? tags[0xc61a];
+  const blackLevel = Array.isArray(blackLevelRaw)
+    ? blackLevelRaw.slice(0, 4).map((v) => Math.round(v)).join(' / ')
+    : typeof blackLevelRaw === 'number'
+      ? String(Math.round(blackLevelRaw))
+      : undefined;
+
+  const whiteLevelRaw = subTags[0xc61d] ?? tags[0xc61d];
+  const whiteLevel = typeof whiteLevelRaw === 'number' ? String(Math.round(whiteLevelRaw)) : undefined;
+
+  const wbTag = tags[0xa403];
+  const whiteBalanceMode = wbTag === 0 ? '自动白平衡' : wbTag === 1 ? '手动白平衡' : undefined;
+  const expProgTag = typeof tags[0x8822] === 'number' ? (tags[0x8822] as number) : undefined;
+  const meteringTag = typeof tags[0x9207] === 'number' ? (tags[0x9207] as number) : undefined;
+  const colorSpaceTag = typeof tags[0xa001] === 'number' ? (tags[0xa001] as number) : undefined;
+
+  const sensorWidth = typeof subTags[0x0100] === 'number' ? (subTags[0x0100] as number) : undefined;
+  const sensorHeight = typeof subTags[0x0101] === 'number' ? (subTags[0x0101] as number) : undefined;
+
+  const rawParams: ExifMetadata['rawParams'] = {};
+  if (sensorWidth && sensorHeight) {
+    rawParams.sensorWidth = sensorWidth;
+    rawParams.sensorHeight = sensorHeight;
+  }
+  if (cfaPattern) rawParams.cfaPattern = cfaPattern;
+  if (bitsPerSample && (bitsPerSample >= 10 || !hasDngOrCfaRaw)) {
+    rawParams.bitsPerSample = bitsPerSample;
+  }
+  if (compCode && COMPRESSION_LABELS[compCode]) rawParams.compression = COMPRESSION_LABELS[compCode];
+  if (dngVersion) rawParams.dngVersion = dngVersion;
+  if (asShotNeutral) rawParams.asShotNeutral = asShotNeutral;
+  if (blackLevel) rawParams.blackLevel = blackLevel;
+  if (whiteLevel) rawParams.whiteLevel = whiteLevel;
+  if (whiteBalanceMode) rawParams.whiteBalanceMode = whiteBalanceMode;
+  if (expProgTag && EXPOSURE_PROGRAM_LABELS[expProgTag]) {
+    rawParams.exposureProgram = EXPOSURE_PROGRAM_LABELS[expProgTag];
+  }
+  if (meteringTag && METERING_MODE_LABELS[meteringTag]) {
+    rawParams.meteringMode = METERING_MODE_LABELS[meteringTag];
+  }
+  if (colorSpaceTag === 1) rawParams.colorSpace = 'sRGB';
+  else if (colorSpaceTag === 2) rawParams.colorSpace = 'Adobe RGB';
+  else if (colorSpaceTag === 0xffff) rawParams.colorSpace = '未校准 (RAW 原生色域)';
+
+  const hasRawParams = Object.keys(rawParams).length > 0;
 
   return {
     orientation,
     exif: {
       cameraMake: typeof tags[0x010f] === 'string' ? tags[0x010f] : undefined,
       cameraModel: typeof tags[0x0110] === 'string' ? tags[0x0110] : undefined,
-      lensModel: typeof tags[0xa434] === 'string' ? tags[0xa434] : undefined,
+      lensModel,
       dateTimeOriginal:
         typeof tags[0x9003] === 'string'
           ? tags[0x9003]
@@ -156,64 +445,156 @@ export function parseExifFromBuffer(buffer: ArrayBuffer): ParsedExifResult {
             ? tags[0x0132]
             : undefined,
       iso: typeof tags[0x8827] === 'number' ? tags[0x8827] : undefined,
-      aperture: typeof fNum === 'number' ? `f/${fNum.toFixed(1)}` : undefined,
+      aperture: typeof fNum === 'number' && fNum > 0 ? `f/${fNum.toFixed(1)}` : undefined,
       shutterSpeed,
-      focalLength: typeof focal === 'number' ? `${Math.round(focal)} mm` : undefined,
+      focalLength:
+        typeof focal === 'number' && focal > 0
+          ? `${Number.isInteger(focal) ? focal : focal.toFixed(1)} mm`
+          : undefined,
+      focalLengthIn35mm:
+        typeof focal35 === 'number' && focal35 > 0 ? `${Math.round(focal35)} mm` : undefined,
       exposureBias:
-        typeof ev === 'number' ? `${ev >= 0 ? '+' : ''}${ev.toFixed(1)} EV` : undefined,
+        typeof ev === 'number' && Number.isFinite(ev)
+          ? `${ev >= 0 ? '+' : ''}${ev.toFixed(1)} EV`
+          : undefined,
+      ...(bitsPerSample && bitsPerSample >= 10 ? { bitDepth: bitsPerSample } : {}),
+      ...(rawParams.colorSpace ? { colorProfile: rawParams.colorSpace } : {}),
+      ...(gps ? { gps } : {}),
+      ...(hasRawParams ? { rawParams } : {}),
     },
   };
 }
 
-/**
- * Finds the absolute largest full-resolution embedded JPEG preview inside a RAW file by parsing JPEG SOF dimensions.
- */
-function findLargestEmbeddedJpeg(buffer: ArrayBuffer): { blob: Blob; width: number; height: number } | null {
-  const bytes = new Uint8Array(buffer);
-  let bestBlob: Blob | null = null;
-  let maxWidth = 0;
-  let maxHeight = 0;
+function inspectJpegStreamAt(
+  bytes: Uint8Array,
+  start: number
+): { start: number; end: number; width: number; height: number } | null {
+  let pos = start + 2;
+  let width = 0;
+  let height = 0;
+  let end = -1;
 
-  for (let i = 0; i < bytes.length - 4; i++) {
-    if (bytes[i] === 0xff && bytes[i + 1] === 0xd8 && bytes[i + 2] === 0xff) {
-      for (let j = i + 256; j < bytes.length - 1; j++) {
-        if (bytes[j] === 0xff && bytes[j + 1] === 0xd9) {
-          const end = j + 2;
-          let pos = i + 2;
-          let w = 0;
-          let h = 0;
-          while (pos < end - 8) {
-            if (bytes[pos] === 0xff) {
-              const marker = bytes[pos + 1];
-              if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2 || marker === 0xc3) {
-                h = (bytes[pos + 5] << 8) | bytes[pos + 6];
-                w = (bytes[pos + 7] << 8) | bytes[pos + 8];
-                break;
-              }
-              const len = (bytes[pos + 2] << 8) | bytes[pos + 3];
-              if (len < 2) break;
-              pos += 2 + len;
-            } else {
-              pos++;
-            }
-          }
+  while (pos < bytes.length - 1) {
+    if (bytes[pos] !== 0xff) break;
+    while (pos < bytes.length && bytes[pos] === 0xff) pos++;
+    if (pos >= bytes.length) break;
+    const marker = bytes[pos++];
 
-          if (w > 0 && h > 0 && w * h > maxWidth * maxHeight) {
-            maxWidth = w;
-            maxHeight = h;
-            bestBlob = new Blob([bytes.slice(i, end)], { type: 'image/jpeg' });
+    if (marker === 0xd9) {
+      end = pos;
+      break;
+    }
+    if (
+      marker === 0x00 ||
+      marker === 0x01 ||
+      (marker >= 0xd0 && marker <= 0xd7) ||
+      marker === 0xd8
+    ) {
+      continue;
+    }
+    if (pos + 2 > bytes.length) break;
+    const segLen = (bytes[pos] << 8) | bytes[pos + 1];
+    if (segLen < 2 || pos + segLen > bytes.length) break;
+
+    if (
+      (marker >= 0xc0 && marker <= 0xc3) ||
+      (marker >= 0xc5 && marker <= 0xc7) ||
+      (marker >= 0xc9 && marker <= 0xcb) ||
+      (marker >= 0xcd && marker <= 0xcf)
+    ) {
+      if (pos + 7 <= bytes.length) {
+        height = (bytes[pos + 3] << 8) | bytes[pos + 4];
+        width = (bytes[pos + 5] << 8) | bytes[pos + 6];
+      }
+    }
+
+    pos += segLen;
+
+    if (marker === 0xda) {
+      while (pos < bytes.length - 1) {
+        if (bytes[pos] === 0xff) {
+          const next = bytes[pos + 1];
+          if (next === 0x00 || (next >= 0xd0 && next <= 0xd7)) {
+            pos += 2;
+          } else if (next === 0xff) {
+            pos++;
+          } else {
+            break;
           }
-          i = j + 1;
-          break;
+        } else {
+          pos++;
         }
       }
     }
   }
 
-  if (bestBlob && maxWidth > 0 && maxHeight > 0) {
-    return { blob: bestBlob, width: maxWidth, height: maxHeight };
+  if (end > start && width > 0 && height > 0) {
+    return { start, end, width, height };
   }
   return null;
+}
+
+/**
+ * Finds the absolute largest full-resolution embedded JPEG preview inside a RAW file
+ * by properly walking JPEG marker segments (skipping nested APP1 thumbnails).
+ */
+export function findLargestEmbeddedJpeg(
+  buffer: ArrayBuffer
+): { blob: Blob; width: number; height: number } | null {
+  const bytes = new Uint8Array(buffer);
+  let best: { start: number; end: number; width: number; height: number } | null = null;
+
+  for (let i = 0; i < bytes.length - 4; i++) {
+    if (bytes[i] === 0xff && bytes[i + 1] === 0xd8 && bytes[i + 2] === 0xff) {
+      const parsed = inspectJpegStreamAt(bytes, i);
+      if (parsed) {
+        if (!best || parsed.width * parsed.height > best.width * best.height) {
+          best = parsed;
+        }
+        i = parsed.end - 1;
+      }
+    }
+  }
+
+  if (best && best.width > 0 && best.height > 0) {
+    return {
+      blob: new Blob([bytes.slice(best.start, best.end)], { type: 'image/jpeg' }),
+      width: best.width,
+      height: best.height,
+    };
+  }
+  return null;
+}
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('读取图片数据失败'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+export async function resolveDataUrlDimensions(
+  dataUrl: string
+): Promise<{ width: number; height: number }> {
+  if (isRawBitmapUri(dataUrl)) {
+    const bm = getRegisteredRawBitmap(dataUrl);
+    if (bm) {
+      return { width: bm.width, height: bm.height };
+    }
+    throw new Error('RAW 位图缓存已失效');
+  }
+  return new Promise((resolve, reject) => {
+    const el = new Image();
+    el.onload = () =>
+      resolve({
+        width: el.naturalWidth || el.width,
+        height: el.naturalHeight || el.height,
+      });
+    el.onerror = () => reject(new Error('无法解码图片尺寸'));
+    el.src = dataUrl;
+  });
 }
 
 /**
@@ -222,42 +603,136 @@ function findLargestEmbeddedJpeg(buffer: ArrayBuffer): { blob: Blob; width: numb
  */
 export async function loadLocalImageFile(file: File & { path?: string }): Promise<{
   dataUrl: string;
+  imageBitmap?: ImageBitmap;
   width: number;
   height: number;
   name: string;
+  filePath?: string;
+  decodeEngine?: RawDecodeEngine;
+  warning?: string;
   exif: ExifMetadata;
 }> {
   const lowerName = file.name.toLowerCase();
   const isRaw = RAW_EXTENSIONS.some((ext) => lowerName.endsWith(ext));
   const desktop = typeof window !== 'undefined' ? window.litecanvasDesktop : undefined;
-  const realPath = (desktop?.getFilePath && desktop.getFilePath(file)) || file.path;
+  const candidatePath =
+    (desktop?.getFilePath && desktop.getFilePath(file)) || file.path || undefined;
+  let realPath: string | undefined;
+
+  if (desktop?.authorizeDroppedFile) {
+    try {
+      const authorized = await desktop.authorizeDroppedFile(file);
+      if (authorized) {
+        realPath = authorized;
+      }
+    } catch {
+      realPath = undefined;
+    }
+  } else if (candidatePath) {
+    realPath = candidatePath;
+  }
 
   if (isRaw && desktop?.decodeRaw && realPath) {
     try {
       const decoded = await desktop.decodeRaw(realPath);
       if (decoded) {
-        const formatLabel = `RAW (${(file.name.split('.').pop() || 'RAW').toUpperCase()})`;
-        const parsedExif = parseExifFromBuffer(await file.arrayBuffer());
+        const extUpper = (file.name.split('.').pop() || 'RAW').toUpperCase();
+        const formatLabel = `RAW (${extUpper})`;
+        const headerSlice = await file.slice(0, Math.min(file.size, 2 * 1024 * 1024)).arrayBuffer();
+        const parsedExif = parseExifFromBuffer(headerSlice);
+        const engine: RawDecodeEngine = decoded.decodeEngine ?? 'libraw-native';
+        let finalSrc = decoded.dataUrl || '';
+        let imageBitmap: ImageBitmap | undefined;
+        if (decoded.rgba && decoded.width > 0 && decoded.height > 0) {
+          const registered = await registerRawRgbaAsBitmap(
+            decoded.rgba,
+            decoded.width,
+            decoded.height
+          );
+          finalSrc = registered.uri;
+          imageBitmap = registered.imageBitmap;
+        }
+        const mergedRawParams = {
+          rawFormat: extUpper,
+          decodeEngine: engine,
+          ...(decoded.warning ? { decodeWarning: decoded.warning } : {}),
+          effectiveWidth: decoded.width,
+          effectiveHeight: decoded.height,
+          ...(parsedExif.exif.rawParams || {}),
+          ...(decoded.exif?.rawParams || {}),
+        };
+        const resolvedBitDepth = mergedRawParams.bitsPerSample || parsedExif.exif.bitDepth || decoded.exif?.bitDepth || 14;
         return {
-          dataUrl: decoded.dataUrl,
+          dataUrl: finalSrc,
+          ...(imageBitmap ? { imageBitmap } : {}),
           width: decoded.width,
           height: decoded.height,
           name: file.name,
+          filePath: realPath,
+          decodeEngine: engine,
+          warning: decoded.warning,
           exif: {
             fileName: file.name,
             fileFormat: formatLabel,
             fileSizeBytes: file.size,
             width: decoded.width,
             height: decoded.height,
-            bitDepth: 14,
             colorProfile: 'sRGB IEC61966-2.1',
             ...parsedExif.exif,
             ...(decoded.exif || {}),
+            bitDepth: resolvedBitDepth,
+            rawParams: mergedRawParams,
           },
         };
       }
     } catch {
-      // Fallback to web decoding if desktop raw decode fails
+      // Fall through to Web LibRaw WASM Worker below
+    }
+  }
+
+  const extUpper = (file.name.split('.').pop() || 'IMG').toUpperCase();
+
+  // Browser / Web fallback for RAW: run LibRaw 0.22.1 WASM inside dedicated Web Worker
+  let librawWasmError: string | undefined;
+  if (isRaw) {
+    try {
+      const workerResult = await decodeRawInBrowserWorker(file);
+      const headerSlice = await file.slice(0, Math.min(file.size, 2 * 1024 * 1024)).arrayBuffer();
+      const parsedExif = parseExifFromBuffer(headerSlice);
+      const mergedRawParams = {
+        rawFormat: extUpper,
+        decodeEngine: workerResult.decodeEngine,
+        ...(workerResult.warning ? { decodeWarning: workerResult.warning } : {}),
+        effectiveWidth: workerResult.width,
+        effectiveHeight: workerResult.height,
+        ...(parsedExif.exif.rawParams || {}),
+        ...(workerResult.exif.rawParams || {}),
+      };
+      const resolvedBitDepth = mergedRawParams.bitsPerSample || parsedExif.exif.bitDepth || workerResult.exif.bitDepth || 14;
+      return {
+        dataUrl: workerResult.blobUrl,
+        ...(workerResult.imageBitmap ? { imageBitmap: workerResult.imageBitmap } : {}),
+        width: workerResult.width,
+        height: workerResult.height,
+        name: file.name,
+        filePath: realPath,
+        decodeEngine: workerResult.decodeEngine,
+        warning: workerResult.warning,
+        exif: {
+          fileName: file.name,
+          fileFormat: `RAW (${extUpper})`,
+          fileSizeBytes: file.size,
+          width: workerResult.width,
+          height: workerResult.height,
+          colorProfile: 'sRGB IEC61966-2.1',
+          ...parsedExif.exif,
+          ...workerResult.exif,
+          bitDepth: resolvedBitDepth,
+          rawParams: mergedRawParams,
+        },
+      };
+    } catch (err) {
+      librawWasmError = err instanceof Error ? err.message : String(err);
     }
   }
 
@@ -266,23 +741,26 @@ export async function loadLocalImageFile(file: File & { path?: string }): Promis
 
   const parsedExif = parseExifFromBuffer(buffer);
   let decodeBlob: Blob = file;
-  let formatLabel = (file.name.split('.').pop() || 'IMG').toUpperCase();
+  let formatLabel = extUpper;
   let explicitWidth = 0;
   let explicitHeight = 0;
+  let fallbackWarning: string | undefined;
 
   if (isRaw) {
     const largest = findLargestEmbeddedJpeg(buffer);
     if (!largest) {
       throw new Error(
-        `该 RAW 文件 (${formatLabel}) 未包含可直接解码的全分辨率内嵌预览图，请先转换为 DNG/TIFF`
+        `LibRaw WASM 显影失败 (${librawWasmError || 'unknown'})，且该 RAW 文件 (${formatLabel}) 未包含全分辨率内嵌预览图`
       );
     }
     decodeBlob = largest.blob;
     explicitWidth = largest.width;
     explicitHeight = largest.height;
     formatLabel = `RAW (${formatLabel})`;
+    fallbackWarning = librawWasmError
+      ? `LibRaw WASM 显影受限 (${librawWasmError})，已回退至内嵌 JPEG 预览`
+      : undefined;
   } else if (isTiff) {
-    // Try embedded JPEG inside TIFF if browser can't natively render TIFF
     formatLabel = 'TIFF';
   }
 
@@ -299,6 +777,47 @@ export async function loadLocalImageFile(file: File & { path?: string }): Promis
     const natW = explicitWidth > 0 ? explicitWidth : (img.naturalWidth || img.width);
     const natH = explicitHeight > 0 ? explicitHeight : (img.naturalHeight || img.height);
     const orientation = parsedExif.orientation;
+
+    // Fast path: if no orientation transform is needed and format is browser-native, preserve exact pixels without re-encoding
+    if (
+      orientation === 1 &&
+      (isRaw ||
+        file.type === 'image/jpeg' ||
+        file.type === 'image/png' ||
+        file.type === 'image/webp')
+    ) {
+      const directUrl = await blobToDataUrl(decodeBlob);
+      const mergedRawParams = isRaw
+        ? {
+            rawFormat: extUpper,
+            decodeEngine: 'embedded-preview' as const,
+            ...(fallbackWarning ? { decodeWarning: fallbackWarning } : {}),
+            effectiveWidth: natW,
+            effectiveHeight: natH,
+            ...(parsedExif.exif.rawParams || {}),
+          }
+        : parsedExif.exif.rawParams;
+      return {
+        dataUrl: directUrl,
+        width: natW,
+        height: natH,
+        name: file.name,
+        filePath: realPath,
+        decodeEngine: isRaw ? 'embedded-preview' : 'web',
+        warning: fallbackWarning,
+        exif: {
+          fileName: file.name,
+          fileFormat: formatLabel,
+          fileSizeBytes: file.size,
+          width: natW,
+          height: natH,
+          bitDepth: parsedExif.exif.bitDepth ?? (isRaw ? 14 : 8),
+          colorProfile: 'sRGB IEC61966-2.1',
+          ...parsedExif.exif,
+          ...(mergedRawParams ? { rawParams: mergedRawParams } : {}),
+        },
+      };
+    }
 
     const canvas = document.createElement('canvas');
     const swapped = orientation >= 5 && orientation <= 8;
@@ -336,30 +855,86 @@ export async function loadLocalImageFile(file: File & { path?: string }): Promis
 
     ctx.drawImage(img, 0, 0, natW, natH);
     const outMime =
-      file.type === 'image/png'
-        ? 'image/png'
-        : file.type === 'image/webp'
-          ? 'image/webp'
-          : 'image/png';
-    const dataUrl = canvas.toDataURL(outMime);
+      isRaw
+        ? 'image/jpeg'
+        : file.type === 'image/png'
+          ? 'image/png'
+          : file.type === 'image/webp'
+            ? 'image/webp'
+            : 'image/png';
+    const dataUrl = canvas.toDataURL(outMime, 0.96);
 
+    const mergedRawParams = isRaw
+      ? {
+          rawFormat: extUpper,
+          decodeEngine: 'embedded-preview' as const,
+          ...(fallbackWarning ? { decodeWarning: fallbackWarning } : {}),
+          effectiveWidth: canvas.width,
+          effectiveHeight: canvas.height,
+          ...(parsedExif.exif.rawParams || {}),
+        }
+      : parsedExif.exif.rawParams;
     return {
       dataUrl,
       width: canvas.width,
       height: canvas.height,
       name: file.name,
+      filePath: realPath,
+      decodeEngine: isRaw ? 'embedded-preview' : 'web',
+      warning: fallbackWarning,
       exif: {
         fileName: file.name,
         fileFormat: formatLabel,
         fileSizeBytes: file.size,
         width: canvas.width,
         height: canvas.height,
-        bitDepth: isRaw ? 14 : 8,
+        bitDepth: parsedExif.exif.bitDepth ?? (isRaw ? 14 : 8),
         colorProfile: 'sRGB IEC61966-2.1',
         ...parsedExif.exif,
+        ...(mergedRawParams ? { rawParams: mergedRawParams } : {}),
       },
     };
   } finally {
     URL.revokeObjectURL(objectUrl);
   }
+}
+
+/**
+ * Fast EXIF-only header scan for photography statistics without decoding full pixel buffers.
+ */
+export async function scanImageFileExifOnly(file: File): Promise<ExifMetadata> {
+  const lowerName = file.name.toLowerCase();
+  const extUpper = (file.name.split('.').pop() || 'IMG').toUpperCase();
+  const isRaw = RAW_EXTENSIONS.some((ext) => lowerName.endsWith(ext));
+  const isTiff = lowerName.endsWith('.tif') || lowerName.endsWith('.tiff');
+
+  const sliceSize = Math.min(file.size, 1024 * 1024);
+  const headerBuf = await file.slice(0, sliceSize).arrayBuffer();
+  const parsed = parseExifFromBuffer(headerBuf);
+
+  const formatLabel = isRaw ? `RAW (${extUpper})` : isTiff ? 'TIFF' : extUpper;
+  const fallbackDate = file.lastModified
+    ? new Date(file.lastModified).toISOString().slice(0, 19).replace('T', ' ').replace(/-/g, ':')
+    : undefined;
+
+  const rawParams = isRaw
+    ? {
+        rawFormat: extUpper,
+        decodeEngine: 'embedded-preview' as const,
+        ...(parsed.exif.rawParams || {}),
+      }
+    : parsed.exif.rawParams;
+
+  return {
+    fileName: file.name,
+    fileFormat: formatLabel,
+    fileSizeBytes: file.size,
+    width: parsed.exif.rawParams?.sensorWidth || 0,
+    height: parsed.exif.rawParams?.sensorHeight || 0,
+    bitDepth: parsed.exif.bitDepth ?? (isRaw ? 14 : 8),
+    colorProfile: parsed.exif.colorProfile || 'sRGB IEC61966-2.1',
+    ...parsed.exif,
+    dateTimeOriginal: parsed.exif.dateTimeOriginal || fallbackDate,
+    ...(rawParams ? { rawParams } : {}),
+  };
 }

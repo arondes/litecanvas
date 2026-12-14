@@ -29,11 +29,12 @@
 在 Windows 本地项目根目录打开 **PowerShell / 终端**：
 
 ### 1. 确保项目依赖与打包依赖完整
-你已经在本地安装过 Electron；为确保 `electron-builder` 能正常读取版本并执行打包，请在项目根目录执行：
+你可以通过内置初始化命令一键安装 Electron 与打包器，或在项目根目录手动执行：
 
 ```powershell
 npm install
-npm install -D electron electron-builder concurrently wait-on
+npm run electron:setup
+# 如需手动安装：npm install -D electron electron-builder
 ```
 
 > 若网络下载 Electron 二进制较慢，可在 PowerShell 中先设置国内镜像再安装：
@@ -55,8 +56,8 @@ npm run electron:build
 （如果只想快速测试免安装目录版而跳过安装程序压缩，也可运行 `npm run electron:pack`。）
 
 打包完成后，输出产物位于项目根目录下的 **`release/`** 文件夹：
-- `LiteCanvas Setup 1.1.0.exe` — Windows 安装程序（支持选择安装路径、创建桌面快捷方式、自动关联 `.lcp` 工程文件）
-- `LiteCanvas 1.1.0.exe` — 免安装绿色便携单文件 `.exe`（直接双击即可运行）
+- `LiteCanvas Setup 1.1.2.exe` — Windows 安装程序（支持选择安装路径、创建桌面快捷方式、自动关联 `.lcp` 工程文件）
+- `LiteCanvas 1.1.2.exe` — 免安装绿色便携单文件 `.exe`（直接双击即可运行）
 
 ---
 

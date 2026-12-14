@@ -1,20 +1,46 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Clock,
   Download,
+  Eye,
   FileCode2,
   FolderOpen,
   Link2,
   Link2Off,
+  Plus,
   RotateCcw,
+  Save,
+  ShieldCheck,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react';
+import {
+  type LoadedImageCache,
+  renderProjectToCanvas,
+} from '../engine/canvasRenderer';
+import {
+  BUILTIN_EXPORT_PRESETS,
+  computeScaledDimensionsForLongEdge,
+  DEFAULT_EXPORT_SETTINGS,
+  type ExportFormatOption,
+  type ExportPresetItem,
+  type ExportSettingsSnapshot,
+  formatBatchExportFilename,
+  loadCustomExportPresets,
+  loadLastExportSettings,
+  resolveExportExifSource,
+  saveCustomExportPresets,
+  saveLastExportSettings,
+  summarizeExportMetadataPolicy,
+} from '../engine/exportPresets';
 import { SAMPLE_PHOTOS } from '../utils/storage';
 import type {
   CanvasBackground,
   ColorSpaceProfile,
+  FilterPreset,
+  ProjectState,
   RecentFileEntry,
   SamplePhoto,
 } from '../types/editor';
@@ -312,16 +338,22 @@ export const OpenAssetModal: React.FC<{
                   onClick={() => onSelectRecent(rf)}
                   className="p-2 rounded-lg border border-white/[0.08] bg-[#14161B] hover:border-blue-500/60 flex items-center gap-2 text-left transition-colors"
                 >
-                  <img
-                    src={rf.thumbnailSrc}
-                    alt={rf.name}
-                    className="w-10 h-10 rounded object-cover bg-black/40 shrink-0"
-                  />
+                  {rf.thumbnailSrc ? (
+                    <img
+                      src={rf.thumbnailSrc}
+                      alt={rf.name}
+                      className="w-10 h-10 rounded object-cover bg-black/40 shrink-0"
+                    />
+                  ) : (
+                    <div className="w-10 h-10 rounded bg-black/40 border border-white/[0.06] flex items-center justify-center shrink-0 text-[#7D8594]">
+                      <FolderOpen className="w-4 h-4" />
+                    </div>
+                  )}
                   <div className="min-w-0">
                     <div className="text-[11px] font-medium text-white truncate">
                       {rf.name}
                     </div>
-                    <div className="text-[10px] font-mono-tabular text-[#8E96A4]">
+                    <div className="text-[10px] font-mono-tabular text-[#8E96A4] truncate">
                       {rf.width}×{rf.height} · {rf.format}
                     </div>
                   </div>
@@ -561,17 +593,29 @@ export interface ExportModalOptions {
   mode: 'single' | 'batch';
   batchIds: string[];
   filename: string;
-  format: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/tiff';
+  filenameTemplate?: string;
+  format: ExportFormatOption;
   quality: number;
   scale: number;
   targetWidth?: number;
   targetHeight?: number;
+  maxLongEdgePx?: number;
   dpi: number;
   bitDepth: 8 | 16;
   colorSpace: ColorSpaceProfile;
   embedIcc: boolean;
   preserveExif: boolean;
+  stripGps?: boolean;
+  exifSourceLayerId?: string | null;
   directoryHandle?: unknown;
+}
+
+export interface BatchExportProgressState {
+  total: number;
+  completed: number;
+  currentName: string;
+  cancelled: boolean;
+  failedItems: Array<{ id: string; title: string; error: string }>;
 }
 
 function estimateFileSize(
@@ -608,7 +652,14 @@ export const ExportModal: React.FC<{
   dpi: number;
   isExporting: boolean;
   initialBatchMode?: boolean;
+  initialBatchSelectedIds?: string[];
   batchItems?: Array<{ id: string; title: string; width: number; height: number }>;
+  projectState?: ProjectState;
+  imageCache?: LoadedImageCache;
+  presets?: FilterPreset[];
+  batchProgress?: BatchExportProgressState | null;
+  onCancelBatchExport?: () => void;
+  onRetryFailedBatch?: (failedIds: string[], opts: ExportModalOptions) => void;
   onClose: () => void;
   onExport: (opts: ExportModalOptions) => void;
 }> = ({
@@ -618,32 +669,111 @@ export const ExportModal: React.FC<{
   dpi: initialDpi,
   isExporting,
   initialBatchMode = false,
+  initialBatchSelectedIds,
   batchItems = [],
+  projectState,
+  imageCache,
+  presets = [],
+  batchProgress = null,
+  onCancelBatchExport,
+  onRetryFailedBatch,
   onClose,
   onExport,
 }) => {
+  const remembered = useMemo(
+    () => loadLastExportSettings() ?? DEFAULT_EXPORT_SETTINGS,
+    []
+  );
+
   const [mode, setMode] = useState<'single' | 'batch'>(
     initialBatchMode && batchItems.length > 1 ? 'batch' : 'single'
   );
   const [selectedBatchIds, setSelectedBatchIds] = useState<string[]>(() =>
-    batchItems.map((b) => b.id)
+    initialBatchSelectedIds && initialBatchSelectedIds.length > 0
+      ? initialBatchSelectedIds
+      : batchItems.map((b) => b.id)
   );
   const [filename, setFilename] = useState(projectName || 'LiteCanvas_导出');
-  const [format, setFormat] = useState<
-    'image/jpeg' | 'image/png' | 'image/webp' | 'image/tiff'
-  >('image/jpeg');
-  const [quality, setQuality] = useState(92);
-  const [sizeMode, setSizeMode] = useState<'original' | '2x' | 'custom'>('original');
+  const [filenameTemplate, setFilenameTemplate] = useState(
+    remembered.filenameTemplate || '{name}'
+  );
+  const [format, setFormat] = useState<ExportFormatOption>(remembered.format);
+  const [quality, setQuality] = useState(Math.round(remembered.quality * 100));
+  const [sizeMode, setSizeMode] = useState<
+    'original' | '2x' | 'long-edge' | 'custom'
+  >(
+    remembered.resizeMode === 'dimensions' && remembered.maxLongEdgePx
+      ? 'long-edge'
+      : remembered.scale === 2
+        ? '2x'
+        : 'original'
+  );
+  const [maxLongEdgePx, setMaxLongEdgePx] = useState(
+    remembered.maxLongEdgePx ?? 2048
+  );
   const [targetWidth, setTargetWidth] = useState(width);
   const [targetHeight, setTargetHeight] = useState(height);
   const [keepRatio, setKeepRatio] = useState(true);
-  const [dpi, setDpi] = useState(initialDpi || 72);
-  const [bitDepth, setBitDepth] = useState<8 | 16>(16);
-  const [colorSpace, setColorSpace] = useState<ColorSpaceProfile>('sRGB');
-  const [embedIcc, setEmbedIcc] = useState(true);
-  const [preserveExif, setPreserveExif] = useState(true);
+  const [dpi, setDpi] = useState(remembered.dpi || initialDpi || 72);
+  const [bitDepth, setBitDepth] = useState<8 | 16>(remembered.bitDepth || 16);
+  const [colorSpace, setColorSpace] = useState<ColorSpaceProfile>(
+    remembered.colorSpace || 'sRGB'
+  );
+  const [embedIcc, setEmbedIcc] = useState(remembered.embedIcc ?? true);
+  const [preserveExif, setPreserveExif] = useState(remembered.preserveExif ?? true);
+  const [stripGps, setStripGps] = useState(remembered.stripGps ?? true);
   const [directoryHandle, setDirectoryHandle] = useState<unknown>(null);
   const [dirName, setDirName] = useState<string>('');
+
+  const [customPresets, setCustomPresets] = useState<ExportPresetItem[]>(() =>
+    loadCustomExportPresets()
+  );
+  const [activePresetId, setActivePresetId] = useState<string | null>(null);
+  const [savingPreset, setSavingPreset] = useState(false);
+  const [newPresetName, setNewPresetName] = useState('');
+
+  const [previewOriginal, setPreviewOriginal] = useState(false);
+  const previewCanvasRef = useRef<HTMLCanvasElement>(null);
+
+  const exifResolved = useMemo(
+    () => (projectState ? resolveExportExifSource(projectState, null) : null),
+    [projectState]
+  );
+  const [selectedExifLayerId, setSelectedExifLayerId] = useState<string | null>(
+    () => exifResolved?.selectedLayerId ?? null
+  );
+
+  const activeExifResolution = useMemo(
+    () =>
+      projectState
+        ? resolveExportExifSource(projectState, selectedExifLayerId)
+        : null,
+    [projectState, selectedExifLayerId]
+  );
+
+  const metadataPolicy = useMemo(
+    () =>
+      summarizeExportMetadataPolicy(activeExifResolution?.exif, {
+        format,
+        preserveExif,
+        stripGps,
+        embedIcc,
+        colorSpace,
+      }),
+    [activeExifResolution, format, preserveExif, stripGps, embedIcc, colorSpace]
+  );
+
+  useEffect(() => {
+    if (!projectState || !imageCache || !previewCanvasRef.current) return;
+    renderProjectToCanvas(previewCanvasRef.current, projectState, imageCache, {
+      fullResolution: false,
+      maxPreviewDim: 420,
+      showOriginal: previewOriginal,
+      presets,
+      skipBackgroundFill:
+        format !== 'image/jpeg' && projectState.project.background === 'transparent',
+    });
+  }, [projectState, imageCache, presets, previewOriginal, format]);
 
   const aspect = width / Math.max(1, height);
   const isElectron =
@@ -651,18 +781,119 @@ export const ExportModal: React.FC<{
   const supportsDirectoryPicker =
     isElectron || (typeof window !== 'undefined' && 'showDirectoryPicker' in window);
 
+  const longEdgeDims = computeScaledDimensionsForLongEdge(
+    width,
+    height,
+    maxLongEdgePx
+  );
+
   const finalOutW =
     sizeMode === '2x'
       ? width * 2
-      : sizeMode === 'custom'
-        ? Math.max(16, targetWidth)
-        : width;
+      : sizeMode === 'long-edge'
+        ? longEdgeDims.width
+        : sizeMode === 'custom'
+          ? Math.max(16, targetWidth)
+          : width;
   const finalOutH =
     sizeMode === '2x'
       ? height * 2
-      : sizeMode === 'custom'
-        ? Math.max(16, targetHeight)
-        : height;
+      : sizeMode === 'long-edge'
+        ? longEdgeDims.height
+        : sizeMode === 'custom'
+          ? Math.max(16, targetHeight)
+          : height;
+
+  const allExportPresets = useMemo(
+    () => [...BUILTIN_EXPORT_PRESETS, ...customPresets],
+    [customPresets]
+  );
+
+  const applyExportPreset = (preset: ExportPresetItem) => {
+    const s = preset.settings;
+    setActivePresetId(preset.id);
+    setFormat(s.format);
+    setQuality(Math.round(s.quality * 100));
+    setDpi(s.dpi);
+    setBitDepth(s.bitDepth);
+    setColorSpace(s.colorSpace);
+    setEmbedIcc(s.embedIcc);
+    setPreserveExif(s.preserveExif);
+    setStripGps(s.stripGps);
+    if (s.filenameTemplate) {
+      setFilenameTemplate(s.filenameTemplate);
+    }
+    if (s.resizeMode === 'dimensions' && s.maxLongEdgePx) {
+      setSizeMode('long-edge');
+      setMaxLongEdgePx(s.maxLongEdgePx);
+    } else if (s.scale === 2) {
+      setSizeMode('2x');
+    } else {
+      setSizeMode('original');
+    }
+  };
+
+  const buildCurrentSettingsSnapshot = (): ExportSettingsSnapshot => ({
+    format,
+    quality: quality / 100,
+    scale: sizeMode === '2x' ? 2 : 1,
+    dpi: Math.max(1, dpi || 72),
+    bitDepth,
+    colorSpace,
+    embedIcc,
+    preserveExif,
+    stripGps,
+    resizeMode: sizeMode === 'long-edge' || sizeMode === 'custom' ? 'dimensions' : 'scale',
+    maxLongEdgePx: sizeMode === 'long-edge' ? maxLongEdgePx : undefined,
+    filenameTemplate,
+  });
+
+  const handleSaveCustomExportPreset = () => {
+    const trimmed = newPresetName.trim();
+    if (!trimmed) return;
+    const item: ExportPresetItem = {
+      id: `custom_exp_${Date.now()}`,
+      name: trimmed,
+      description: `${format.split('/')[1]?.toUpperCase()} · ${dpi} DPI · ${colorSpace}`,
+      settings: buildCurrentSettingsSnapshot(),
+    };
+    const next = [item, ...customPresets];
+    setCustomPresets(next);
+    saveCustomExportPresets(next);
+    setActivePresetId(item.id);
+    setNewPresetName('');
+    setSavingPreset(false);
+  };
+
+  const handleDeleteCustomExportPreset = (id: string) => {
+    const next = customPresets.filter((p) => p.id !== id);
+    setCustomPresets(next);
+    saveCustomExportPresets(next);
+    if (activePresetId === id) setActivePresetId(null);
+  };
+
+  const buildCurrentExportOptions = (): ExportModalOptions => ({
+    mode,
+    batchIds: selectedBatchIds,
+    filename: filename.trim() || 'LiteCanvas_导出',
+    filenameTemplate: filenameTemplate.trim() || '{name}',
+    format,
+    quality: quality / 100,
+    scale: sizeMode === '2x' ? 2 : 1,
+    targetWidth:
+      sizeMode === 'custom' || sizeMode === 'long-edge' ? finalOutW : undefined,
+    targetHeight:
+      sizeMode === 'custom' || sizeMode === 'long-edge' ? finalOutH : undefined,
+    maxLongEdgePx: sizeMode === 'long-edge' ? maxLongEdgePx : undefined,
+    dpi: Math.max(1, dpi || 72),
+    bitDepth,
+    colorSpace,
+    embedIcc,
+    preserveExif,
+    stripGps: preserveExif ? stripGps : false,
+    exifSourceLayerId: activeExifResolution?.selectedLayerId ?? null,
+    directoryHandle,
+  });
 
   const handlePickDirectory = async () => {
     try {
@@ -688,34 +919,27 @@ export const ExportModal: React.FC<{
     }
   };
 
+  const sampleBatchPreviewName = formatBatchExportFilename(filenameTemplate, {
+    baseName: batchItems[0]?.title || projectName || 'photo',
+    index: 0,
+    format,
+  });
+
   return (
     <ModalShell
       title={mode === 'batch' ? '批量导出照片' : '导出图片'}
       onClose={onClose}
-      maxWidthClass="max-w-xl"
+      maxWidthClass="max-w-2xl"
     >
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          onExport({
-            mode,
-            batchIds: selectedBatchIds,
-            filename: filename.trim() || 'LiteCanvas_导出',
-            format,
-            quality: quality / 100,
-            scale: sizeMode === '2x' ? 2 : 1,
-            targetWidth: sizeMode === 'custom' ? finalOutW : undefined,
-            targetHeight: sizeMode === 'custom' ? finalOutH : undefined,
-            dpi: Math.max(1, dpi || 72),
-            bitDepth,
-            colorSpace,
-            embedIcc,
-            preserveExif,
-            directoryHandle,
-          });
+          saveLastExportSettings(buildCurrentSettingsSnapshot());
+          onExport(buildCurrentExportOptions());
         }}
-        className="p-5 space-y-3.5 max-h-[84vh] overflow-y-auto studio-scroll"
+        className="flex flex-col max-h-[calc(100vh-5.5rem)]"
       >
+        <div className="p-4 space-y-3 flex-1 overflow-y-auto studio-scroll">
         {batchItems.length > 1 && (
           <div className="grid grid-cols-2 gap-1 p-1 bg-[#121418] rounded-lg">
             <button
@@ -743,69 +967,217 @@ export const ExportModal: React.FC<{
           </div>
         )}
 
-        {mode === 'single' ? (
-          <div className="space-y-1">
-            <label htmlFor="export-name" className="text-xs text-[#A0A8B5]">
-              文件名
-            </label>
-            <input
-              id="export-name"
-              type="text"
-              value={filename}
-              onChange={(e) => setFilename(e.target.value)}
-              className="w-full bg-[#121418] border border-white/[0.12] rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-blue-500"
-            />
-          </div>
-        ) : (
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between text-xs">
-              <span className="text-[#A0A8B5]">选择要批量导出的照片</span>
+        {/* Export Presets Row */}
+        <div className="space-y-1.5 p-2.5 rounded-lg bg-[#14161B] border border-white/[0.08]">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold text-[#9BA3B0]">
+              导出预设方案
+            </span>
+            {!savingPreset ? (
               <button
                 type="button"
-                onClick={() =>
-                  setSelectedBatchIds(
-                    selectedBatchIds.length === batchItems.length
-                      ? []
-                      : batchItems.map((b) => b.id)
-                  )
-                }
-                className="text-[11px] text-blue-400 hover:text-blue-300"
+                onClick={() => setSavingPreset(true)}
+                className="text-[11px] text-blue-400 hover:text-blue-300 flex items-center gap-1"
               >
-                {selectedBatchIds.length === batchItems.length ? '取消全选' : '全选'}
+                <Plus className="w-3 h-3" />
+                <span>存为导出预设</span>
+              </button>
+            ) : (
+              <div className="flex items-center gap-1">
+                <input
+                  type="text"
+                  autoFocus
+                  placeholder="预设名称..."
+                  value={newPresetName}
+                  onChange={(e) => setNewPresetName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleSaveCustomExportPreset();
+                    }
+                    if (e.key === 'Escape') setSavingPreset(false);
+                  }}
+                  className="bg-[#121418] border border-blue-500/60 rounded px-2 py-0.5 text-[11px] text-white w-28 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={handleSaveCustomExportPreset}
+                  className="px-2 py-0.5 rounded bg-blue-600 text-white text-[10px] font-medium"
+                >
+                  保存
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSavingPreset(false)}
+                  className="px-1.5 py-0.5 rounded bg-[#252934] text-[#9BA3B0] text-[10px]"
+                >
+                  取消
+                </button>
+              </div>
+            )}
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+            {allExportPresets.map((preset) => (
+              <div
+                key={preset.id}
+                className={`group flex items-center justify-between gap-1 px-2 py-1.5 rounded-md border text-[11px] transition-colors ${
+                  activePresetId === preset.id
+                    ? 'bg-blue-600/20 border-blue-500 text-white'
+                    : 'bg-[#1B1E25] border-white/[0.08] text-[#C8CDD6] hover:border-white/25'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => applyExportPreset(preset)}
+                  title={preset.description}
+                  className="text-left min-w-0 flex-1"
+                >
+                  <div className="font-medium leading-tight truncate">{preset.name}</div>
+                  <div className="text-[9px] text-[#8E96A4] leading-tight truncate">
+                    {preset.description}
+                  </div>
+                </button>
+                {!preset.builtin && (
+                  <button
+                    type="button"
+                    aria-label={`删除导出预设 ${preset.name}`}
+                    onClick={() => handleDeleteCustomExportPreset(preset.id)}
+                    className="p-0.5 rounded text-[#7D8594] hover:text-red-400 shrink-0"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Preview + Naming / Batch Checklist */}
+        <div className="grid grid-cols-1 md:grid-cols-[172px_1fr] gap-3 items-start">
+          {projectState && imageCache && (
+            <div className="p-2 rounded-lg bg-[#121418] border border-white/[0.08] space-y-1.5">
+              <div className="aspect-[4/3] w-full rounded bg-black/60 overflow-hidden flex items-center justify-center relative">
+                <canvas
+                  ref={previewCanvasRef}
+                  data-testid="export-preview-canvas"
+                  className="max-w-full max-h-full object-contain"
+                />
+                <span
+                  className={`absolute bottom-1 left-1 px-1.5 py-0.5 rounded text-[9px] font-semibold ${
+                    previewOriginal
+                      ? 'bg-amber-500 text-black'
+                      : 'bg-blue-600/85 text-white'
+                  }`}
+                >
+                  {previewOriginal ? '原图' : '调整后'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPreviewOriginal((v) => !v)}
+                className="w-full py-1 rounded bg-[#1E222B] hover:bg-[#272C37] text-[10px] text-[#D0D5DD] flex items-center justify-center gap-1"
+              >
+                <Eye className="w-3 h-3 text-blue-400" />
+                <span>{previewOriginal ? '查看调整后效果' : '对比原图效果'}</span>
               </button>
             </div>
-            <div className="max-h-28 overflow-y-auto studio-scroll bg-[#121418] border border-white/[0.08] rounded-lg p-2 space-y-1">
-              {batchItems.map((item) => {
-                const checked = selectedBatchIds.includes(item.id);
-                return (
-                  <label
-                    key={item.id}
-                    className="flex items-center justify-between gap-2 px-2 py-1 rounded hover:bg-white/[0.04] text-xs cursor-pointer"
+          )}
+
+          <div className={projectState && imageCache ? '' : 'md:col-span-2'}>
+            {mode === 'single' ? (
+              <div className="space-y-1.5">
+                <label htmlFor="export-name" className="text-xs text-[#A0A8B5]">
+                  文件名
+                </label>
+                <input
+                  id="export-name"
+                  type="text"
+                  value={filename}
+                  onChange={(e) => setFilename(e.target.value)}
+                  className="w-full bg-[#121418] border border-white/[0.12] rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-blue-500"
+                />
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-[#A0A8B5]">选择要批量导出的照片</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSelectedBatchIds(
+                        selectedBatchIds.length === batchItems.length
+                          ? []
+                          : batchItems.map((b) => b.id)
+                      )
+                    }
+                    className="text-[11px] text-blue-400 hover:text-blue-300"
                   >
-                    <span className="flex items-center gap-2 truncate">
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={(e) =>
-                          setSelectedBatchIds((prev) =>
-                            e.target.checked
-                              ? [...prev, item.id]
-                              : prev.filter((id) => id !== item.id)
-                          )
-                        }
-                        className="accent-blue-500"
-                      />
-                      <span className="truncate text-white">{item.title}</span>
+                    {selectedBatchIds.length === batchItems.length ? '取消全选' : '全选'}
+                  </button>
+                </div>
+                <div className="max-h-24 overflow-y-auto studio-scroll bg-[#121418] border border-white/[0.08] rounded-lg p-2 space-y-1">
+                  {batchItems.map((item) => {
+                    const checked = selectedBatchIds.includes(item.id);
+                    return (
+                      <label
+                        key={item.id}
+                        className="flex items-center justify-between gap-2 px-2 py-1 rounded hover:bg-white/[0.04] text-xs cursor-pointer"
+                      >
+                        <span className="flex items-center gap-2 truncate">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) =>
+                              setSelectedBatchIds((prev) =>
+                                e.target.checked
+                                  ? [...prev, item.id]
+                                  : prev.filter((id) => id !== item.id)
+                              )
+                            }
+                            className="accent-blue-500"
+                          />
+                          <span className="truncate text-white">{item.title}</span>
+                        </span>
+                        <span className="text-[10px] font-mono-tabular text-[#8E96A4] shrink-0">
+                          {item.width}×{item.height}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <label htmlFor="batch-name-tpl" className="text-[#A0A8B5]">
+                      批量命名模板（支持 {'{name}'} {'{index}'} {'{date}'}）
+                    </label>
+                    <span className="font-mono-tabular text-[#8E96A4] truncate max-w-[180px]">
+                      示例: {sampleBatchPreviewName}
                     </span>
-                    <span className="text-[10px] font-mono-tabular text-[#8E96A4] shrink-0">
-                      {item.width}×{item.height}
-                    </span>
-                  </label>
-                );
-              })}
-            </div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      id="batch-name-tpl"
+                      type="text"
+                      value={filenameTemplate}
+                      onChange={(e) => setFilenameTemplate(e.target.value)}
+                      className="flex-1 bg-[#121418] border border-white/[0.12] rounded-lg px-2.5 py-1.5 text-xs font-mono-tabular text-white focus:outline-none focus:border-blue-500"
+                    />
+                    {(['{name}_{index}', '{date}_{name}_{index}'] as const).map((tpl) => (
+                      <button
+                        key={tpl}
+                        type="button"
+                        onClick={() => setFilenameTemplate(tpl)}
+                        className="px-2 py-1 rounded bg-[#23262F] hover:bg-[#2E323E] text-[10px] font-mono-tabular text-[#C8CDD6]"
+                      >
+                        {tpl === '{name}_{index}' ? '序号' : '日期+序号'}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
-        )}
+        </div>
 
         <div className="space-y-1.5">
           <span className="text-xs text-[#A0A8B5] block">导出格式</span>
@@ -864,13 +1236,13 @@ export const ExportModal: React.FC<{
                   key={bd}
                   type="button"
                   onClick={() => setBitDepth(bd)}
-                  className={`py-1.5 text-xs font-medium rounded-lg border ${
+                  className={`py-1.5 px-2 text-xs font-medium rounded-lg border ${
                     bitDepth === bd
                       ? 'bg-blue-600/20 border-blue-500 text-white'
                       : 'bg-[#14161B] border-white/[0.08] text-[#A0A8B5]'
                   }`}
                 >
-                  {bd}-bit RGB{bd === 16 ? '（推荐后期）' : '（通用）'}
+                  {bd === 16 ? '16-bit 容器（8-bit 管线扩展）' : '8-bit RGB（通用）'}
                 </button>
               ))}
             </div>
@@ -879,12 +1251,13 @@ export const ExportModal: React.FC<{
 
         {/* Output Pixel Size */}
         <div className="space-y-2 p-3 rounded-lg bg-[#14161B] border border-white/[0.08]">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
             <span className="text-xs text-[#A0A8B5]">输出尺寸</span>
             <div className="flex items-center gap-1">
               {(
                 [
                   { id: 'original', label: '原始尺寸' },
+                  { id: 'long-edge', label: '限制长边' },
                   { id: '2x', label: '2× 放大' },
                   { id: 'custom', label: '自定义像素' },
                 ] as const
@@ -904,6 +1277,41 @@ export const ExportModal: React.FC<{
               ))}
             </div>
           </div>
+
+          {sizeMode === 'long-edge' && (
+            <div className="flex items-center gap-2 pt-1">
+              <label htmlFor="export-long-edge" className="text-[11px] text-[#8E96A4]">
+                长边上限 (px)
+              </label>
+              <input
+                id="export-long-edge"
+                type="number"
+                min={256}
+                max={12000}
+                value={maxLongEdgePx}
+                onChange={(e) =>
+                  setMaxLongEdgePx(
+                    Math.max(256, Math.min(12000, Number(e.target.value) || 2048))
+                  )
+                }
+                className="w-24 bg-[#121418] border border-white/[0.12] rounded px-2 py-1 text-xs font-mono-tabular text-white"
+              />
+              {[1200, 2048, 4096].map((px) => (
+                <button
+                  key={px}
+                  type="button"
+                  onClick={() => setMaxLongEdgePx(px)}
+                  className={`px-2 py-1 rounded text-[10px] font-mono-tabular ${
+                    maxLongEdgePx === px
+                      ? 'bg-blue-600 text-white'
+                      : 'bg-[#23262F] text-[#9BA3B0]'
+                  }`}
+                >
+                  {px}px
+                </button>
+              ))}
+            </div>
+          )}
 
           {sizeMode === 'custom' && mode === 'single' && (
             <div className="flex items-center gap-2 pt-1">
@@ -1026,83 +1434,246 @@ export const ExportModal: React.FC<{
           </div>
         </div>
 
-        {/* Metadata & Directory Picker */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-          <label className="flex items-center justify-between p-2.5 rounded-lg bg-[#14161B] border border-white/[0.06] text-xs cursor-pointer">
-            <span className="text-[#C8CDD6]">嵌入 ICC 色彩配置文件</span>
-            <input
-              type="checkbox"
-              checked={embedIcc}
-              onChange={(e) => setEmbedIcc(e.target.checked)}
-              className="accent-blue-500"
-            />
-          </label>
-          <label className="flex items-center justify-between p-2.5 rounded-lg bg-[#14161B] border border-white/[0.06] text-xs cursor-pointer">
-            <span className="text-[#C8CDD6]">保留相机 EXIF 信息</span>
-            <input
-              type="checkbox"
-              checked={preserveExif}
-              onChange={(e) => setPreserveExif(e.target.checked)}
-              className="accent-blue-500"
-            />
-          </label>
+        {/* Metadata Controls & Live Policy Visualization */}
+        <div className="space-y-2">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <label
+              className={`flex items-center justify-between p-2.5 rounded-lg bg-[#14161B] border border-white/[0.06] text-xs ${
+                format === 'image/webp' ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
+              }`}
+            >
+              <span className="text-[#C8CDD6]">嵌入 ICC 色彩配置文件</span>
+              <input
+                type="checkbox"
+                disabled={format === 'image/webp'}
+                checked={format === 'image/webp' ? false : embedIcc}
+                onChange={(e) => setEmbedIcc(e.target.checked)}
+                className="accent-blue-500"
+              />
+            </label>
+            <label
+              className={`flex items-center justify-between p-2.5 rounded-lg bg-[#14161B] border border-white/[0.06] text-xs ${
+                format === 'image/webp' ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
+              }`}
+            >
+              <span className="text-[#C8CDD6]">保留相机 EXIF 信息</span>
+              <input
+                type="checkbox"
+                disabled={format === 'image/webp'}
+                checked={format === 'image/webp' ? false : preserveExif}
+                onChange={(e) => setPreserveExif(e.target.checked)}
+                className="accent-blue-500"
+              />
+            </label>
+          </div>
+          {format !== 'image/webp' && preserveExif && (
+            <label className="flex items-center justify-between p-2.5 rounded-lg bg-[#14161B] border border-white/[0.06] text-xs cursor-pointer">
+              <span className="text-[#C8CDD6]">
+                移除 GPS 地理坐标隐私（保留相机/镜头 EXIF，不写入经纬度）
+              </span>
+              <input
+                type="checkbox"
+                checked={stripGps}
+                onChange={(e) => setStripGps(e.target.checked)}
+                className="accent-blue-500"
+              />
+            </label>
+          )}
+
+          {/* Metadata Policy Summary + Multi-layer EXIF Source Picker */}
+          <div
+            data-testid="export-metadata-policy"
+            className="p-2.5 rounded-lg bg-[#121418] border border-white/[0.08] space-y-1.5 text-[11px]"
+          >
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-1.5 text-[#C8CDD6] font-medium">
+                <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                <span>元数据与隐私策略预览</span>
+              </div>
+              <div className="flex items-center gap-1 flex-wrap">
+                {metadataPolicy.badges.map((b) => (
+                  <span
+                    key={b.label}
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
+                      b.tone === 'good'
+                        ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                        : b.tone === 'warn'
+                          ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                          : 'bg-white/10 text-[#A0A8B5]'
+                    }`}
+                  >
+                    {b.label}
+                  </span>
+                ))}
+              </div>
+            </div>
+            <div className="text-[10px] text-[#8E96A4] space-y-0.5">
+              <div>EXIF：{metadataPolicy.exifStatus}</div>
+              <div>位置隐私：{metadataPolicy.gpsStatus}</div>
+              <div>色彩描述：{metadataPolicy.iccStatus}</div>
+            </div>
+            {mode === 'single' &&
+              activeExifResolution &&
+              activeExifResolution.candidates.length > 1 && (
+                <div className="pt-1 flex items-center justify-between gap-2 border-t border-white/[0.06]">
+                  <label
+                    htmlFor="export-exif-source"
+                    className="text-[10px] text-[#9BA3B0] shrink-0"
+                  >
+                    多图层 EXIF 来源：
+                  </label>
+                  <select
+                    id="export-exif-source"
+                    value={activeExifResolution.selectedLayerId || ''}
+                    onChange={(e) => setSelectedExifLayerId(e.target.value)}
+                    className="flex-1 min-w-0 bg-[#1B1E25] border border-white/[0.12] rounded px-2 py-0.5 text-[10px] text-white"
+                  >
+                    {activeExifResolution.candidates.map((cand) => (
+                      <option key={cand.layerId} value={cand.layerId}>
+                        {cand.layerName} ({cand.summary})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+          </div>
         </div>
 
-        <div className="p-3 rounded-lg bg-[#14161B] border border-white/[0.06] flex items-center justify-between gap-2 text-xs">
-          <div className="space-y-0.5">
-            <span className="text-[#8E96A4] block text-[11px]">
-              输出规格预览 · 估计文件大小：
-              <strong className="text-white font-mono-tabular">
-                {estimateFileSize(
-                  finalOutW,
-                  finalOutH,
-                  format,
-                  quality,
-                  bitDepth
-                )}
-              </strong>
-            </span>
-            <span className="font-mono-tabular text-white font-medium">
-              {mode === 'batch'
-                ? `${selectedBatchIds.length} 张照片 · ${dpi} DPI · ${colorSpace}`
-                : `${finalOutW} × ${finalOutH} px · ${dpi} DPI · ${colorSpace}`}
-              {format === 'image/tiff' ? ` · ${bitDepth}-bit` : ''}
-            </span>
+        {/* Batch Progress / Failed Item Retry Bar */}
+        {batchProgress && (
+          <div
+            data-testid="batch-export-progress"
+            className="p-3 rounded-lg bg-[#121418] border border-blue-500/30 space-y-2 text-xs"
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-white font-medium">
+                {batchProgress.cancelled
+                  ? '批量导出已取消'
+                  : isExporting
+                    ? `正在导出：${batchProgress.currentName}`
+                    : `批量导出完成：${batchProgress.completed}/${batchProgress.total}`}
+              </span>
+              <span className="font-mono-tabular text-[#9BA3B0]">
+                {batchProgress.completed}/{batchProgress.total}
+              </span>
+            </div>
+            <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
+              <div
+                className="h-full bg-blue-500 transition-all"
+                style={{
+                  width: `${
+                    batchProgress.total > 0
+                      ? Math.round(
+                          (batchProgress.completed / batchProgress.total) * 100
+                        )
+                      : 0
+                  }%`,
+                }}
+              />
+            </div>
+            {isExporting && onCancelBatchExport && (
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={onCancelBatchExport}
+                  className="px-2.5 py-1 rounded bg-rose-600/20 border border-rose-500/40 text-[11px] text-rose-200 hover:bg-rose-600/35"
+                >
+                  取消剩余导出
+                </button>
+              </div>
+            )}
+            {!isExporting && batchProgress.failedItems.length > 0 && (
+              <div className="space-y-1.5 pt-1 border-t border-white/[0.08]">
+                <div className="flex items-center justify-between text-[11px] text-amber-300">
+                  <span>以下 {batchProgress.failedItems.length} 张导出失败：</span>
+                  {onRetryFailedBatch && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onRetryFailedBatch(
+                          batchProgress.failedItems.map((f) => f.id),
+                          buildCurrentExportOptions()
+                        )
+                      }
+                      className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-200 hover:bg-amber-500/35"
+                    >
+                      重试失败项
+                    </button>
+                  )}
+                </div>
+                {batchProgress.failedItems.map((f) => (
+                  <div
+                    key={f.id}
+                    className="text-[10px] text-[#C8CDD6] truncate"
+                  >
+                    • {f.title}：{f.error}
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
-          {supportsDirectoryPicker && (
+        )}
+
+        </div>
+
+        {/* Sticky Export Action Footer */}
+        <div className="px-4 py-3 border-t border-white/[0.08] bg-[#14171D] space-y-2.5 shrink-0">
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <div className="space-y-0.5 min-w-0">
+              <span className="text-[#8E96A4] block text-[11px]">
+                输出规格预览 · 估计文件大小：
+                <strong className="text-white font-mono-tabular">
+                  {estimateFileSize(
+                    finalOutW,
+                    finalOutH,
+                    format,
+                    quality,
+                    bitDepth
+                  )}
+                </strong>
+              </span>
+              <span className="font-mono-tabular text-white font-medium block truncate">
+                {mode === 'batch'
+                  ? `${selectedBatchIds.length} 张照片 · ${dpi} DPI · ${colorSpace}`
+                  : `${finalOutW} × ${finalOutH} px · ${dpi} DPI · ${colorSpace}`}
+                {format === 'image/tiff' ? ` · ${bitDepth}-bit` : ''}
+              </span>
+            </div>
+            {supportsDirectoryPicker && (
+              <button
+                type="button"
+                onClick={handlePickDirectory}
+                className="px-2.5 py-1.5 rounded bg-[#23262F] hover:bg-[#2F3340] border border-white/[0.08] text-[11px] text-[#E4E7EC] flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+                <span>{dirName ? `目录: ${dirName}` : '选择输出目录...'}</span>
+              </button>
+            )}
+          </div>
+
+          <div className="flex justify-end gap-2">
             <button
               type="button"
-              onClick={handlePickDirectory}
-              className="px-2.5 py-1.5 rounded bg-[#23262F] hover:bg-[#2F3340] border border-white/[0.08] text-[11px] text-[#E4E7EC] flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              onClick={onClose}
+              className="px-4 py-1.5 text-xs rounded-lg bg-[#252934] hover:bg-[#2F3442] text-[#D0D5DD]"
             >
-              <FolderOpen className="w-3.5 h-3.5" />
-              <span>{dirName ? `目录: ${dirName}` : '选择输出目录...'}</span>
+              取消
             </button>
-          )}
-        </div>
-
-        <div className="pt-1 flex justify-end gap-2">
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-4 py-2 text-xs rounded-lg bg-[#252934] hover:bg-[#2F3442] text-[#D0D5DD]"
-          >
-            取消
-          </button>
-          <button
-            type="submit"
-            disabled={isExporting || (mode === 'batch' && selectedBatchIds.length === 0)}
-            className="px-4 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white flex items-center gap-1.5"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>
-              {isExporting
-                ? '正在生成...'
-                : mode === 'batch'
-                  ? `批量导出 (${selectedBatchIds.length})`
-                  : '导出并保存'}
-            </span>
-          </button>
+            <button
+              type="submit"
+              disabled={isExporting || (mode === 'batch' && selectedBatchIds.length === 0)}
+              className="px-4 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white flex items-center gap-1.5"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>
+                {isExporting
+                  ? '正在导出...'
+                  : mode === 'batch'
+                    ? `批量导出 (${selectedBatchIds.length})`
+                    : '导出并保存'}
+              </span>
+            </button>
+          </div>
         </div>
       </form>
     </ModalShell>
@@ -1114,23 +1685,31 @@ const SHORTCUT_LIST = [
   { keys: 'Ctrl + O', desc: '打开图片 / RAW 或示例图库' },
   { keys: 'Ctrl + S', desc: '保存项目文件 (.lcp)' },
   { keys: 'Ctrl + E', desc: '导出当前照片 / 批量导出' },
+  { keys: 'Ctrl + Shift + E', desc: '使用上次参数快速再次导出' },
   { keys: 'Ctrl + Z / Ctrl + Y', desc: '撤销 / 重做操作' },
   { keys: 'Ctrl + + / Ctrl + -', desc: '放大 / 缩小画布' },
   { keys: 'Ctrl + 0 / Ctrl + 1', desc: '适应窗口 / 100% 原始比例' },
   { keys: 'Alt + ← / Alt + →', desc: '切换到上一张 / 下一张照片' },
+  { keys: 'Shift + C', desc: '打开多图比较与选片模式 (A/B·并排·闪烁·多图细节)' },
+  { keys: 'Shift + G', desc: '打开联系表（Contact Sheet）与照片索引（支持 PDF 导出）' },
+  { keys: 'Shift + L', desc: '打开摄影拼图与作品排版工坊（双联画/三联画/作品集/白边/接触印）' },
+  { keys: 'Shift + I', desc: '打开摄影统计与拍摄参数分布 (焦段/光圈/ISO/快门/镜头/场次)' },
   { keys: 'Space + 拖动', desc: '平移查看画布不同区域' },
-  { keys: '反斜杠键 \\', desc: '快速切换原图对比模式' },
+  { keys: '反引号键 ` (按住)', desc: '临时预览原图，松开按键即刻恢复' },
+  { keys: '反斜杠键 \\ / Shift + \\', desc: '快速切换原图对比 / 循环切换对比模式' },
+  { keys: 'P / X / U (选片模式)', desc: '标记照片为 精选 / 淘汰 / 取消标记，1–5 设星级，Space 闪烁切换' },
   { keys: 'W / I / K / S', desc: '白平衡吸管 / 取色器 / 修复画笔 / 仿制图章' },
   { keys: 'G / J / B / E', desc: '线性渐变 / 径向渐变 / 画笔 / 橡皮擦' },
   { keys: 'V / C / T / U / H', desc: '移动 / 裁剪 / 文字 / 形状 / 抓手' },
   { keys: 'Delete', desc: '删除当前选中图层' },
+  { keys: 'Ctrl + 点击缩略图', desc: '多选胶片栏照片（用于堆栈、比较选片或批量同步调色）' },
 ];
 
 export const ShortcutsModal: React.FC<{ onClose: () => void }> = ({
   onClose,
 }) => {
   return (
-    <ModalShell title="LiteCanvas 快捷键与操作指南" onClose={onClose}>
+    <ModalShell title="LiteCanvas v1.1.2 · 快捷键与操作指南" onClose={onClose}>
       <div className="p-5 space-y-3">
         <div className="divide-y divide-white/[0.06] max-h-[65vh] overflow-y-auto studio-scroll">
           {SHORTCUT_LIST.map((item) => (
@@ -1145,7 +1724,10 @@ export const ShortcutsModal: React.FC<{ onClose: () => void }> = ({
             </div>
           ))}
         </div>
-        <div className="pt-2 flex justify-end">
+        <div className="pt-2 flex items-center justify-between gap-3">
+          <span className="text-[11px] text-[#8E96A4]">
+            当前版本 v1.1.2 · 纯本地非破坏性工作台
+          </span>
           <button
             type="button"
             onClick={onClose}
@@ -1202,6 +1784,69 @@ export const CrashRecoveryModal: React.FC<{
           >
             <RotateCcw className="w-3.5 h-3.5" />
             <span>恢复上次编辑状态</span>
+          </button>
+        </div>
+      </div>
+    </ModalShell>
+  );
+};
+
+/* ---------------- 7. Dirty Tab Close Confirmation Modal ---------------- */
+export const DirtyCloseConfirmModal: React.FC<{
+  dirtyDocNames: string[];
+  mode: 'single' | 'batch-reject';
+  onSaveAndClose: () => void;
+  onDiscardAndClose: () => void;
+  onCancel: () => void;
+}> = ({ dirtyDocNames, mode, onSaveAndClose, onDiscardAndClose, onCancel }) => {
+  const title =
+    mode === 'batch-reject' ? '确认移除未保存的淘汰照片？' : '关闭前是否保存项目更改？';
+  const summaryNames =
+    dirtyDocNames.length <= 3
+      ? dirtyDocNames.join('、')
+      : `${dirtyDocNames.slice(0, 3).join('、')} 等 ${dirtyDocNames.length} 个标签页`;
+
+  return (
+    <ModalShell title={title} onClose={onCancel}>
+      <div className="p-5 space-y-4">
+        <div className="flex items-start gap-3 p-3 rounded-lg bg-amber-500/10 border border-amber-500/30">
+          <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+          <div className="space-y-1 text-xs leading-relaxed">
+            <div className="font-semibold text-amber-100">
+              {mode === 'batch-reject'
+                ? '以下淘汰照片包含尚未保存为 .lcp 项目的编辑更改：'
+                : '当前文档包含尚未保存为 .lcp 项目的编辑更改：'}
+            </div>
+            <div className="text-[#D0D5DD] break-all">{summaryNames}</div>
+            <div className="text-[#9BA3B0]">
+              仅导出成品图片不会保存图层与调色参数，直接关闭将丢失本次未归档编辑。
+            </div>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap justify-end gap-2">
+          <button
+            type="button"
+            onClick={onCancel}
+            className="px-3.5 py-2 text-xs rounded-lg bg-[#252934] hover:bg-[#2F3442] text-[#D0D5DD]"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            onClick={onDiscardAndClose}
+            className="px-3.5 py-2 text-xs font-medium rounded-lg bg-red-600/20 hover:bg-red-600/35 border border-red-500/40 text-red-200 flex items-center gap-1.5"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            <span>不保存直接关闭</span>
+          </button>
+          <button
+            type="button"
+            onClick={onSaveAndClose}
+            className="px-3.5 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 text-white flex items-center gap-1.5"
+          >
+            <Save className="w-3.5 h-3.5" />
+            <span>保存 .lcp 并关闭</span>
           </button>
         </div>
       </div>

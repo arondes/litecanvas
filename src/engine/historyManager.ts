@@ -68,7 +68,9 @@ export function areEditStatesEqual(
     a.project.height !== b.project.height ||
     a.project.dpi !== b.project.dpi ||
     a.project.background !== b.project.background ||
-    a.project.name !== b.project.name
+    a.project.name !== b.project.name ||
+    (a.project.cullFlag ?? 'unflagged') !== (b.project.cullFlag ?? 'unflagged') ||
+    (a.project.colorLabel ?? 'none') !== (b.project.colorLabel ?? 'none')
   ) {
     return false;
   }
@@ -93,6 +95,8 @@ const ADJ_LABELS: Array<{ key: keyof Adjustments; label: string; unit?: string }
   { key: 'vibrance', label: '自然饱和度' },
   { key: 'saturation', label: '饱和度' },
   { key: 'clarity', label: '清晰度' },
+  { key: 'texture', label: '纹理' },
+  { key: 'dehaze', label: '去雾' },
   { key: 'sharpen', label: '锐化' },
   { key: 'denoiseLuma', label: '亮度降噪' },
   { key: 'denoiseColor', label: '色彩降噪' },
@@ -182,12 +186,34 @@ export function computeEditDeltaSummary(
       return `修复笔触 共 ${rNext} 笔`;
     }
 
+    // Check 3-way Color Grading diffs
+    if (JSON.stringify(beforeImg.colorGrading ?? null) !== JSON.stringify(afterImg.colorGrading ?? null)) {
+      const cg = afterImg.colorGrading;
+      if (!cg) return '重置三向色彩分级';
+      return `混合 ${cg.blending}% · 平衡 ${cg.balance > 0 ? '+' : ''}${cg.balance}`;
+    }
+
+    // Check Point Color diffs
+    if (JSON.stringify(beforeImg.pointColors ?? []) !== JSON.stringify(afterImg.pointColors ?? [])) {
+      const cnt = afterImg.pointColors?.length ?? 0;
+      return cnt > 0 ? `点颜色 共 ${cnt} 组` : '清空点颜色';
+    }
+
     // Check Film Lab diffs
     const fPrev = beforeImg.filmLab;
     const fNext = afterImg.filmLab;
     if (JSON.stringify(fPrev ?? null) !== JSON.stringify(fNext ?? null)) {
       if (isFilmLabNeutral(fNext)) {
         return fNext?.enabled === false ? '已关闭胶片实验室效果' : '恢复无胶片模拟';
+      }
+      if (
+        (fPrev?.effects.bloom.intensity !== fNext?.effects.bloom.intensity ||
+          fPrev?.effects.bloom.enabled !== fNext?.effects.bloom.enabled) &&
+        fNext
+      ) {
+        return fNext.effects.bloom.enabled
+          ? `高光弥散 ${fNext.effects.bloom.intensity}%`
+          : '关闭高光弥散';
       }
       if (fPrev?.presetId !== fNext?.presetId && fNext?.presetId) {
         const found = BUILTIN_FILM_PRESETS.find((p) => p.id === fNext.presetId);
@@ -206,6 +232,24 @@ export function computeEditDeltaSummary(
     }
   }
 
+  if (actionType === 'cull_flag_change' || (beforeState.project.cullFlag ?? 'unflagged') !== (afterState.project.cullFlag ?? 'unflagged')) {
+    const flagMap = { pick: '精选 (Pick)', reject: '淘汰 (Reject)', unflagged: '未标记' } as const;
+    return `选片旗标: ${flagMap[afterState.project.cullFlag ?? 'unflagged']}`;
+  }
+  if (actionType === 'color_label_change' || (beforeState.project.colorLabel ?? 'none') !== (afterState.project.colorLabel ?? 'none')) {
+    const colorMap = {
+      none: '无标签',
+      red: '红色',
+      yellow: '黄色',
+      green: '绿色',
+      blue: '蓝色',
+      purple: '紫色',
+    } as const;
+    return `颜色标签: ${colorMap[afterState.project.colorLabel ?? 'none']}`;
+  }
+  if (actionType === 'rating_change' || (beforeImg?.rating ?? 0) !== (afterImg?.rating ?? 0)) {
+    return `星级评定 ${beforeImg?.rating ?? 0}★ → ${afterImg?.rating ?? 0}★`;
+  }
   if (actionType === 'rotate_canvas') return '画布旋转';
   if (actionType === 'flip_canvas') return '画布镜像';
   if (actionType === 'apply_snapshot') return '应用快照方案';

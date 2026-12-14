@@ -1,12 +1,161 @@
-const { app, BrowserWindow, ipcMain, dialog, Menu } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, Menu, session } = require('electron');
 const path = require('path');
 const fs = require('fs/promises');
 const fsSync = require('fs');
 const { spawn } = require('child_process');
+const { Worker } = require('worker_threads');
+const { pathToFileURL } = require('url');
 
 const isDev = !app.isPackaged;
 let mainWindow = null;
 let pendingLcpPath = null;
+
+const MAX_READ_BYTES = 512 * 1024 * 1024; // 512 MB for RAW / image input
+const MAX_WRITE_BYTES = 64 * 1024 * 1024; // 64 MB for export / .lcp output
+
+const STANDARD_IMAGE_EXTENSIONS = new Set([
+  '.jpg',
+  '.jpeg',
+  '.png',
+  '.webp',
+  '.bmp',
+  '.tif',
+  '.tiff',
+]);
+
+const RAW_EXTENSIONS = new Set([
+  '.nef',
+  '.arw',
+  '.cr2',
+  '.cr3',
+  '.raf',
+  '.dng',
+  '.orf',
+  '.rw2',
+  '.pef',
+]);
+
+const PROJECT_EXTENSIONS = new Set(['.lcp']);
+
+// Strict path allowlists populated only by OS dialogs, launch args, or webUtils-verified drops
+const authorizedFiles = new Set();
+const authorizedDirs = new Set();
+
+const distIndexPath = path.resolve(__dirname, '..', 'dist', 'index.html');
+const distIndexUrl = pathToFileURL(distIndexPath).href;
+
+function isTrustedOriginUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl) return false;
+  const cleanUrl = rawUrl.split('#')[0].split('?')[0];
+  if (isDev) {
+    return (
+      cleanUrl.startsWith('http://localhost:3000/') ||
+      cleanUrl === 'http://localhost:3000' ||
+      cleanUrl.startsWith('http://127.0.0.1:3000/') ||
+      cleanUrl === 'http://127.0.0.1:3000'
+    );
+  }
+  return cleanUrl === distIndexUrl;
+}
+
+function assertTrustedSender(event) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    throw new Error('主窗口尚未就绪');
+  }
+  if (event.sender !== mainWindow.webContents) {
+    throw new Error('未授权的 IPC 调用来源');
+  }
+  const frameUrl = event.senderFrame?.url || event.sender.getURL();
+  if (!isTrustedOriginUrl(frameUrl)) {
+    throw new Error('已拦截来自不受信任源页面的桌面 IPC 调用');
+  }
+}
+
+async function authorizeExistingFilePath(rawPath, allowedExtensions) {
+  if (typeof rawPath !== 'string' || !rawPath || rawPath.includes('\0')) return null;
+  const resolved = path.resolve(rawPath);
+  const ext = path.extname(resolved).toLowerCase();
+  if (!allowedExtensions.has(ext)) return null;
+
+  const real = await fs.realpath(resolved);
+  const stat = await fs.stat(real);
+  if (!stat.isFile() || stat.size > MAX_READ_BYTES) return null;
+  authorizedFiles.add(real);
+  return real;
+}
+
+async function resolveAuthorizedFilePath(rawPath, allowedExtensions) {
+  if (typeof rawPath !== 'string' || !rawPath || rawPath.includes('\0')) {
+    throw new Error('文件路径无效');
+  }
+  const resolved = path.resolve(rawPath);
+  const real = await fs.realpath(resolved);
+  if (!authorizedFiles.has(real)) {
+    throw new Error('拒绝访问未经用户授权的文件路径');
+  }
+  const ext = path.extname(real).toLowerCase();
+  if (!allowedExtensions.has(ext)) {
+    throw new Error(`不支持的文件扩展名: ${ext || 'unknown'}`);
+  }
+  const stat = await fs.stat(real);
+  if (!stat.isFile()) {
+    throw new Error('目标路径不是有效文件');
+  }
+  if (stat.size > MAX_READ_BYTES) {
+    throw new Error(`文件超出 512 MB 安全读取限制 (${Math.round(stat.size / 1024 / 1024)} MB)`);
+  }
+  return { realPath: real, stat };
+}
+
+/* ---------- Persistent Off-Thread RAW Worker ---------- */
+let rawWorker = null;
+let rawWorkerReqId = 1;
+const rawWorkerPending = new Map();
+
+function getRawWorker() {
+  if (!rawWorker) {
+    const workerPath = path.join(__dirname, 'rawWorker.cjs');
+    rawWorker = new Worker(workerPath);
+    rawWorker.on('message', (msg) => {
+      const job = rawWorkerPending.get(msg.id);
+      if (!job) return;
+      rawWorkerPending.delete(msg.id);
+      clearTimeout(job.timer);
+      if (msg.ok) {
+        job.resolve(msg);
+      } else {
+        job.reject(new Error(msg.error || 'RAW Worker 执行失败'));
+      }
+    });
+    rawWorker.on('error', (err) => {
+      for (const [id, job] of rawWorkerPending.entries()) {
+        clearTimeout(job.timer);
+        job.reject(err);
+        rawWorkerPending.delete(id);
+      }
+      rawWorker = null;
+    });
+    rawWorker.on('exit', () => {
+      rawWorker = null;
+    });
+  }
+  return rawWorker;
+}
+
+function runRawWorkerTask(payload, transferList = [], timeoutMs = 90_000) {
+  const worker = getRawWorker();
+  const id = rawWorkerReqId++;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      if (rawWorkerPending.has(id)) {
+        rawWorkerPending.delete(id);
+        reject(new Error('桌面 RAW 解码任务超时'));
+      }
+    }, timeoutMs);
+    rawWorkerPending.set(id, { resolve, reject, timer });
+    worker.postMessage({ id, ...payload }, transferList);
+  });
+}
 
 function extractLcpArg(argv) {
   for (const arg of argv) {
@@ -20,12 +169,32 @@ function extractLcpArg(argv) {
 async function dispatchLcpFileToRenderer(filePath) {
   if (!filePath || !mainWindow || mainWindow.isDestroyed()) return;
   try {
-    const content = await fs.readFile(filePath, 'utf-8');
-    const fileName = path.basename(filePath);
+    const real = await authorizeExistingFilePath(filePath, PROJECT_EXTENSIONS);
+    if (!real) return;
+    const stat = await fs.stat(real);
+    if (stat.size > MAX_WRITE_BYTES) return;
+    const content = await fs.readFile(real, 'utf-8');
+    const fileName = path.basename(real);
     mainWindow.webContents.send('desktop:openLcpFile', { fileName, content });
   } catch {
     // Ignore unreadable file argument
   }
+}
+
+function installSecurityPolicies() {
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    if (!isTrustedOriginUrl(details.url)) {
+      callback({ responseHeaders: details.responseHeaders });
+      return;
+    }
+    const csp = isDev
+      ? "default-src 'self' http://localhost:3000; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' http://localhost:3000; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' data: blob: http://localhost:3000 ws://localhost:3000; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+      : "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' data: blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+
+    const headers = { ...(details.responseHeaders || {}) };
+    headers['Content-Security-Policy'] = [csp];
+    callback({ responseHeaders: headers });
+  });
 }
 
 function createWindow() {
@@ -41,16 +210,25 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      webSecurity: true,
     },
   });
 
   // Hide default OS menu bar; the app renders its own studio menu bar
   Menu.setApplicationMenu(null);
 
+  // Lock navigation & external window creation
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    if (!isTrustedOriginUrl(targetUrl)) {
+      event.preventDefault();
+    }
+  });
+
   if (isDev) {
     mainWindow.loadURL('http://localhost:3000');
   } else {
-    mainWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
+    mainWindow.loadFile(distIndexPath);
   }
 
   mainWindow.webContents.once('did-finish-load', () => {
@@ -95,30 +273,88 @@ if (!gotLock) {
     }
   });
 
-  ipcMain.handle('desktop:pickDirectory', async () => {
+  ipcMain.handle('desktop:pickDirectory', async (event) => {
+    assertTrustedSender(event);
     const res = await dialog.showOpenDialog(mainWindow ?? undefined, {
       title: '选择导出目录',
       properties: ['openDirectory', 'createDirectory'],
     });
     if (res.canceled || res.filePaths.length === 0) return null;
-    return res.filePaths[0];
+    const realDir = await fs.realpath(path.resolve(res.filePaths[0]));
+    authorizedDirs.add(realDir);
+    return realDir;
   });
 
-  ipcMain.handle('desktop:writeFile', async (_event, payload) => {
-    const dirPath = String(payload?.dirPath ?? '');
-    const rawName = String(payload?.fileName ?? 'export.jpg');
-    const safeName = path.basename(rawName).replace(/[\\/:*?"<>|]/g, '_') || 'export.jpg';
-    const stat = await fs.stat(dirPath);
+  ipcMain.handle('desktop:authorizeDroppedFile', async (event, filePath) => {
+    assertTrustedSender(event);
+    if (typeof filePath !== 'string' || !filePath) return null;
+    const allAllowed = new Set([
+      ...STANDARD_IMAGE_EXTENSIONS,
+      ...RAW_EXTENSIONS,
+      ...PROJECT_EXTENSIONS,
+    ]);
+    return authorizeExistingFilePath(filePath, allAllowed);
+  });
+
+  async function resolveUniqueOutputPath(dirPath, safeName) {
+    const parsed = path.parse(safeName);
+    const stem = parsed.name || 'export';
+    const ext = parsed.ext || '.jpg';
+    let candidate = path.join(dirPath, `${stem}${ext}`);
+    let index = 2;
+    while (index < 10_000) {
+      try {
+        await fs.access(candidate);
+        candidate = path.join(dirPath, `${stem} (${index})${ext}`);
+        index += 1;
+      } catch {
+        return candidate;
+      }
+    }
+    return path.join(dirPath, `${stem}_${Date.now()}${ext}`);
+  }
+
+  ipcMain.handle('desktop:writeFile', async (event, payload) => {
+    assertTrustedSender(event);
+    const rawDir = String(payload?.dirPath ?? '');
+    if (!rawDir || rawDir.includes('\0')) {
+      throw new Error('所选输出目录无效');
+    }
+    const realDir = await fs.realpath(path.resolve(rawDir));
+    if (!authorizedDirs.has(realDir)) {
+      throw new Error('拒绝写入未经用户授权的目录');
+    }
+    const stat = await fs.stat(realDir);
     if (!stat.isDirectory()) {
       throw new Error('所选输出目录无效或不存在');
     }
-    const fullPath = path.join(dirPath, safeName);
-    await fs.writeFile(fullPath, Buffer.from(payload.data));
+
+    const buf = Buffer.from(payload?.data || []);
+    if (buf.byteLength === 0 || buf.byteLength > MAX_WRITE_BYTES) {
+      throw new Error('导出文件体积超出允许范围 (max 64 MB)');
+    }
+
+    const rawName = String(payload?.fileName ?? 'export.jpg');
+    const safeName = path.basename(rawName).replace(/[\\/:*?"<>|]/g, '_') || 'export.jpg';
+    const fullPath = payload?.deduplicate
+      ? await resolveUniqueOutputPath(realDir, safeName)
+      : path.join(realDir, safeName);
+
+    if (!fullPath.startsWith(realDir + path.sep)) {
+      throw new Error('输出路径越界校验失败');
+    }
+
+    await fs.writeFile(fullPath, buf);
     return { filePath: fullPath };
   });
 
-  ipcMain.handle('desktop:saveFileDialog', async (_event, payload) => {
-    const defaultName = String(payload?.defaultName ?? 'LiteCanvas_导出');
+  ipcMain.handle('desktop:saveFileDialog', async (event, payload) => {
+    assertTrustedSender(event);
+    const buf = Buffer.from(payload?.data || []);
+    if (buf.byteLength === 0 || buf.byteLength > MAX_WRITE_BYTES) {
+      throw new Error('保存文件体积超出允许范围 (max 64 MB)');
+    }
+    const defaultName = path.basename(String(payload?.defaultName ?? 'LiteCanvas_导出'));
     const filters = Array.isArray(payload?.filters) ? payload.filters : undefined;
     const res = await dialog.showSaveDialog(mainWindow ?? undefined, {
       title: '保存文件',
@@ -128,182 +364,92 @@ if (!gotLock) {
     if (res.canceled || !res.filePath) {
       return { canceled: true };
     }
-    await fs.writeFile(res.filePath, Buffer.from(payload.data));
+    await fs.writeFile(res.filePath, buf);
     return { canceled: false, filePath: res.filePath };
   });
 
-  ipcMain.handle('desktop:pickFilesDialog', async (_event, options) => {
+  ipcMain.handle('desktop:pickFilesDialog', async (event, options = {}) => {
+    assertTrustedSender(event);
+    const opts = options && typeof options === 'object' ? options : {};
+    const title =
+      typeof opts.title === 'string' && opts.title.trim()
+        ? opts.title.trim()
+        : '打开照片或 RAW 文件';
+    const allowMultiple = opts.multiple !== false;
+    const filterMode =
+      opts.filterMode === 'raw' || opts.filterMode === 'image' ? opts.filterMode : 'all';
+
+    const rawFilter = {
+      name: '相机 RAW 照片',
+      extensions: ['nef', 'arw', 'cr2', 'cr3', 'raf', 'dng', 'orf', 'rw2', 'pef'],
+    };
+    const imageFilter = {
+      name: '通用图片格式',
+      extensions: ['jpg', 'jpeg', 'png', 'webp', 'bmp', 'tif', 'tiff'],
+    };
+    const allFilter = {
+      name: '所有支持格式',
+      extensions: [...imageFilter.extensions, ...rawFilter.extensions],
+    };
+
+    const filters =
+      filterMode === 'raw'
+        ? [rawFilter, allFilter]
+        : filterMode === 'image'
+          ? [imageFilter, allFilter]
+          : [allFilter, rawFilter, imageFilter];
+
     const res = await dialog.showOpenDialog(mainWindow ?? undefined, {
-      title: '打开照片或 RAW 文件',
-      filters: [
-        {
-          name: '所有支持格式',
-          extensions: [
-            'jpg',
-            'jpeg',
-            'png',
-            'webp',
-            'bmp',
-            'tif',
-            'tiff',
-            'nef',
-            'arw',
-            'cr2',
-            'cr3',
-            'raf',
-            'dng',
-            'orf',
-            'rw2',
-            'pef',
-          ],
-        },
-        {
-          name: '相机 RAW 照片',
-          extensions: [
-            'nef',
-            'arw',
-            'cr2',
-            'cr3',
-            'raf',
-            'dng',
-            'orf',
-            'rw2',
-            'pef',
-          ],
-        },
-        {
-          name: '通用图片格式',
-          extensions: ['jpg', 'jpeg', 'png', 'webp', 'bmp', 'tif', 'tiff'],
-        },
-        { name: '所有文件', extensions: ['*'] },
-      ],
-      properties: ['openFile', 'multiSelections'],
+      title,
+      filters,
+      properties: allowMultiple ? ['openFile', 'multiSelections'] : ['openFile'],
     });
     if (res.canceled || !res.filePaths || res.filePaths.length === 0) return null;
-    return res.filePaths;
+
+    const allAllowed = new Set([...STANDARD_IMAGE_EXTENSIONS, ...RAW_EXTENSIONS]);
+    const validPaths = [];
+    for (const p of res.filePaths) {
+      try {
+        const real = await authorizeExistingFilePath(p, allAllowed);
+        if (real) validPaths.push(real);
+      } catch {
+        // Skip invalid entry
+      }
+    }
+    return validPaths.length > 0 ? validPaths : null;
   });
 
   function findDcrawExecutable() {
     const isWin = process.platform === 'win32';
     const binName = isWin ? 'dcraw.exe' : 'dcraw';
+    const unpackedDir = __dirname.replace('app.asar', 'app.asar.unpacked');
     const candidates = [
+      path.join(unpackedDir, 'bin', binName),
       path.join(__dirname, 'bin', binName),
-      path.join(__dirname, binName),
+      path.join(process.resourcesPath || '', 'app.asar.unpacked', 'electron', 'bin', binName),
       path.join(process.resourcesPath || '', 'bin', binName),
       path.join(process.resourcesPath || '', 'electron', 'bin', binName),
+      path.join(__dirname, binName),
       path.join(process.cwd(), 'electron', 'bin', binName),
     ];
     for (const p of candidates) {
-      if (fsSync.existsSync(p)) {
+      if (p && fsSync.existsSync(p)) {
         return p;
       }
     }
-    return binName;
-  }
-
-  function parsePpmAndConvertToBmp(buffer) {
-    let offset = 0;
-    if (buffer[0] !== 0x50 || buffer[1] !== 0x36) {
-      throw new Error('未识别到有效的 PPM P6 图像流');
-    }
-    offset = 2;
-
-    function nextToken() {
-      while (offset < buffer.length) {
-        const b = buffer[offset];
-        if (b === 0x23) {
-          while (offset < buffer.length && buffer[offset] !== 0x0a) offset++;
-        } else if (b <= 32) {
-          offset++;
-        } else {
-          break;
-        }
-      }
-      const start = offset;
-      while (offset < buffer.length && buffer[offset] > 32 && buffer[offset] !== 0x23) {
-        offset++;
-      }
-      return buffer.toString('ascii', start, offset);
-    }
-
-    const width = parseInt(nextToken(), 10);
-    const height = parseInt(nextToken(), 10);
-    const maxval = parseInt(nextToken(), 10);
-
-    if (buffer[offset] === 0x0d && buffer[offset + 1] === 0x0a) offset += 2;
-    else if (buffer[offset] <= 32) offset += 1;
-
-    if (!width || !height || width <= 0 || height <= 0) {
-      throw new Error('PPM 图像尺寸无效');
-    }
-
-    const rowSize = (width * 3 + 3) & ~3;
-    const padding = rowSize - width * 3;
-    const fileSize = 54 + rowSize * height;
-    const bmp = Buffer.alloc(fileSize);
-
-    // BITMAPFILEHEADER
-    bmp.write('BM', 0);
-    bmp.writeUInt32LE(fileSize, 2);
-    bmp.writeUInt32LE(54, 10);
-
-    // BITMAPINFOHEADER
-    bmp.writeUInt32LE(40, 14);
-    bmp.writeInt32LE(width, 18);
-    bmp.writeInt32LE(-height, 22); // top-down
-    bmp.writeUInt16LE(1, 26);
-    bmp.writeUInt16LE(24, 28);
-    bmp.writeUInt32LE(0, 30);
-    bmp.writeUInt32LE(rowSize * height, 34);
-    bmp.writeInt32LE(2835, 38);
-    bmp.writeInt32LE(2835, 42);
-
-    const is16Bit = maxval > 255;
-    let srcPos = offset;
-    let dstPos = 54;
-
-    if (is16Bit) {
-      for (let y = 0; y < height; y++) {
-        for (let x = 0; x < width; x++) {
-          const r = buffer[srcPos];
-          const g = buffer[srcPos + 2];
-          const b = buffer[srcPos + 4];
-          srcPos += 6;
-          bmp[dstPos++] = b;
-          bmp[dstPos++] = g;
-          bmp[dstPos++] = r;
-        }
-        for (let p = 0; p < padding; p++) bmp[dstPos++] = 0;
-      }
-    } else {
-      for (let y = 0; y < height; y++) {
-        for (let x = 0; x < width; x++) {
-          const r = buffer[srcPos++];
-          const g = buffer[srcPos++];
-          const b = buffer[srcPos++];
-          bmp[dstPos++] = b;
-          bmp[dstPos++] = g;
-          bmp[dstPos++] = r;
-        }
-        for (let p = 0; p < padding; p++) bmp[dstPos++] = 0;
-      }
-    }
-
-    return {
-      width,
-      height,
-      dataUrl: `data:image/bmp;base64,${bmp.toString('base64')}`,
-    };
+    return null;
   }
 
   function getRawMetadataViaDcraw(dcrawBin, filePath) {
+    if (!dcrawBin) return Promise.resolve({});
     return new Promise((resolve) => {
-      const proc = spawn(dcrawBin, ['-i', '-v', filePath]);
+      const proc = spawn(dcrawBin, ['-i', '-v', filePath], { windowsHide: true });
       let out = '';
       proc.stdout.on('data', (d) => (out += d.toString()));
       proc.stderr.on('data', (d) => (out += d.toString()));
       proc.on('close', () => {
         const exif = {};
+        const rawParams = {};
         const lines = out.split(/\r?\n/);
         for (const line of lines) {
           const parts = line.split(':');
@@ -316,7 +462,33 @@ if (!gotLock) {
             if (key === 'aperture') exif.aperture = val;
             if (key === 'focal length') exif.focalLength = val;
             if (key === 'timestamp') exif.dateTimeOriginal = val;
+            if (key === 'dng version') rawParams.dngVersion = val;
+            if (key === 'embedded icc profile' && val.toLowerCase() === 'yes') {
+              exif.colorProfile = 'Embedded ICC Profile';
+            }
+            if (key === 'filter pattern') {
+              rawParams.cfaPattern = val.replace(/[^a-zA-Z]/g, '').toUpperCase() || val;
+            }
+            if (key === 'full size') {
+              const m = val.match(/(\d+)\s*x\s*(\d+)/i);
+              if (m) {
+                rawParams.sensorWidth = parseInt(m[1], 10);
+                rawParams.sensorHeight = parseInt(m[2], 10);
+              }
+            }
+            if (key === 'image size' || key === 'output size') {
+              const m = val.match(/(\d+)\s*x\s*(\d+)/i);
+              if (m) {
+                rawParams.effectiveWidth = parseInt(m[1], 10);
+                rawParams.effectiveHeight = parseInt(m[2], 10);
+              }
+            }
+            if (key === 'daylight multipliers') rawParams.daylightMultipliers = val;
+            if (key === 'camera multipliers') rawParams.cameraMultipliers = val;
           }
+        }
+        if (Object.keys(rawParams).length > 0) {
+          exif.rawParams = rawParams;
         }
         resolve(exif);
       });
@@ -325,139 +497,145 @@ if (!gotLock) {
   }
 
   function decodeRawSensorWithDcraw(dcrawBin, filePath) {
+    if (!dcrawBin) {
+      return Promise.reject(new Error('未找到本地 dcraw 备用程序'));
+    }
     return new Promise((resolve, reject) => {
-      // -c: write to stdout, -w: camera white balance, -q 3: AHD high-quality demosaic
-      const proc = spawn(dcrawBin, ['-c', '-w', '-q', '3', filePath]);
+      const proc = spawn(dcrawBin, ['-c', '-w', '-q', '3', filePath], { windowsHide: true });
       const chunks = [];
       let stderr = '';
-
       proc.stdout.on('data', (chunk) => chunks.push(chunk));
       proc.stderr.on('data', (chunk) => (stderr += chunk.toString()));
-
-      proc.on('close', (code) => {
-        if (chunks.length === 0) {
+      proc.on('close', async (code) => {
+        if (code !== 0 || chunks.length === 0) {
           return reject(new Error(stderr || `dcraw 显影失败 (code ${code})`));
         }
         const buffer = Buffer.concat(chunks);
+        const ppmArrayBuf = buffer.buffer.slice(
+          buffer.byteOffset,
+          buffer.byteOffset + buffer.byteLength
+        );
         try {
-          const parsed = parsePpmAndConvertToBmp(buffer);
-          resolve(parsed);
+          const encoded = await runRawWorkerTask(
+            { task: 'encode-ppm', ppmBuffer: ppmArrayBuf },
+            [ppmArrayBuf]
+          );
+          resolve({
+            bytes: encoded.bytes,
+            mime: 'image/png',
+            width: encoded.width,
+            height: encoded.height,
+          });
         } catch (err) {
           reject(err);
         }
       });
-
       proc.on('error', (err) => reject(err));
     });
   }
 
-  ipcMain.handle('desktop:decodeRaw', async (_event, filePath) => {
-    if (!filePath) throw new Error('文件路径无效');
-
-    const dcrawBin = findDcrawExecutable();
+  async function decodeRawFileAuthorized(realPath) {
+    // 1. Primary Engine: LibRaw 0.22.1 inside worker_threads + async zlib PNG
+    let librawError = '';
     try {
-      const [meta, decoded] = await Promise.all([
-        getRawMetadataViaDcraw(dcrawBin, filePath),
-        decodeRawSensorWithDcraw(dcrawBin, filePath),
-      ]);
+      const res = await runRawWorkerTask({ task: 'decode-libraw', filePath: realPath });
       return {
-        dataUrl: decoded.dataUrl,
-        width: decoded.width,
-        height: decoded.height,
-        exif: meta,
+        bytes: res.bytes,
+        mime: res.mime || 'image/png',
+        width: res.width,
+        height: res.height,
+        exif: res.exif || {},
+        decodeEngine: 'libraw',
+        warning: res.warning,
       };
-    } catch {
-      // If dcraw execution fails or binary missing, fall back to largest embedded preview
-      const fileBuf = await fs.readFile(filePath);
-      const bytes = new Uint8Array(fileBuf);
-
-      let maxWidth = 0;
-      let maxHeight = 0;
-      let bestDataUrl = '';
-
-      for (let i = 0; i < bytes.length - 4; i++) {
-        if (bytes[i] === 0xff && bytes[i + 1] === 0xd8 && bytes[i + 2] === 0xff) {
-          for (let j = i + 256; j < Math.min(bytes.length - 1, i + 80 * 1024 * 1024); j++) {
-            if (bytes[j] === 0xff && bytes[j + 1] === 0xd9) {
-              const end = j + 2;
-              let pos = i + 2;
-              let w = 0;
-              let h = 0;
-              while (pos < end - 8) {
-                if (bytes[pos] === 0xff) {
-                  const marker = bytes[pos + 1];
-                  if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2 || marker === 0xc3) {
-                    h = (bytes[pos + 5] << 8) | bytes[pos + 6];
-                    w = (bytes[pos + 7] << 8) | bytes[pos + 8];
-                    break;
-                  }
-                  const len = (bytes[pos + 2] << 8) | bytes[pos + 3];
-                  if (len < 2) break;
-                  pos += 2 + len;
-                } else {
-                  pos++;
-                }
-              }
-
-              if (w > 0 && h > 0 && w * h > maxWidth * maxHeight) {
-                maxWidth = w;
-                maxHeight = h;
-                const sub = bytes.subarray(i, end);
-                const b64 = Buffer.from(sub).toString('base64');
-                bestDataUrl = `data:image/jpeg;base64,${b64}`;
-              }
-              i = j + 1;
-              break;
-            }
-          }
-        }
-      }
-
-      if (maxWidth > 0 && maxHeight > 0) {
-        return {
-          dataUrl: bestDataUrl,
-          width: maxWidth,
-          height: maxHeight,
-          exif: {},
-        };
-      }
-
-      throw new Error(
-        '未检测到本地 dcraw 原生显影引擎，且该 RAW 文件内未包含全分辨率内嵌预览图。'
-      );
+    } catch (err) {
+      librawError = err instanceof Error ? err.message : String(err);
     }
-  });
 
-  ipcMain.handle('desktop:readImageFileFromPath', async (_event, filePath) => {
-    if (!filePath) throw new Error('文件路径无效');
-    const lower = filePath.toLowerCase();
-    const isRaw = ['.nef', '.arw', '.cr2', '.cr3', '.raf', '.dng', '.orf', '.rw2', '.pef'].some(
-      (ext) => lower.endsWith(ext)
-    );
-
-    if (isRaw) {
-      const decoded = await ipcMain.handlers.get('desktop:decodeRaw')(_event, filePath);
-      const ext = path.extname(filePath).replace('.', '').toUpperCase();
-      return {
-        dataUrl: decoded.dataUrl,
-        width: decoded.width,
-        height: decoded.height,
-        name: path.basename(filePath),
-        exif: {
-          fileName: path.basename(filePath),
-          fileFormat: `RAW (${ext})`,
-          fileSizeBytes: (await fs.stat(filePath)).size,
+    // 2. Emergency fallback: bundled dcraw
+    const dcrawBin = findDcrawExecutable();
+    let dcrawError = '';
+    if (dcrawBin) {
+      try {
+        const [meta, decoded] = await Promise.all([
+          getRawMetadataViaDcraw(dcrawBin, realPath),
+          decodeRawSensorWithDcraw(dcrawBin, realPath),
+        ]);
+        return {
+          bytes: decoded.bytes,
+          mime: decoded.mime,
           width: decoded.width,
           height: decoded.height,
-          bitDepth: 14,
+          exif: meta,
+          decodeEngine: 'dcraw',
+          warning: `LibRaw 显影未完成 (${librawError})，已通过备用 dcraw 引擎完成显影`,
+        };
+      } catch (err) {
+        dcrawError = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    // 3. Final fallback: scan largest full-resolution embedded JPEG in RAW worker
+    const meta = await getRawMetadataViaDcraw(dcrawBin, realPath);
+    try {
+      const thumb = await runRawWorkerTask({
+        task: 'scan-embedded-jpeg',
+        filePath: realPath,
+      });
+      return {
+        bytes: thumb.bytes,
+        mime: thumb.mime || 'image/jpeg',
+        width: thumb.width,
+        height: thumb.height,
+        exif: meta,
+        decodeEngine: 'embedded-preview',
+        warning: `RAW 原生显影失败 (${librawError || dcrawError})，已回退至内嵌 JPEG 预览`,
+      };
+    } catch {
+      throw new Error(
+        `LibRaw (${librawError || 'unknown'}) 与备用 dcraw (${dcrawError || 'unavailable'}) 均无法显影该 RAW 文件，且未包含内嵌全分辨率预览图。`
+      );
+    }
+  }
+
+  ipcMain.handle('desktop:decodeRaw', async (event, filePath) => {
+    assertTrustedSender(event);
+    const { realPath } = await resolveAuthorizedFilePath(filePath, RAW_EXTENSIONS);
+    return decodeRawFileAuthorized(realPath);
+  });
+
+  ipcMain.handle('desktop:readImageFileFromPath', async (event, filePath) => {
+    assertTrustedSender(event);
+    const allAllowed = new Set([...STANDARD_IMAGE_EXTENSIONS, ...RAW_EXTENSIONS]);
+    const { realPath, stat } = await resolveAuthorizedFilePath(filePath, allAllowed);
+    const ext = path.extname(realPath).toLowerCase();
+    const isRaw = RAW_EXTENSIONS.has(ext);
+
+    if (isRaw) {
+      const decoded = await decodeRawFileAuthorized(realPath);
+      const extUpper = ext.replace('.', '').toUpperCase();
+      return {
+        bytes: decoded.bytes,
+        mime: decoded.mime,
+        width: decoded.width,
+        height: decoded.height,
+        name: path.basename(realPath),
+        decodeEngine: decoded.decodeEngine,
+        warning: decoded.warning,
+        exif: {
+          fileName: path.basename(realPath),
+          fileFormat: `RAW (${extUpper})`,
+          fileSizeBytes: stat.size,
+          width: decoded.width,
+          height: decoded.height,
+          bitDepth: decoded.exif?.rawParams?.bitsPerSample || 14,
           colorProfile: 'sRGB IEC61966-2.1',
           ...decoded.exif,
         },
       };
     }
 
-    const buf = await fs.readFile(filePath);
-    const ext = path.extname(filePath).toLowerCase();
+    const buf = await fs.readFile(realPath);
     const mime =
       ext === '.png'
         ? 'image/png'
@@ -465,16 +643,18 @@ if (!gotLock) {
           ? 'image/webp'
           : ext === '.bmp'
             ? 'image/bmp'
-            : 'image/jpeg';
-    const dataUrl = `data:${mime};base64,${buf.toString('base64')}`;
-    const stat = await fs.stat(filePath);
+            : ext === '.tif' || ext === '.tiff'
+              ? 'image/tiff'
+              : 'image/jpeg';
+
     return {
-      dataUrl,
+      bytes: new Uint8Array(buf),
+      mime,
       width: 0,
       height: 0,
-      name: path.basename(filePath),
+      name: path.basename(realPath),
       exif: {
-        fileName: path.basename(filePath),
+        fileName: path.basename(realPath),
         fileFormat: ext.replace('.', '').toUpperCase(),
         fileSizeBytes: stat.size,
       },
@@ -482,6 +662,7 @@ if (!gotLock) {
   });
 
   app.whenReady().then(() => {
+    installSecurityPolicies();
     createWindow();
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
@@ -489,6 +670,10 @@ if (!gotLock) {
   });
 
   app.on('window-all-closed', () => {
+    if (rawWorker) {
+      rawWorker.terminate().catch(() => {});
+      rawWorker = null;
+    }
     if (process.platform !== 'darwin') app.quit();
   });
 }

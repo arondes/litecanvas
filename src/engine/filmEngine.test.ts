@@ -255,7 +255,7 @@ test('Each of the 8 manual Film Effects operates independently and measurably', 
 test('HistoryManager, copy/paste, and .lcp serialization preserve Film Lab config & seed', () => {
   const { state, layerId } = createProjectFromImage({
     name: 'film_test.jpg',
-    src: 'data:image/png;base64,iVBOR',
+    src: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAG0lEQVR4nGO4E6Dx32ZV1H8GjbxL/z88u/MfAFQiCqvcG/+OAAAAAElFTkSuQmCC',
     width: 100,
     height: 80,
   });
@@ -331,7 +331,7 @@ test('HistoryManager, copy/paste, and .lcp serialization preserve Film Lab confi
   const copied = extractEditParams(parsedImg);
   const { state: targetProj } = createProjectFromImage({
     name: 'target.jpg',
-    src: 'data:image/png;base64,iVBOR',
+    src: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAG0lEQVR4nGO4E6Dx32ZV1H8GjbxL/z88u/MfAFQiCqvcG/+OAAAAAElFTkSuQmCC',
     width: 100,
     height: 80,
   });
@@ -359,3 +359,52 @@ test('HistoryManager, copy/paste, and .lcp serialization preserve Film Lab confi
   applyProfileToPixels(src, dst, 16, 16, prof);
   assert.notDeepEqual(Array.from(dst), Array.from(src));
 });
+
+test('Film Lab multi-pass Bloom box blur preserves strict bilateral symmetry without buffer aliasing', () => {
+  const w = 121;
+  const h = 97;
+  const src = new Uint8ClampedArray(w * h * 4);
+  const cx = 60;
+  const cy = 48;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      const isCenter = Math.abs(x - cx) <= 2 && Math.abs(y - cy) <= 2;
+      src[i] = isCenter ? 255 : 16;
+      src[i + 1] = isCenter ? 255 : 16;
+      src[i + 2] = isCenter ? 255 : 16;
+      src[i + 3] = 255;
+    }
+  }
+
+  const cfg = createDefaultFilmLabConfig();
+  cfg.effects.bloom = {
+    enabled: true,
+    intensity: 95,
+    radius: 85,
+    highlightRatio: 90,
+    detailRetention: 50,
+  };
+
+  const out = new Uint8ClampedArray(src);
+  applyFilmLabToPixels(out, w, h, cfg);
+
+  // Sample symmetric pairs left/right and top/bottom of center
+  for (const d of [4, 6, 8]) {
+    const leftIdx = (cy * w + (cx - d)) * 4;
+    const rightIdx = (cy * w + (cx + d)) * 4;
+    const topIdx = ((cy - d) * w + cx) * 4;
+    const botIdx = ((cy + d) * w + cx) * 4;
+
+    assert.ok(out[leftIdx] > 16, `expected bloom halo at offset -${d}`);
+    assert.ok(
+      Math.abs(out[leftIdx] - out[rightIdx]) <= 1,
+      `horizontal bloom must stay symmetric (left=${out[leftIdx]}, right=${out[rightIdx]})`
+    );
+    assert.ok(
+      Math.abs(out[topIdx] - out[botIdx]) <= 1,
+      `vertical bloom must stay symmetric (top=${out[topIdx]}, bot=${out[botIdx]})`
+    );
+  }
+});
+

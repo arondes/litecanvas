@@ -1,7 +1,7 @@
 {
   "name": "litecanvas",
   "private": true,
-  "version": "1.1.0",
+  "version": "1.1.2",
   "type": "module",
   "main": "electron/main.cjs",
   "scripts": {
@@ -10,21 +10,27 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "electron:dev": "concurrently \"npm run dev\" \"wait-on http://localhost:3000 && electron .\"",
-    "electron:pack": "npm run build && electron-builder --win --dir",
-    "electron:build": "npm run build && electron-builder --win"
+    "test": "tsx --test src/engine/*.test.ts",
+    "electron:setup": "node electron/cli.mjs setup",
+    "electron:native": "node electron/native/build-native.mjs",
+    "electron:dev": "node electron/cli.mjs dev",
+    "electron:pack": "node electron/cli.mjs pack",
+    "electron:build": "node electron/cli.mjs build"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",
+    "concurrently": "^10.1.0",
+    "dotenv": "^17.2.3",
+    "express": "^4.21.2",
+    "libraw-wasm-nothread": "^1.6.0-nothread.1",
     "lucide-react": "^0.546.0",
+    "motion": "^12.23.24",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "vite": "^8.3.0",
-    "express": "^4.21.2",
-    "dotenv": "^17.2.3",
-    "motion": "^12.23.24"
+    "wait-on": "^9.5.1"
   },
   "devDependencies": {
     "@types/node": "^22.14.0",
@@ -45,7 +51,15 @@
     },
     "files": [
       "dist/**/*",
-      "electron/**/*"
+      "!dist/assets/aistudio/**/*",
+      "!.aistudio/**/*",
+      "electron/**/*",
+      "!electron/cli.mjs",
+      "!electron/native/build/**/*"
+    ],
+    "asarUnpack": [
+      "electron/bin/**/*",
+      "electron/native/**/*.node"
     ],
     "win": {
       "target": [

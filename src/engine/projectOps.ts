@@ -8,6 +8,7 @@ import {
 } from './adjustments';
 import { cloneGeometry } from './geometryAndRetouch';
 import { cloneFilmLabConfig, createDefaultFilmLabConfig } from './filmEngine';
+import { cloneColorGrading, clonePointColors } from './colorScience';
 import type {
   AssetRecord,
   CanvasBackground,
@@ -105,6 +106,8 @@ export function createProjectFromImage(asset: {
     adjustments: { ...DEFAULT_ADJUSTMENTS },
     curves: JSON.parse(JSON.stringify(DEFAULT_CURVES)),
     hsl: JSON.parse(JSON.stringify(DEFAULT_HSL)),
+    colorGrading: cloneColorGrading(),
+    pointColors: [],
     masks: [],
     geometry: cloneGeometry(),
     retouchStrokes: [],
@@ -180,6 +183,8 @@ export function addImageLayerToProject(
     adjustments: { ...DEFAULT_ADJUSTMENTS },
     curves: JSON.parse(JSON.stringify(DEFAULT_CURVES)),
     hsl: JSON.parse(JSON.stringify(DEFAULT_HSL)),
+    colorGrading: cloneColorGrading(),
+    pointColors: [],
     masks: [],
     geometry: cloneGeometry(),
     retouchStrokes: [],
@@ -389,11 +394,28 @@ export function createBrushMask(count: number): LocalMask {
   };
 }
 
+export function duplicateLocalMask(mask: LocalMask): LocalMask {
+  return {
+    ...JSON.parse(JSON.stringify(mask)),
+    id: createId('mask'),
+    name: `${mask.name} 副本`,
+  };
+}
+
+export function resetLocalMaskAdjustments(mask: LocalMask): LocalMask {
+  return {
+    ...mask,
+    adjustments: { ...DEFAULT_MASK_ADJUSTMENTS },
+  };
+}
+
 export function extractEditParams(layer: ImageLayer): CopiedEditParams {
   return {
     adjustments: { ...layer.adjustments },
     curves: layer.curves ? JSON.parse(JSON.stringify(layer.curves)) : undefined,
     hsl: layer.hsl ? JSON.parse(JSON.stringify(layer.hsl)) : undefined,
+    colorGrading: cloneColorGrading(layer.colorGrading),
+    pointColors: clonePointColors(layer.pointColors),
     geometry: cloneGeometry(layer.geometry),
     filter: { ...layer.filter },
     filmLab: layer.filmLab ? cloneFilmLabConfig(layer.filmLab) : createDefaultFilmLabConfig(),
@@ -413,6 +435,8 @@ export function applyEditParamsToLayer(
     hsl: params.hsl
       ? JSON.parse(JSON.stringify(params.hsl))
       : JSON.parse(JSON.stringify(DEFAULT_HSL)),
+    colorGrading: cloneColorGrading(params.colorGrading),
+    pointColors: clonePointColors(params.pointColors),
     geometry: cloneGeometry(params.geometry),
     filter: { ...params.filter },
     filmLab: params.filmLab

@@ -1,4 +1,5 @@
 import { buildCurveLut, clamp, clampByte, smoothstep } from './adjustments';
+import type { CachedImageSource } from './webglPipeline';
 import type {
   CurvePoint,
   FilmColorChannelResponse,
@@ -939,10 +940,9 @@ function boxBlurRgbFloat(
 
   // 2 iterations of separable box blur give a smooth quasi-Gaussian falloff
   let src = buf;
-  let dst = tmp;
   for (let pass = 0; pass < 2; pass++) {
-    // Horizontal pass
-    const horz = pass === 0 ? tmp : out;
+    // Horizontal pass reads from `src` and always writes into scratch buffer `tmp`
+    const horz = tmp;
     const inv = 1 / (r * 2 + 1);
     for (let y = 0; y < h; y++) {
       const rowBase = y * w * 3;
@@ -972,8 +972,8 @@ function boxBlurRgbFloat(
       }
     }
 
-    // Vertical pass
-    dst = pass === 0 ? out : tmp;
+    // Vertical pass reads from `tmp` and writes into `out` (zero read/write aliasing)
+    const dst = out;
     for (let x = 0; x < w; x++) {
       let sumR = 0;
       let sumG = 0;
@@ -1002,7 +1002,7 @@ function boxBlurRgbFloat(
     }
     src = dst;
   }
-  return src;
+  return out;
 }
 
 // LRU Cache for deterministic Grain fields so non-grain slider tweaks stay instant
@@ -1767,12 +1767,18 @@ export function applyFilmLabToPixels(
 }
 
 export function renderFilmPresetThumbnail(
-  img: HTMLImageElement,
+  img: CachedImageSource,
   config: FilmLabConfig,
   thumbSize = 96
 ): string {
-  const natW = img.naturalWidth || img.width || 100;
-  const natH = img.naturalHeight || img.height || 100;
+  const natW =
+    typeof HTMLImageElement !== 'undefined' && img instanceof HTMLImageElement
+      ? img.naturalWidth || img.width || 100
+      : img.width || 100;
+  const natH =
+    typeof HTMLImageElement !== 'undefined' && img instanceof HTMLImageElement
+      ? img.naturalHeight || img.height || 100
+      : img.height || 100;
   const scale = Math.min(1, thumbSize / Math.max(natW, natH));
   const w = Math.max(16, Math.round(natW * scale));
   const h = Math.max(16, Math.round(natH * scale));

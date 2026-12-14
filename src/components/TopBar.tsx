@@ -42,7 +42,10 @@ interface TopBarProps {
   onImportImageLayer: () => void;
   onOpenStackStudio: () => void;
   onSaveProject: () => void;
+  onSaveWorkspace?: () => void;
   onOpenExport: () => void;
+  onQuickReExport?: () => void;
+  canQuickReExport?: boolean;
   onOpenBatchExport: () => void;
   onCopyParams: () => void;
   onPasteParams: () => void;
@@ -62,6 +65,10 @@ interface TopBarProps {
   onToggleFilmstrip: () => void;
   onPrevPhoto: () => void;
   onNextPhoto: () => void;
+  onOpenCompareMode: () => void;
+  onOpenContactSheet: () => void;
+  onOpenLayoutStudio: () => void;
+  onOpenPhotoStats: () => void;
   onOpenHelp: () => void;
 }
 
@@ -92,7 +99,10 @@ export const TopBar: React.FC<TopBarProps> = ({
   onImportImageLayer,
   onOpenStackStudio,
   onSaveProject,
+  onSaveWorkspace,
   onOpenExport,
+  onQuickReExport,
+  canQuickReExport = true,
   onOpenBatchExport,
   onCopyParams,
   onPasteParams,
@@ -112,6 +122,10 @@ export const TopBar: React.FC<TopBarProps> = ({
   onToggleFilmstrip,
   onPrevPhoto,
   onNextPhoto,
+  onOpenCompareMode,
+  onOpenContactSheet,
+  onOpenLayoutStudio,
+  onOpenPhotoStats,
   onOpenHelp,
 }) => {
   const [openMenu, setOpenMenu] = useState<MenuId>(null);
@@ -225,6 +239,14 @@ export const TopBar: React.FC<TopBarProps> = ({
                 <button type="button" className={dropdownItemCls} onClick={() => runItem(onOpenStackStudio)}>
                   <span>新建堆栈合成 (Stack Studio)...</span>
                 </button>
+                <button type="button" className={dropdownItemCls} onClick={() => runItem(onOpenContactSheet)}>
+                  <span>生成联系表与照片索引...</span>
+                  <span className="text-[11px] text-[#8E96A4] font-mono-tabular">Shift+G</span>
+                </button>
+                <button type="button" className={dropdownItemCls} onClick={() => runItem(onOpenLayoutStudio)}>
+                  <span>摄影拼图与作品排版 (双/三联)...</span>
+                  <span className="text-[11px] text-[#8E96A4] font-mono-tabular">Shift+L</span>
+                </button>
 
                 {recentFiles.length > 0 && (
                   <>
@@ -253,10 +275,28 @@ export const TopBar: React.FC<TopBarProps> = ({
                   <span>保存项目 (.lcp)</span>
                   <span className="text-[11px] text-[#8E96A4] font-mono-tabular">Ctrl+S</span>
                 </button>
+                {onSaveWorkspace && (
+                  <button type="button" className={dropdownItemCls} onClick={() => runItem(onSaveWorkspace)}>
+                    <span>保存整个工作区 (.lcp)</span>
+                  </button>
+                )}
                 <button type="button" className={dropdownItemCls} onClick={() => runItem(onOpenExport)}>
                   <span>导出当前图片...</span>
                   <span className="text-[11px] text-[#8E96A4] font-mono-tabular">Ctrl+E</span>
                 </button>
+                {onQuickReExport && (
+                  <button
+                    type="button"
+                    disabled={!canQuickReExport}
+                    className={dropdownItemCls}
+                    onClick={() => runItem(onQuickReExport)}
+                  >
+                    <span>快速再次导出 (同参数)</span>
+                    <span className="text-[11px] text-[#8E96A4] font-mono-tabular">
+                      Ctrl+Shift+E
+                    </span>
+                  </button>
+                )}
                 <button type="button" className={dropdownItemCls} onClick={() => runItem(onOpenBatchExport)}>
                   <span>批量导出工作区照片...</span>
                 </button>
@@ -416,6 +456,22 @@ export const TopBar: React.FC<TopBarProps> = ({
                   <span>下一张照片</span>
                   <span className="text-[11px] text-[#8E96A4] font-mono-tabular">Alt+→</span>
                 </button>
+                <button type="button" className={dropdownItemCls} onClick={() => runItem(onOpenCompareMode)}>
+                  <span>照片比较与选片模式...</span>
+                  <span className="text-[11px] text-[#8E96A4] font-mono-tabular">Shift+C</span>
+                </button>
+                <button type="button" className={dropdownItemCls} onClick={() => runItem(onOpenContactSheet)}>
+                  <span>联系表与照片索引...</span>
+                  <span className="text-[11px] text-[#8E96A4] font-mono-tabular">Shift+G</span>
+                </button>
+                <button type="button" className={dropdownItemCls} onClick={() => runItem(onOpenLayoutStudio)}>
+                  <span>拼图与作品排版工坊...</span>
+                  <span className="text-[11px] text-[#8E96A4] font-mono-tabular">Shift+L</span>
+                </button>
+                <button type="button" className={dropdownItemCls} onClick={() => runItem(onOpenPhotoStats)}>
+                  <span>摄影统计与参数分布...</span>
+                  <span className="text-[11px] text-[#8E96A4] font-mono-tabular">Shift+I</span>
+                </button>
                 <div className="my-1 border-t border-white/[0.08]" />
                 <button type="button" className={dropdownItemCls} onClick={() => runItem(onToggleHighlightWarning)}>
                   <span>{showHighlightWarning ? '✓ 高光溢出警告' : '高光溢出警告'}</span>
@@ -568,6 +624,18 @@ export const TopBar: React.FC<TopBarProps> = ({
                   <SplitSquareHorizontal className="w-3.5 h-3.5" />
                   拖动分割线擦除
                 </span>
+              </button>
+              <div className="my-1 border-t border-white/[0.08]" />
+              <button
+                type="button"
+                className={dropdownItemCls}
+                onClick={() => runItem(onOpenCompareMode)}
+              >
+                <span className="flex items-center gap-2">
+                  <Columns2 className="w-3.5 h-3.5 text-blue-400" />
+                  多图比较与选片...
+                </span>
+                <span className="text-[10px] text-[#8E96A4] font-mono-tabular">Shift+C</span>
               </button>
             </div>
           )}

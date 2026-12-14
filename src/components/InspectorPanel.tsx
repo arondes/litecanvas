@@ -13,6 +13,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { HistogramData } from '../engine/adjustments';
+import type { CachedImageSource } from '../engine/canvasRenderer';
 import { AdjustmentsTab } from './AdjustmentsTab';
 import { FilmCanvasHandleMode, FilmLabTab } from './FilmLabTab';
 import { FiltersTab } from './FiltersTab';
@@ -29,6 +30,7 @@ import type {
   AutoEnhanceAction,
   AutoWbStrategy,
   BrushSettings,
+  ColorGradingConfig,
   ColorSamplePoint,
   CompareMode,
   EditSnapshot,
@@ -45,6 +47,7 @@ import type {
   ImageLayer,
   Layer,
   LocalMask,
+  PointColorSwatch,
   RetouchSettings,
   ShapeKind,
   ShapeSettings,
@@ -86,7 +89,7 @@ interface InspectorPanelProps {
   layers: Layer[];
   selectedLayerId: string | null;
   targetImageLayer: ImageLayer | null;
-  targetSourceImage: HTMLImageElement | null;
+  targetSourceImage: CachedImageSource | null;
   targetAsset: AssetRecord | null;
   presets: FilterPreset[];
   historyEntries: HistoryEntry[];
@@ -115,6 +118,13 @@ interface InspectorPanelProps {
   ) => void;
   onUpdateCurves: (next: ToneCurves, commitLabel?: string) => void;
   onUpdateHsl: (next: HslAdjustments, commitLabel?: string) => void;
+  onUpdateColorGrading: (next: ColorGradingConfig, commitLabel?: string) => void;
+  onUpdatePointColors: (next: PointColorSwatch[], commitLabel?: string) => void;
+  activePointColorId: string | null;
+  previewPointColorId: string | null;
+  onSelectPointColor: (id: string | null) => void;
+  onTogglePreviewPointColor: (id: string | null) => void;
+  onUpdateBloomLinked: (intensity: number, commitLabel?: string) => void;
   onUpdateGeometry: (
     next: GeometryConfig,
     commitLabel?: string,
@@ -155,6 +165,10 @@ interface InspectorPanelProps {
   onToggleMaskOverlay: () => void;
   onSelectMask: (id: string | null) => void;
   onCreateMask: (type: LocalMask['type']) => void;
+  onDuplicateMask: (maskId: string) => void;
+  onResetMaskAdjustments: (maskId: string) => void;
+  maskBrushMode: 'add' | 'subtract';
+  onChangeMaskBrushMode: (mode: 'add' | 'subtract') => void;
   onUpdateMask: (
     maskId: string,
     patch: Partial<LocalMask>,
@@ -176,6 +190,7 @@ interface InspectorPanelProps {
   onSaveFilmRecipe: (name: string, description: string, config: FilmLabConfig) => void;
   onDeleteFilmRecipe: (id: string) => void;
   onImportFilmRecipe: (recipe: FilmRecipe) => void;
+  onOpenPhotoStats?: () => void;
 }
 
 const TABS: Array<{
@@ -241,6 +256,13 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onUpdateAdjustments,
   onUpdateCurves,
   onUpdateHsl,
+  onUpdateColorGrading,
+  onUpdatePointColors,
+  activePointColorId,
+  previewPointColorId,
+  onSelectPointColor,
+  onTogglePreviewPointColor,
+  onUpdateBloomLinked,
   onUpdateGeometry,
   onAutoStraighten,
   onAutoVerticalPerspective,
@@ -277,6 +299,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onToggleMaskOverlay,
   onSelectMask,
   onCreateMask,
+  onDuplicateMask,
+  onResetMaskAdjustments,
+  maskBrushMode,
+  onChangeMaskBrushMode,
   onUpdateMask,
   onDeleteMask,
   stackDocument,
@@ -290,6 +316,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onSaveFilmRecipe,
   onDeleteFilmRecipe,
   onImportFilmRecipe,
+  onOpenPhotoStats,
 }) => {
   const isPaintingBrushMask =
     activeTab === 'masks' &&
@@ -569,6 +596,19 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         </div>
       )}
 
+      {activeTool === 'point-color-picker' && (
+        <div className="px-3.5 py-2 bg-amber-500/10 border-b border-amber-500/30 text-[11px] text-amber-200 shrink-0 flex items-center justify-between gap-2">
+          <span>点颜色吸管已激活：点击画面目标色彩（如服装、花卉、灯光）建立精准色彩选区。</span>
+          <button
+            type="button"
+            onClick={() => onActivateTool('move')}
+            className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-white shrink-0"
+          >
+            退出
+          </button>
+        </div>
+      )}
+
       {(activeTool === 'linear-mask' || activeTool === 'radial-mask') && (
         <div className="px-3.5 py-2 bg-blue-500/10 border-b border-blue-500/30 text-[11px] text-blue-200 shrink-0">
           {activeTool === 'linear-mask'
@@ -663,11 +703,14 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             {activeTab === 'adjust' && (
               <AdjustmentsTab
                 imageLayer={targetImageLayer}
+                activeTool={activeTool}
                 histogram={histogram}
                 hasCopiedParams={hasCopiedParams}
                 isRawSource={Boolean(targetAsset?.exif?.fileFormat.startsWith('RAW'))}
                 wbStrategy={wbStrategy}
                 canRestorePreAuto={canRestorePreAuto}
+                activePointColorId={activePointColorId}
+                previewPointColorId={previewPointColorId}
                 onChangeWbStrategy={onChangeWbStrategy}
                 onRunAutoEnhance={onRunAutoEnhance}
                 onRestorePreAuto={onRestorePreAuto}
@@ -676,6 +719,13 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 onUpdateAdjustments={onUpdateAdjustments}
                 onUpdateCurves={onUpdateCurves}
                 onUpdateHsl={onUpdateHsl}
+                onUpdateColorGrading={onUpdateColorGrading}
+                onUpdatePointColors={onUpdatePointColors}
+                onSelectPointColor={onSelectPointColor}
+                onTogglePreviewPointColor={onTogglePreviewPointColor}
+                onActivatePointColorPicker={() => onActivateTool('point-color-picker')}
+                onUpdateBloomLinked={onUpdateBloomLinked}
+                onOpenFilmLabTab={() => onChangeTab('film')}
                 onUpdateGeometry={onUpdateGeometry}
                 onAutoStraighten={onAutoStraighten}
                 onAutoVerticalPerspective={onAutoVerticalPerspective}
@@ -693,9 +743,13 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             imageLayer={targetImageLayer}
             selectedMaskId={selectedMaskId}
             showMaskOverlay={showMaskOverlay}
+            maskBrushMode={maskBrushMode}
+            onChangeMaskBrushMode={onChangeMaskBrushMode}
             onToggleMaskOverlay={onToggleMaskOverlay}
             onSelectMask={onSelectMask}
             onCreateMask={onCreateMask}
+            onDuplicateMask={onDuplicateMask}
+            onResetMaskAdjustments={onResetMaskAdjustments}
             onBeginTransaction={onBeginTransaction}
             onCommitTransaction={onCommitTransaction}
             onUpdateMask={onUpdateMask}
@@ -775,7 +829,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             onDeleteSnapshot={onDeleteSnapshot}
           />
         )}
-            {activeTab === 'info' && <InfoTab asset={targetAsset} />}
+            {activeTab === 'info' && (
+              <InfoTab asset={targetAsset} onOpenPhotoStats={onOpenPhotoStats} />
+            )}
           </>
         )}
       </div>

@@ -24,26 +24,35 @@ import {
   isGeometryNeutral,
 } from '../engine/geometryAndRetouch';
 import { AutoEnhanceSection } from './AutoEnhanceSection';
+import { ColorGradingPanel } from './ColorGradingPanel';
 import { CurveEditor } from './CurveEditor';
 import { HslPanel } from './HslPanel';
+import { PointColorPanel } from './PointColorPanel';
+import { cloneColorGrading, isColorGradingNeutral } from '../engine/colorScience';
 import type {
   Adjustments,
   AutoEnhanceAction,
   AutoWbStrategy,
+  ColorGradingConfig,
   GeometryConfig,
   HistoryActionType,
   HslAdjustments,
   ImageLayer,
+  PointColorSwatch,
   ToneCurves,
+  ToolType,
 } from '../types/editor';
 
 interface AdjustmentsTabProps {
   imageLayer: ImageLayer | null;
+  activeTool: ToolType;
   histogram: HistogramData | null;
   hasCopiedParams: boolean;
   isRawSource: boolean;
   wbStrategy: AutoWbStrategy;
   canRestorePreAuto: boolean;
+  activePointColorId: string | null;
+  previewPointColorId: string | null;
   onChangeWbStrategy: (strategy: AutoWbStrategy) => void;
   onRunAutoEnhance: (action: AutoEnhanceAction) => void;
   onRestorePreAuto: () => void;
@@ -56,6 +65,13 @@ interface AdjustmentsTabProps {
   ) => void;
   onUpdateCurves: (next: ToneCurves, commitLabel?: string) => void;
   onUpdateHsl: (next: HslAdjustments, commitLabel?: string) => void;
+  onUpdateColorGrading: (next: ColorGradingConfig, commitLabel?: string) => void;
+  onUpdatePointColors: (next: PointColorSwatch[], commitLabel?: string) => void;
+  onSelectPointColor: (id: string | null) => void;
+  onTogglePreviewPointColor: (id: string | null) => void;
+  onActivatePointColorPicker: () => void;
+  onUpdateBloomLinked: (intensity: number, commitLabel?: string) => void;
+  onOpenFilmLabTab: () => void;
   onUpdateGeometry: (
     next: GeometryConfig,
     commitLabel?: string,
@@ -98,7 +114,9 @@ const COLOR_SLIDERS: SliderConfig[] = [
 ];
 
 const DETAIL_SLIDERS: SliderConfig[] = [
-  { key: 'clarity', label: '清晰度', min: -100, max: 100, step: 1 },
+  { key: 'texture', label: '纹理 (Texture)', min: -100, max: 100, step: 1 },
+  { key: 'clarity', label: '清晰度 (Clarity)', min: -100, max: 100, step: 1 },
+  { key: 'dehaze', label: '去雾 (Dehaze)', min: -100, max: 100, step: 1 },
   { key: 'sharpen', label: '锐化数量', min: 0, max: 100, step: 1 },
   { key: 'sharpenRadius', label: '锐化半径', min: 0.5, max: 3.0, step: 0.1 },
   { key: 'sharpenThreshold', label: '锐化阈值', min: 0, max: 100, step: 1 },
@@ -130,11 +148,14 @@ const GEOMETRY_SLIDERS: Array<{
 
 export const AdjustmentsTab: React.FC<AdjustmentsTabProps> = ({
   imageLayer,
+  activeTool,
   histogram,
   hasCopiedParams,
   isRawSource,
   wbStrategy,
   canRestorePreAuto,
+  activePointColorId,
+  previewPointColorId,
   onChangeWbStrategy,
   onRunAutoEnhance,
   onRestorePreAuto,
@@ -143,6 +164,13 @@ export const AdjustmentsTab: React.FC<AdjustmentsTabProps> = ({
   onUpdateAdjustments,
   onUpdateCurves,
   onUpdateHsl,
+  onUpdateColorGrading,
+  onUpdatePointColors,
+  onSelectPointColor,
+  onTogglePreviewPointColor,
+  onActivatePointColorPicker,
+  onUpdateBloomLinked,
+  onOpenFilmLabTab,
   onUpdateGeometry,
   onAutoStraighten,
   onAutoVerticalPerspective,
@@ -159,12 +187,20 @@ export const AdjustmentsTab: React.FC<AdjustmentsTabProps> = ({
     color: true,
     curves: false,
     hsl: false,
+    pointColor: false,
+    colorGrading: false,
     detail: false,
     geometry: false,
   });
   const [savingPreset, setSavingPreset] = useState(false);
   const [presetName, setPresetName] = useState('');
   const numericCommitTimerRef = React.useRef<number | null>(null);
+
+  React.useEffect(() => {
+    if (activePointColorId) {
+      setOpenGroups((g) => (g.pointColor ? g : { ...g, pointColor: true }));
+    }
+  }, [activePointColorId]);
 
   React.useEffect(() => {
     return () => {
@@ -177,7 +213,7 @@ export const AdjustmentsTab: React.FC<AdjustmentsTabProps> = ({
   if (!imageLayer) {
     return (
       <div className="p-4 text-xs text-[#8E96A4] leading-relaxed">
-        请选择一个照片图层以调整曝光、曲线、HSL 分色与锐化降噪参数。可通过左上角「打开」或直接拖入照片。
+        请选择一个照片图层以调整曝光、曲线、HSL 分色、三向色彩分级与质感参数。可通过左上角「打开」或直接拖入照片。
       </div>
     );
   }
@@ -185,6 +221,12 @@ export const AdjustmentsTab: React.FC<AdjustmentsTabProps> = ({
   const adj: Adjustments = { ...DEFAULT_ADJUSTMENTS, ...imageLayer.adjustments };
   const geo: GeometryConfig = cloneGeometry(imageLayer.geometry);
   const hasModifiedGeometry = !isGeometryNeutral(geo) || geo.autoLensProfile || !isFourPointIdentity(geo.fourPoint);
+  const colorGrading = cloneColorGrading(imageLayer.colorGrading);
+  const pointColors = imageLayer.pointColors ?? [];
+  const linkedBloomVal =
+    imageLayer.filmLab?.enabled && imageLayer.filmLab.effects?.bloom?.enabled
+      ? Math.round(imageLayer.filmLab.effects.bloom.intensity)
+      : 0;
 
   const getGroupActionType = (groupId: 'exposure' | 'color' | 'detail'): HistoryActionType => {
     if (groupId === 'exposure') return 'adjust_exposure';
@@ -283,7 +325,8 @@ export const AdjustmentsTab: React.FC<AdjustmentsTabProps> = ({
     id: 'exposure' | 'color' | 'detail',
     title: string,
     sliders: SliderConfig[],
-    extraHeader?: React.ReactNode
+    extraHeader?: React.ReactNode,
+    extraFooter?: React.ReactNode
   ) => {
     const expanded = openGroups[id];
     const hasModified = sliders.some((s) => adj[s.key] !== DEFAULT_ADJUSTMENTS[s.key]);
@@ -351,7 +394,14 @@ export const AdjustmentsTab: React.FC<AdjustmentsTabProps> = ({
                       onChange={(e) => handleNumericChange(cfg, e.target.value, id)}
                       onBlur={() => flushNumericCommit(cfg, id)}
                       onKeyDown={(e) => {
-                        if (e.key === 'Enter') flushNumericCommit(cfg, id);
+                        if (e.key === 'Enter') {
+                          flushNumericCommit(cfg, id);
+                        } else if (
+                          (e.ctrlKey || e.metaKey) &&
+                          (e.key.toLowerCase() === 'z' || e.key.toLowerCase() === 'y')
+                        ) {
+                          flushNumericCommit(cfg, id);
+                        }
                       }}
                       className="w-14 bg-[#121418] border border-white/[0.08] focus:border-blue-500 rounded px-1.5 py-0.5 text-right font-mono-tabular text-[11px] text-[#E4E7EC] focus:outline-none"
                     />
@@ -376,6 +426,7 @@ export const AdjustmentsTab: React.FC<AdjustmentsTabProps> = ({
                 </div>
               );
             })}
+            {extraFooter}
           </div>
         )}
       </div>
@@ -543,7 +594,147 @@ export const AdjustmentsTab: React.FC<AdjustmentsTabProps> = ({
           )}
         </div>
 
-        {renderSliderGroup('detail', '细节（锐化与降噪）', DETAIL_SLIDERS)}
+        {/* Point Color Section */}
+        <div className="border-b border-white/[0.06] py-2">
+          <button
+            type="button"
+            onClick={() => setOpenGroups((g) => ({ ...g, pointColor: !g.pointColor }))}
+            aria-expanded={openGroups.pointColor}
+            className="w-full px-3.5 py-1 flex items-center justify-between text-left text-xs font-semibold text-[#E4E7EC] hover:text-white"
+          >
+            <span className="flex items-center gap-1.5">
+              {openGroups.pointColor ? (
+                <ChevronDown className="w-3.5 h-3.5 text-[#8E96A4] shrink-0" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5 text-[#8E96A4] shrink-0" />
+              )}
+              <span>点颜色调整 (Point Color)</span>
+            </span>
+            {pointColors.length > 0 && (
+              <span className="text-[10px] font-mono-tabular text-blue-300">
+                {pointColors.length} 组
+              </span>
+            )}
+          </button>
+          {openGroups.pointColor && (
+            <div className="px-3.5 pt-2 pb-1">
+              <PointColorPanel
+                pointColors={pointColors}
+                activePointColorId={activePointColorId}
+                previewPointColorId={previewPointColorId}
+                isPickerActive={activeTool === 'point-color-picker'}
+                onSelectSwatch={onSelectPointColor}
+                onActivatePicker={onActivatePointColorPicker}
+                onTogglePreview={onTogglePreviewPointColor}
+                onBeginTransaction={(desc) =>
+                  onBeginTransaction('adjust_point_color', desc)
+                }
+                onCommitTransaction={(desc) =>
+                  onCommitTransaction(desc, 'adjust_point_color')
+                }
+                onChange={onUpdatePointColors}
+              />
+            </div>
+          )}
+        </div>
+
+        {/* 3-Way Color Grading Section */}
+        <div className="border-b border-white/[0.06] py-2">
+          <button
+            type="button"
+            onClick={() =>
+              setOpenGroups((g) => ({ ...g, colorGrading: !g.colorGrading }))
+            }
+            aria-expanded={openGroups.colorGrading}
+            className="w-full px-3.5 py-1 flex items-center justify-between text-left text-xs font-semibold text-[#E4E7EC] hover:text-white"
+          >
+            <span className="flex items-center gap-1.5">
+              {openGroups.colorGrading ? (
+                <ChevronDown className="w-3.5 h-3.5 text-[#8E96A4] shrink-0" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5 text-[#8E96A4] shrink-0" />
+              )}
+              <span>三向色彩分级 (Color Grading)</span>
+            </span>
+            {!isColorGradingNeutral(colorGrading) && (
+              <span className="w-1.5 h-1.5 rounded-full bg-blue-400" />
+            )}
+          </button>
+          {openGroups.colorGrading && (
+            <div className="px-3.5 pt-2 pb-1">
+              <ColorGradingPanel
+                colorGrading={colorGrading}
+                onBeginTransaction={(desc) =>
+                  onBeginTransaction('adjust_color_grading', desc)
+                }
+                onCommitTransaction={(desc) =>
+                  onCommitTransaction(desc, 'adjust_color_grading')
+                }
+                onChange={onUpdateColorGrading}
+              />
+            </div>
+          )}
+        </div>
+
+        {renderSliderGroup(
+          'detail',
+          '细节、质感与空气透视',
+          DETAIL_SLIDERS,
+          undefined,
+          <div className="pt-1.5 mt-1 border-t border-white/[0.06] space-y-1">
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <label
+                htmlFor="adj-linked-bloom"
+                onDoubleClick={() => onUpdateBloomLinked(0, '重置高光弥散 (Bloom)')}
+                title="联动胶片实验室高光弥散 (双击归零)"
+                className={`cursor-pointer select-none truncate ${
+                  linkedBloomVal > 0 ? 'text-blue-300 font-medium' : 'text-[#A0A8B5]'
+                }`}
+              >
+                高光弥散 (Bloom · 联动胶片室)
+              </label>
+              <input
+                type="number"
+                aria-label="高光弥散数值"
+                min={0}
+                max={100}
+                step={1}
+                value={linkedBloomVal}
+                onChange={(e) => {
+                  const n = clamp(Math.round(Number(e.target.value) || 0), 0, 100);
+                  onUpdateBloomLinked(n, `高光弥散 ${n}%`);
+                }}
+                className="w-14 bg-[#121418] border border-white/[0.08] focus:border-blue-500 rounded px-1.5 py-0.5 text-right font-mono-tabular text-[11px] text-[#E4E7EC] focus:outline-none"
+              />
+            </div>
+            <input
+              id="adj-linked-bloom"
+              type="range"
+              min={0}
+              max={100}
+              step={1}
+              value={linkedBloomVal}
+              onPointerDown={() => onBeginTransaction('film_effect', '调整高光弥散 (Bloom)')}
+              onChange={(e) => {
+                onBeginTransaction('film_effect', '调整高光弥散 (Bloom)');
+                onUpdateBloomLinked(Number(e.target.value));
+              }}
+              onPointerUp={() => onCommitTransaction('调整高光弥散 (Bloom)', 'film_effect')}
+              onBlur={() => onCommitTransaction('调整高光弥散 (Bloom)', 'film_effect')}
+              className="studio-slider w-full"
+            />
+            <div className="flex items-center justify-between text-[10px] text-[#7E8796]">
+              <span>直接复用胶片实验室 Bloom 管线</span>
+              <button
+                type="button"
+                onClick={onOpenFilmLabTab}
+                className="text-blue-400 hover:text-blue-300 underline-offset-2 hover:underline"
+              >
+                前往胶片室调阈值 →
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Geometry & Lens Corrections */}
         <div className="border-b border-white/[0.06] py-2">

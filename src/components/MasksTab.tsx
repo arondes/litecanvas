@@ -1,10 +1,14 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   Brush,
   CircleDot,
+  Copy,
+  Eraser,
   Eye,
   EyeOff,
   FlipHorizontal,
+  Pencil,
+  RotateCcw,
   Sliders,
   Trash2,
 } from 'lucide-react';
@@ -20,9 +24,13 @@ interface MasksTabProps {
   imageLayer: ImageLayer | null;
   selectedMaskId: string | null;
   showMaskOverlay: boolean;
+  maskBrushMode: 'add' | 'subtract';
+  onChangeMaskBrushMode: (mode: 'add' | 'subtract') => void;
   onToggleMaskOverlay: () => void;
   onSelectMask: (id: string | null) => void;
   onCreateMask: (type: LocalMask['type']) => void;
+  onDuplicateMask: (maskId: string) => void;
+  onResetMaskAdjustments: (maskId: string) => void;
   onBeginTransaction: (actionType: HistoryActionType, description: string) => void;
   onCommitTransaction: (description?: string, actionType?: HistoryActionType) => void;
   onUpdateMask: (
@@ -55,15 +63,22 @@ export const MasksTab: React.FC<MasksTabProps> = ({
   imageLayer,
   selectedMaskId,
   showMaskOverlay,
+  maskBrushMode,
+  onChangeMaskBrushMode,
   onToggleMaskOverlay,
   onSelectMask,
   onCreateMask,
+  onDuplicateMask,
+  onResetMaskAdjustments,
   onBeginTransaction,
   onCommitTransaction,
   onUpdateMask,
   onDeleteMask,
   onActivateTool,
 }) => {
+  const [editingMaskId, setEditingMaskId] = useState<string | null>(null);
+  const [editingName, setEditingName] = useState('');
+
   if (!imageLayer) {
     return (
       <div className="p-4 text-xs text-[#8E96A4] leading-relaxed">
@@ -74,6 +89,14 @@ export const MasksTab: React.FC<MasksTabProps> = ({
 
   const masks = imageLayer.masks ?? [];
   const selectedMask = masks.find((m) => m.id === selectedMaskId) || null;
+
+  const commitRename = (mask: LocalMask) => {
+    const trimmed = editingName.trim();
+    if (trimmed && trimmed !== mask.name) {
+      onUpdateMask(mask.id, { name: trimmed }, '重命名蒙版');
+    }
+    setEditingMaskId(null);
+  };
 
   return (
     <div className="flex flex-col h-full">
@@ -130,7 +153,7 @@ export const MasksTab: React.FC<MasksTabProps> = ({
       </div>
 
       {/* Mask List */}
-      <div className="px-3 py-2 border-b border-white/[0.08] max-h-36 overflow-y-auto studio-scroll space-y-1 shrink-0">
+      <div className="px-3 py-2 border-b border-white/[0.08] max-h-40 overflow-y-auto studio-scroll space-y-1 shrink-0">
         {masks.length === 0 ? (
           <div className="text-[11px] text-[#7D8594] py-2 text-center">
             暂无局部蒙版，点击上方按钮新建。
@@ -138,29 +161,72 @@ export const MasksTab: React.FC<MasksTabProps> = ({
         ) : (
           masks.map((m) => {
             const active = m.id === selectedMaskId;
+            const isRenaming = editingMaskId === m.id;
             return (
               <div
                 key={m.id}
-                className={`px-2.5 py-1.5 rounded-lg border flex items-center justify-between gap-2 ${
+                className={`px-2 py-1.5 rounded-lg border flex items-center justify-between gap-1.5 ${
                   active
                     ? 'bg-blue-600/15 border-blue-500/60'
                     : 'bg-[#1D2027] border-white/[0.06]'
                 }`}
               >
-                <button
-                  type="button"
-                  onClick={() => {
-                    onSelectMask(m.id);
-                    if (m.type === 'linear') onActivateTool('linear-mask');
-                    else if (m.type === 'radial') onActivateTool('radial-mask');
-                    else onActivateTool('brush');
-                  }}
-                  className="text-xs text-left truncate flex-1 text-[#E4E7EC]"
-                >
-                  {m.name}
-                  {m.inverted ? ' (已反转)' : ''}
-                </button>
+                {isRenaming ? (
+                  <input
+                    type="text"
+                    autoFocus
+                    aria-label="编辑蒙版名称"
+                    value={editingName}
+                    onChange={(e) => setEditingName(e.target.value)}
+                    onBlur={() => commitRename(m)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') commitRename(m);
+                      if (e.key === 'Escape') setEditingMaskId(null);
+                    }}
+                    className="flex-1 min-w-0 bg-[#121418] border border-blue-500 rounded px-1.5 py-0.5 text-xs text-white focus:outline-none"
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSelectMask(m.id);
+                      if (m.type === 'linear') onActivateTool('linear-mask');
+                      else if (m.type === 'radial') onActivateTool('radial-mask');
+                      else onActivateTool('brush');
+                    }}
+                    onDoubleClick={() => {
+                      setEditingMaskId(m.id);
+                      setEditingName(m.name);
+                    }}
+                    className="text-xs text-left truncate flex-1 text-[#E4E7EC]"
+                    title="单击选中，双击重命名"
+                  >
+                    {m.name}
+                    {m.inverted ? ' (已反转)' : ''}
+                  </button>
+                )}
                 <div className="flex items-center gap-0.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingMaskId(m.id);
+                      setEditingName(m.name);
+                    }}
+                    title="重命名蒙版"
+                    aria-label={`重命名 ${m.name}`}
+                    className="p-1 rounded text-[#9BA3B0] hover:text-white hover:bg-white/10"
+                  >
+                    <Pencil className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onDuplicateMask(m.id)}
+                    title="复制蒙版"
+                    aria-label={`复制 ${m.name}`}
+                    className="p-1 rounded text-[#9BA3B0] hover:text-white hover:bg-white/10"
+                  >
+                    <Copy className="w-3 h-3" />
+                  </button>
                   <button
                     type="button"
                     onClick={() =>
@@ -216,6 +282,57 @@ export const MasksTab: React.FC<MasksTabProps> = ({
       {/* Selected Mask Properties & Local Sliders */}
       {selectedMask && (
         <div className="flex-1 overflow-y-auto studio-scroll px-3.5 py-3 space-y-3">
+          {selectedMask.type === 'brush' && (
+            <div className="flex items-center justify-between gap-1.5 pb-2 border-b border-white/[0.06]">
+              <div className="flex items-center gap-1 flex-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onChangeMaskBrushMode('add');
+                    onActivateTool('brush');
+                  }}
+                  aria-pressed={maskBrushMode === 'add'}
+                  className={`flex-1 py-1 px-2 rounded text-[11px] font-medium flex items-center justify-center gap-1 transition-colors ${
+                    maskBrushMode === 'add'
+                      ? 'bg-blue-600 text-white'
+                      : 'bg-[#23262F] text-[#A0A8B5] hover:text-white'
+                  }`}
+                >
+                  <Brush className="w-3 h-3" />
+                  <span>添加涂抹</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onChangeMaskBrushMode('subtract');
+                    onActivateTool('brush');
+                  }}
+                  aria-pressed={maskBrushMode === 'subtract'}
+                  className={`flex-1 py-1 px-2 rounded text-[11px] font-medium flex items-center justify-center gap-1 transition-colors ${
+                    maskBrushMode === 'subtract'
+                      ? 'bg-amber-600 text-white'
+                      : 'bg-[#23262F] text-[#A0A8B5] hover:text-white'
+                  }`}
+                >
+                  <Eraser className="w-3 h-3" />
+                  <span>擦除减选</span>
+                </button>
+              </div>
+              {(selectedMask.strokes?.length ?? 0) > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateMask(selectedMask.id, { strokes: [] }, '清空蒙版笔触')
+                  }
+                  title="清空此蒙版所有画笔笔触"
+                  className="px-2 py-1 rounded text-[11px] bg-[#23262F] hover:bg-red-500/20 text-[#9BA3B0] hover:text-red-300 transition-colors"
+                >
+                  清空笔触
+                </button>
+              )}
+            </div>
+          )}
+
           <div className="grid grid-cols-2 gap-2.5 pb-2 border-b border-white/[0.06]">
             <div className="space-y-1">
               <div className="flex justify-between text-[11px] text-[#9BA3B0]">
@@ -268,6 +385,20 @@ export const MasksTab: React.FC<MasksTabProps> = ({
                 className="studio-slider w-full"
               />
             </div>
+          </div>
+
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-semibold text-[#8E96A4] uppercase tracking-wider">
+              局部参数
+            </span>
+            <button
+              type="button"
+              onClick={() => onResetMaskAdjustments(selectedMask.id)}
+              className="px-2 py-0.5 rounded bg-[#23262F] hover:bg-[#2E323E] text-[11px] text-[#B5BBC6] hover:text-white flex items-center gap-1 transition-colors"
+            >
+              <RotateCcw className="w-3 h-3" />
+              <span>重置参数</span>
+            </button>
           </div>
 
           {LOCAL_SLIDERS.map((s) => {

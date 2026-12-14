@@ -1,5 +1,6 @@
 import type { ExifMetadata, StackMode } from '../types/editor';
 import type { StackPixelFrame } from '../engine/stackRegistration';
+import { getRegisteredRawBitmap } from './rawBitmapCache';
 
 export interface BuiltinStackPresetSet {
   id: string;
@@ -54,6 +55,32 @@ export async function decodeAssetToPixelFrame(
   exif?: ExifMetadata,
   maxWorkingDim = 760
 ): Promise<StackPixelFrame> {
+  const registeredBitmap = getRegisteredRawBitmap(src);
+  if (registeredBitmap) {
+    const natW = registeredBitmap.width || 640;
+    const natH = registeredBitmap.height || 480;
+    const scale = Math.min(1, maxWorkingDim / Math.max(1, natW, natH));
+    const w = Math.max(32, Math.round(natW * scale));
+    const h = Math.max(32, Math.round(natH * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) {
+      throw new Error('无法创建像素解码画布');
+    }
+    ctx.drawImage(registeredBitmap, 0, 0, w, h);
+    const data = ctx.getImageData(0, 0, w, h).data;
+    return {
+      assetId,
+      name,
+      width: w,
+      height: h,
+      rgba: data,
+      exif,
+    };
+  }
+
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.crossOrigin = 'anonymous';
@@ -401,10 +428,15 @@ export const BUILTIN_STACK_SETS: BuiltinStackPresetSet[] = [
             width: w,
             height: h,
             bitDepth: 8,
-            focalLength: '90 mm Macro',
+            cameraMake: 'Sony',
+            cameraModel: 'ILCE-7RM5',
+            lensModel: 'FE 90mm F2.8 Macro G OSS',
+            dateTimeOriginal: '2026:11:08 14:12:04',
+            focalLength: '90 mm',
             aperture: 'f/2.8',
-            shutterSpeed: '1/250 s',
+            shutterSpeed: '1/250s',
             iso: 200,
+            exposureBias: '0.0 EV',
           },
         },
         {
@@ -421,10 +453,15 @@ export const BUILTIN_STACK_SETS: BuiltinStackPresetSet[] = [
             width: w,
             height: h,
             bitDepth: 8,
-            focalLength: '90 mm Macro',
+            cameraMake: 'Sony',
+            cameraModel: 'ILCE-7RM5',
+            lensModel: 'FE 90mm F2.8 Macro G OSS',
+            dateTimeOriginal: '2026:11:08 14:12:09',
+            focalLength: '90 mm',
             aperture: 'f/2.8',
-            shutterSpeed: '1/250 s',
+            shutterSpeed: '1/250s',
             iso: 200,
+            exposureBias: '0.0 EV',
           },
         },
         {
@@ -441,10 +478,15 @@ export const BUILTIN_STACK_SETS: BuiltinStackPresetSet[] = [
             width: w,
             height: h,
             bitDepth: 8,
-            focalLength: '90 mm Macro',
+            cameraMake: 'Sony',
+            cameraModel: 'ILCE-7RM5',
+            lensModel: 'FE 90mm F2.8 Macro G OSS',
+            dateTimeOriginal: '2026:11:08 14:12:15',
+            focalLength: '90 mm',
             aperture: 'f/2.8',
-            shutterSpeed: '1/250 s',
+            shutterSpeed: '1/250s',
             iso: 200,
+            exposureBias: '0.0 EV',
           },
         },
       ];
@@ -458,68 +500,102 @@ export const BUILTIN_STACK_SETS: BuiltinStackPresetSet[] = [
     buildFrames: () => {
       const w = 480;
       const h = 320;
+      const hdrRawParams = {
+        rawFormat: 'ARW',
+        cfaPattern: 'RGGB',
+        bitsPerSample: 14,
+        compression: 'Sony ARW 压缩',
+        exposureProgram: '手动曝光 (M)',
+        meteringMode: '评价 / 矩阵测光',
+        whiteBalanceMode: '日光白平衡',
+        colorSpace: '未校准 (RAW 原生色域)',
+      };
+      const hdrGps = {
+        latitude: 31.2304,
+        longitude: 121.4737,
+        altitudeMeters: 16,
+        formatted: '31.2304° N, 121.4737° E',
+      };
       return [
         {
           assetId: 'sample_hdr_1',
-          name: 'Arch_Bracket_-1.8EV.jpg',
+          name: 'Arch_Bracket_-1.8EV.arw',
           width: w,
           height: h,
           rgba: createCanvasFrame(w, h, (ctx) =>
             drawHdrSunsetArchitecture(ctx, w, h, -1.8, -4, 2, false)
           ),
           exif: {
-            fileName: 'Arch_Bracket_-1.8EV.jpg',
+            fileName: 'Arch_Bracket_-1.8EV.arw',
             fileFormat: 'RAW (ARW)',
             width: w,
             height: h,
             bitDepth: 14,
+            cameraMake: 'Sony',
+            cameraModel: 'ILCE-7M4',
+            lensModel: 'FE 24-70mm F2.8 GM II',
+            dateTimeOriginal: '2026:11:15 17:28:11',
             exposureBias: '-1.8 EV',
             focalLength: '24 mm',
-            aperture: 'f/8',
-            shutterSpeed: '1/1000 s',
+            aperture: 'f/8.0',
+            shutterSpeed: '1/1000s',
             iso: 100,
+            gps: hdrGps,
+            rawParams: hdrRawParams,
           },
         },
         {
           assetId: 'sample_hdr_2',
-          name: 'Arch_Bracket_0EV.jpg',
+          name: 'Arch_Bracket_0EV.arw',
           width: w,
           height: h,
           rgba: createCanvasFrame(w, h, (ctx) =>
             drawHdrSunsetArchitecture(ctx, w, h, 0, 0, 0, false)
           ),
           exif: {
-            fileName: 'Arch_Bracket_0EV.jpg',
+            fileName: 'Arch_Bracket_0EV.arw',
             fileFormat: 'RAW (ARW)',
             width: w,
             height: h,
             bitDepth: 14,
-            exposureBias: '0 EV',
+            cameraMake: 'Sony',
+            cameraModel: 'ILCE-7M4',
+            lensModel: 'FE 24-70mm F2.8 GM II',
+            dateTimeOriginal: '2026:11:15 17:28:13',
+            exposureBias: '0.0 EV',
             focalLength: '24 mm',
-            aperture: 'f/8',
-            shutterSpeed: '1/250 s',
+            aperture: 'f/8.0',
+            shutterSpeed: '1/250s',
             iso: 100,
+            gps: hdrGps,
+            rawParams: hdrRawParams,
           },
         },
         {
           assetId: 'sample_hdr_3',
-          name: 'Arch_Bracket_+1.8EV.jpg',
+          name: 'Arch_Bracket_+1.8EV.arw',
           width: w,
           height: h,
           rgba: createCanvasFrame(w, h, (ctx) =>
             drawHdrSunsetArchitecture(ctx, w, h, 1.8, 5, -3, true)
           ),
           exif: {
-            fileName: 'Arch_Bracket_+1.8EV.jpg',
+            fileName: 'Arch_Bracket_+1.8EV.arw',
             fileFormat: 'RAW (ARW)',
             width: w,
             height: h,
             bitDepth: 14,
+            cameraMake: 'Sony',
+            cameraModel: 'ILCE-7M4',
+            lensModel: 'FE 24-70mm F2.8 GM II',
+            dateTimeOriginal: '2026:11:15 17:28:15',
             exposureBias: '+1.8 EV',
             focalLength: '24 mm',
-            aperture: 'f/8',
-            shutterSpeed: '1/60 s',
+            aperture: 'f/8.0',
+            shutterSpeed: '1/60s',
             iso: 100,
+            gps: hdrGps,
+            rawParams: hdrRawParams,
           },
         },
       ];
@@ -553,10 +629,15 @@ export const BUILTIN_STACK_SETS: BuiltinStackPresetSet[] = [
           width: w,
           height: h,
           bitDepth: 8,
+          cameraMake: 'Nikon',
+          cameraModel: 'Z7 II',
+          lensModel: 'NIKKOR Z 35mm f/1.8 S',
+          dateTimeOriginal: `2026:11:22 21:08:1${idx * 2}`,
           focalLength: '35 mm',
           aperture: 'f/1.8',
-          shutterSpeed: '1/15 s',
+          shutterSpeed: '1/15s',
           iso: 6400,
+          exposureBias: '-0.7 EV',
         },
       }));
     },
