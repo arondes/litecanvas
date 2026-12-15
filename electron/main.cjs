@@ -1,8 +1,6 @@
 const { app, BrowserWindow, ipcMain, dialog, Menu, session } = require('electron');
 const path = require('path');
 const fs = require('fs/promises');
-const fsSync = require('fs');
-const { spawn } = require('child_process');
 const { Worker } = require('worker_threads');
 const { pathToFileURL } = require('url');
 
@@ -111,6 +109,28 @@ async function resolveAuthorizedFilePath(rawPath, allowedExtensions) {
 let rawWorker = null;
 let rawWorkerReqId = 1;
 const rawWorkerPending = new Map();
+let latestGpuInfo = null;
+
+async function collectGpuInfoSnapshot() {
+  let gpuBasic = {};
+  try {
+    gpuBasic = await app.getGPUInfo('basic');
+  } catch {
+    gpuBasic = {};
+  }
+  const snapshot = {
+    hardwareAcceleration:
+      typeof app.isHardwareAccelerationEnabled === 'function'
+        ? app.isHardwareAccelerationEnabled()
+        : true,
+    featureStatus:
+      typeof app.getGPUFeatureStatus === 'function' ? app.getGPUFeatureStatus() : {},
+    gpuDevices: Array.isArray(gpuBasic?.gpuDevice) ? gpuBasic.gpuDevice : [],
+    updatedAt: Date.now(),
+  };
+  latestGpuInfo = snapshot;
+  return snapshot;
+}
 
 function getRawWorker() {
   if (!rawWorker) {
@@ -419,192 +439,70 @@ if (!gotLock) {
     return validPaths.length > 0 ? validPaths : null;
   });
 
-  function findDcrawExecutable() {
-    const isWin = process.platform === 'win32';
-    const binName = isWin ? 'dcraw.exe' : 'dcraw';
-    const unpackedDir = __dirname.replace('app.asar', 'app.asar.unpacked');
-    const candidates = [
-      path.join(unpackedDir, 'bin', binName),
-      path.join(__dirname, 'bin', binName),
-      path.join(process.resourcesPath || '', 'app.asar.unpacked', 'electron', 'bin', binName),
-      path.join(process.resourcesPath || '', 'bin', binName),
-      path.join(process.resourcesPath || '', 'electron', 'bin', binName),
-      path.join(__dirname, binName),
-      path.join(process.cwd(), 'electron', 'bin', binName),
-    ];
-    for (const p of candidates) {
-      if (p && fsSync.existsSync(p)) {
-        return p;
-      }
-    }
-    return null;
-  }
-
-  function getRawMetadataViaDcraw(dcrawBin, filePath) {
-    if (!dcrawBin) return Promise.resolve({});
-    return new Promise((resolve) => {
-      const proc = spawn(dcrawBin, ['-i', '-v', filePath], { windowsHide: true });
-      let out = '';
-      proc.stdout.on('data', (d) => (out += d.toString()));
-      proc.stderr.on('data', (d) => (out += d.toString()));
-      proc.on('close', () => {
-        const exif = {};
-        const rawParams = {};
-        const lines = out.split(/\r?\n/);
-        for (const line of lines) {
-          const parts = line.split(':');
-          if (parts.length >= 2) {
-            const key = parts[0].trim().toLowerCase();
-            const val = parts.slice(1).join(':').trim();
-            if (key === 'camera') exif.cameraModel = val;
-            if (key === 'iso speed') exif.iso = parseInt(val, 10) || undefined;
-            if (key === 'shutter') exif.shutterSpeed = val;
-            if (key === 'aperture') exif.aperture = val;
-            if (key === 'focal length') exif.focalLength = val;
-            if (key === 'timestamp') exif.dateTimeOriginal = val;
-            if (key === 'dng version') rawParams.dngVersion = val;
-            if (key === 'embedded icc profile' && val.toLowerCase() === 'yes') {
-              exif.colorProfile = 'Embedded ICC Profile';
-            }
-            if (key === 'filter pattern') {
-              rawParams.cfaPattern = val.replace(/[^a-zA-Z]/g, '').toUpperCase() || val;
-            }
-            if (key === 'full size') {
-              const m = val.match(/(\d+)\s*x\s*(\d+)/i);
-              if (m) {
-                rawParams.sensorWidth = parseInt(m[1], 10);
-                rawParams.sensorHeight = parseInt(m[2], 10);
-              }
-            }
-            if (key === 'image size' || key === 'output size') {
-              const m = val.match(/(\d+)\s*x\s*(\d+)/i);
-              if (m) {
-                rawParams.effectiveWidth = parseInt(m[1], 10);
-                rawParams.effectiveHeight = parseInt(m[2], 10);
-              }
-            }
-            if (key === 'daylight multipliers') rawParams.daylightMultipliers = val;
-            if (key === 'camera multipliers') rawParams.cameraMultipliers = val;
-          }
-        }
-        if (Object.keys(rawParams).length > 0) {
-          exif.rawParams = rawParams;
-        }
-        resolve(exif);
-      });
-      proc.on('error', () => resolve({}));
+  async function decodeRawFileAuthorized(realPath, options = {}) {
+    const res = await runRawWorkerTask({
+      task: 'decode-raw',
+      filePath: realPath,
+      halfSize: Boolean(options && options.halfSize),
     });
-  }
-
-  function decodeRawSensorWithDcraw(dcrawBin, filePath) {
-    if (!dcrawBin) {
-      return Promise.reject(new Error('未找到本地 dcraw 备用程序'));
-    }
-    return new Promise((resolve, reject) => {
-      const proc = spawn(dcrawBin, ['-c', '-w', '-q', '3', filePath], { windowsHide: true });
-      const chunks = [];
-      let stderr = '';
-      proc.stdout.on('data', (chunk) => chunks.push(chunk));
-      proc.stderr.on('data', (chunk) => (stderr += chunk.toString()));
-      proc.on('close', async (code) => {
-        if (code !== 0 || chunks.length === 0) {
-          return reject(new Error(stderr || `dcraw 显影失败 (code ${code})`));
-        }
-        const buffer = Buffer.concat(chunks);
-        const ppmArrayBuf = buffer.buffer.slice(
-          buffer.byteOffset,
-          buffer.byteOffset + buffer.byteLength
-        );
-        try {
-          const encoded = await runRawWorkerTask(
-            { task: 'encode-ppm', ppmBuffer: ppmArrayBuf },
-            [ppmArrayBuf]
-          );
-          resolve({
-            bytes: encoded.bytes,
-            mime: 'image/png',
-            width: encoded.width,
-            height: encoded.height,
-          });
-        } catch (err) {
-          reject(err);
-        }
-      });
-      proc.on('error', (err) => reject(err));
-    });
-  }
-
-  async function decodeRawFileAuthorized(realPath) {
-    // 1. Primary Engine: LibRaw 0.22.1 inside worker_threads + async zlib PNG
-    let librawError = '';
-    try {
-      const res = await runRawWorkerTask({ task: 'decode-libraw', filePath: realPath });
+    if (res.kind === 'rgba' && res.rgba) {
       return {
-        bytes: res.bytes,
-        mime: res.mime || 'image/png',
+        kind: 'rgba',
+        rgba: res.rgba,
         width: res.width,
         height: res.height,
         exif: res.exif || {},
-        decodeEngine: 'libraw',
+        decodeEngine: res.decodeEngine || 'libraw-native',
+        rawStage: res.rawStage || (options && options.halfSize ? 'working-proxy' : 'full'),
         warning: res.warning,
       };
-    } catch (err) {
-      librawError = err instanceof Error ? err.message : String(err);
     }
+    return {
+      kind: 'jpeg',
+      bytes: res.jpegBytes || res.bytes,
+      mime: res.mime || 'image/jpeg',
+      width: res.width,
+      height: res.height,
+      exif: res.exif || {},
+      decodeEngine: res.decodeEngine || 'embedded-preview',
+      rawStage: res.rawStage || 'embedded-preview',
+      warning: res.warning,
+    };
+  }
 
-    // 2. Emergency fallback: bundled dcraw
-    const dcrawBin = findDcrawExecutable();
-    let dcrawError = '';
-    if (dcrawBin) {
-      try {
-        const [meta, decoded] = await Promise.all([
-          getRawMetadataViaDcraw(dcrawBin, realPath),
-          decodeRawSensorWithDcraw(dcrawBin, realPath),
-        ]);
-        return {
-          bytes: decoded.bytes,
-          mime: decoded.mime,
-          width: decoded.width,
-          height: decoded.height,
-          exif: meta,
-          decodeEngine: 'dcraw',
-          warning: `LibRaw 显影未完成 (${librawError})，已通过备用 dcraw 引擎完成显影`,
-        };
-      } catch (err) {
-        dcrawError = err instanceof Error ? err.message : String(err);
-      }
-    }
-
-    // 3. Final fallback: scan largest full-resolution embedded JPEG in RAW worker
-    const meta = await getRawMetadataViaDcraw(dcrawBin, realPath);
+  ipcMain.handle('desktop:extractRawPreview', async (event, filePath) => {
+    assertTrustedSender(event);
+    const { realPath } = await resolveAuthorizedFilePath(filePath, RAW_EXTENSIONS);
     try {
-      const thumb = await runRawWorkerTask({
+      const res = await runRawWorkerTask({
         task: 'scan-embedded-jpeg',
         filePath: realPath,
       });
       return {
-        bytes: thumb.bytes,
-        mime: thumb.mime || 'image/jpeg',
-        width: thumb.width,
-        height: thumb.height,
-        exif: meta,
-        decodeEngine: 'embedded-preview',
-        warning: `RAW 原生显影失败 (${librawError || dcrawError})，已回退至内嵌 JPEG 预览`,
+        kind: 'jpeg',
+        bytes: res.jpegBytes || res.bytes,
+        mime: res.mime || 'image/jpeg',
+        width: res.width,
+        height: res.height,
+        rawStage: 'embedded-preview',
       };
     } catch {
-      throw new Error(
-        `LibRaw (${librawError || 'unknown'}) 与备用 dcraw (${dcrawError || 'unavailable'}) 均无法显影该 RAW 文件，且未包含内嵌全分辨率预览图。`
-      );
+      return null;
     }
-  }
-
-  ipcMain.handle('desktop:decodeRaw', async (event, filePath) => {
-    assertTrustedSender(event);
-    const { realPath } = await resolveAuthorizedFilePath(filePath, RAW_EXTENSIONS);
-    return decodeRawFileAuthorized(realPath);
   });
 
-  ipcMain.handle('desktop:readImageFileFromPath', async (event, filePath) => {
+  ipcMain.handle('desktop:getGpuInfo', async (event) => {
+    assertTrustedSender(event);
+    return latestGpuInfo || (await collectGpuInfoSnapshot());
+  });
+
+  ipcMain.handle('desktop:decodeRaw', async (event, filePath, options) => {
+    assertTrustedSender(event);
+    const { realPath } = await resolveAuthorizedFilePath(filePath, RAW_EXTENSIONS);
+    return decodeRawFileAuthorized(realPath, options);
+  });
+
+  ipcMain.handle('desktop:readImageFileFromPath', async (event, filePath, options) => {
     assertTrustedSender(event);
     const allAllowed = new Set([...STANDARD_IMAGE_EXTENSIONS, ...RAW_EXTENSIONS]);
     const { realPath, stat } = await resolveAuthorizedFilePath(filePath, allAllowed);
@@ -612,15 +510,16 @@ if (!gotLock) {
     const isRaw = RAW_EXTENSIONS.has(ext);
 
     if (isRaw) {
-      const decoded = await decodeRawFileAuthorized(realPath);
+      const decoded = await decodeRawFileAuthorized(realPath, options);
       const extUpper = ext.replace('.', '').toUpperCase();
       return {
-        bytes: decoded.bytes,
-        mime: decoded.mime,
+        kind: decoded.kind,
+        ...(decoded.kind === 'rgba' ? { rgba: decoded.rgba } : { bytes: decoded.bytes, mime: decoded.mime }),
         width: decoded.width,
         height: decoded.height,
         name: path.basename(realPath),
         decodeEngine: decoded.decodeEngine,
+        rawStage: decoded.rawStage,
         warning: decoded.warning,
         exif: {
           fileName: path.basename(realPath),
@@ -661,8 +560,18 @@ if (!gotLock) {
     };
   });
 
+  app.on('gpu-info-update', () => {
+    void collectGpuInfoSnapshot().then((info) => {
+      const glStatus = info.featureStatus?.webgl2 || info.featureStatus?.webgl || 'unknown';
+      console.info(
+        `[LiteCanvas GPU] hwAccel=${info.hardwareAcceleration} webgl=${glStatus} devices=${info.gpuDevices.length}`
+      );
+    });
+  });
+
   app.whenReady().then(() => {
     installSecurityPolicies();
+    void collectGpuInfoSnapshot();
     createWindow();
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();

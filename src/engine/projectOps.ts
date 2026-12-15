@@ -21,6 +21,7 @@ import type {
   LocalMask,
   PaintLayer,
   ProjectState,
+  RawPipelineStage,
   ShapeKind,
   ShapeLayer,
   StackDocumentMetadata,
@@ -70,6 +71,8 @@ export function createProjectFromImage(asset: {
   src: string;
   width: number;
   height: number;
+  rawStage?: RawPipelineStage;
+  sourceFilePath?: string;
   exif?: ExifMetadata;
 }): { state: ProjectState; layerId: string } {
   const assetId = createId('asset');
@@ -80,6 +83,8 @@ export function createProjectFromImage(asset: {
     src: asset.src,
     naturalWidth: asset.width,
     naturalHeight: asset.height,
+    ...(asset.rawStage ? { rawStage: asset.rawStage } : {}),
+    ...(asset.sourceFilePath ? { sourceFilePath: asset.sourceFilePath } : {}),
     exif: asset.exif,
   };
 
@@ -136,7 +141,15 @@ export function createProjectFromImage(asset: {
 
 export function addImageLayerToProject(
   state: ProjectState,
-  asset: { name: string; src: string; width: number; height: number; exif?: ExifMetadata }
+  asset: {
+    name: string;
+    src: string;
+    width: number;
+    height: number;
+    rawStage?: RawPipelineStage;
+    sourceFilePath?: string;
+    exif?: ExifMetadata;
+  }
 ): { state: ProjectState; layerId: string } {
   const next = cloneProjectState(state);
   const assetId = createId('asset');
@@ -150,6 +163,8 @@ export function addImageLayerToProject(
       src: asset.src,
       naturalWidth: asset.width,
       naturalHeight: asset.height,
+      ...(asset.rawStage ? { rawStage: asset.rawStage } : {}),
+      ...(asset.sourceFilePath ? { sourceFilePath: asset.sourceFilePath } : {}),
       exif: asset.exif,
     },
   };

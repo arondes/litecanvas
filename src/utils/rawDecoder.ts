@@ -1,4 +1,4 @@
-import type { ExifMetadata } from '../types/editor';
+import type { ExifMetadata, RawPipelineStage } from '../types/editor';
 import { mapLibRawMetadataToExif, type LibRawLikeMetadata } from './rawMetadataMapper';
 import { registerRawRgbaAsBitmap } from './rawBitmapCache';
 
@@ -9,6 +9,7 @@ export interface BrowserRawDecodeResult {
   width: number;
   height: number;
   decodeEngine: 'libraw-wasm' | 'embedded-preview';
+  rawStage: RawPipelineStage;
   warning?: string;
   exif: Partial<ExifMetadata>;
 }
@@ -28,6 +29,7 @@ interface RawWorkerReply {
   width?: number;
   height?: number;
   decodeEngine?: 'libraw-wasm' | 'embedded-preview';
+  rawStage?: RawPipelineStage;
   warning?: string;
   rawMeta?: LibRawLikeMetadata;
   error?: string;
@@ -69,6 +71,7 @@ function getOrCreateWorker(): Worker {
             width: msg.width || mappedExif.rawParams?.effectiveWidth || 0,
             height: msg.height || mappedExif.rawParams?.effectiveHeight || 0,
             decodeEngine: 'embedded-preview',
+            rawStage: msg.rawStage ?? 'embedded-preview',
             warning: msg.warning,
             exif: mappedExif,
           });
@@ -86,6 +89,7 @@ function getOrCreateWorker(): Worker {
             width: msg.width,
             height: msg.height,
             decodeEngine: 'libraw-wasm',
+            rawStage: msg.rawStage ?? 'full',
             warning: msg.warning,
             exif: mappedExif,
           });
@@ -113,7 +117,7 @@ function getOrCreateWorker(): Worker {
 
 export async function decodeRawInBrowserWorker(
   file: File,
-  options?: { halfSize?: boolean; timeoutMs?: number }
+  options?: { halfSize?: boolean | 'auto'; maxPixels?: number; timeoutMs?: number }
 ): Promise<BrowserRawDecodeResult> {
   if (typeof Worker === 'undefined') {
     throw new Error('当前环境不支持 Web Worker');
@@ -137,7 +141,8 @@ export async function decodeRawInBrowserWorker(
         id,
         buffer,
         fileName: file.name,
-        halfSize: Boolean(options?.halfSize),
+        halfSize: options?.halfSize ?? 'auto',
+        ...(options?.maxPixels ? { maxPixels: options.maxPixels } : {}),
       },
       [buffer]
     );

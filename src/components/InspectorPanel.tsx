@@ -190,6 +190,9 @@ interface InspectorPanelProps {
   onSaveFilmRecipe: (name: string, description: string, config: FilmLabConfig) => void;
   onDeleteFilmRecipe: (id: string) => void;
   onImportFilmRecipe: (recipe: FilmRecipe) => void;
+  canUpgradeRaw?: boolean;
+  isUpgradingRaw?: boolean;
+  onUpgradeRawFullRes?: () => void;
   onOpenPhotoStats?: () => void;
 }
 
@@ -316,6 +319,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onSaveFilmRecipe,
   onDeleteFilmRecipe,
   onImportFilmRecipe,
+  canUpgradeRaw,
+  isUpgradingRaw,
+  onUpgradeRawFullRes,
   onOpenPhotoStats,
 }) => {
   const isPaintingBrushMask =
@@ -830,7 +836,13 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           />
         )}
             {activeTab === 'info' && (
-              <InfoTab asset={targetAsset} onOpenPhotoStats={onOpenPhotoStats} />
+              <InfoTab
+                asset={targetAsset}
+                canUpgradeRaw={canUpgradeRaw}
+                isUpgradingRaw={isUpgradingRaw}
+                onUpgradeRawFullRes={onUpgradeRawFullRes}
+                onOpenPhotoStats={onOpenPhotoStats}
+              />
             )}
           </>
         )}

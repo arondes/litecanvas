@@ -1,136 +1,34 @@
 const { parentPort } = require('worker_threads');
 const fs = require('fs/promises');
 const fsSync = require('fs');
+const os = require('os');
 const path = require('path');
-const zlib = require('zlib');
-const { pathToFileURL } = require('url');
+const { spawn } = require('child_process');
 
 const MAX_RAW_FILE_BYTES = 512 * 1024 * 1024;
 const MAX_RAW_PIXELS = 100_000_000;
 
-const PNG_CRC_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) {
-      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    }
-    table[n] = c >>> 0;
-  }
-  return table;
-})();
-
-function crc32(buf) {
-  let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) {
-    c = PNG_CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
-  }
-  return (c ^ 0xffffffff) >>> 0;
+function resolveWorkerEnvThreads() {
+  const cpus = Array.isArray(os.cpus()) ? os.cpus().length : 4;
+  return Math.max(1, Math.min(16, cpus));
 }
 
-function makePngChunk(type, data) {
-  const len = data.length;
-  const chunk = Buffer.allocUnsafe(12 + len);
-  chunk.writeUInt32BE(len, 0);
-  chunk.write(type, 4, 4, 'ascii');
-  if (len > 0) data.copy(chunk, 8);
-  const crc = crc32(chunk.subarray(4, 8 + len));
-  chunk.writeUInt32BE(crc, 8 + len);
-  return chunk;
-}
-
-function deflateAsync(buffer) {
-  return new Promise((resolve, reject) => {
-    zlib.deflate(buffer, { level: 1 }, (err, out) => {
-      if (err) reject(err);
-      else resolve(out);
-    });
-  });
-}
-
-async function encodeRgbScanlinesToPng(rawScanlines, width, height) {
-  const compressed = await deflateAsync(rawScanlines);
-  const ihdr = Buffer.allocUnsafe(13);
-  ihdr.writeUInt32BE(width, 0);
-  ihdr.writeUInt32BE(height, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 2; // RGB
-  ihdr[10] = 0;
-  ihdr[11] = 0;
-  ihdr[12] = 0;
-  const pngSig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
-  return Buffer.concat([
-    pngSig,
-    makePngChunk('IHDR', ihdr),
-    makePngChunk('IDAT', compressed),
-    makePngChunk('IEND', Buffer.alloc(0)),
-  ]);
-}
-
-async function encodeLibRawPixelsToPng(srcData, width, height, colors, bits) {
-  const rowBytes = width * 3;
-  const rowStride = 1 + rowBytes;
-  const rawScanlines = Buffer.allocUnsafe(rowStride * height);
-  const shift = bits > 8 ? Math.max(0, bits - 8) : 0;
-
-  if (colors === 4) {
-    for (let y = 0; y < height; y++) {
-      let dst = y * rowStride;
-      rawScanlines[dst++] = 0;
-      let s = y * width * 4;
-      for (let x = 0; x < width; x++) {
-        rawScanlines[dst++] = shift ? srcData[s] >> shift : srcData[s];
-        rawScanlines[dst++] = shift ? srcData[s + 1] >> shift : srcData[s + 1];
-        rawScanlines[dst++] = shift ? srcData[s + 2] >> shift : srcData[s + 2];
-        s += 4;
-      }
-    }
-  } else if (colors === 1) {
-    for (let y = 0; y < height; y++) {
-      let dst = y * rowStride;
-      rawScanlines[dst++] = 0;
-      let s = y * width;
-      for (let x = 0; x < width; x++) {
-        const v = shift ? srcData[s++] >> shift : srcData[s++];
-        rawScanlines[dst++] = v;
-        rawScanlines[dst++] = v;
-        rawScanlines[dst++] = v;
-      }
-    }
-  } else {
-    for (let y = 0; y < height; y++) {
-      let dst = y * rowStride;
-      rawScanlines[dst++] = 0;
-      if (shift === 0 && srcData instanceof Uint8Array) {
-        const srcStart = y * rowBytes;
-        Buffer.from(srcData.buffer, srcData.byteOffset + srcStart, rowBytes).copy(rawScanlines, dst);
-      } else {
-        let s = y * width * 3;
-        for (let x = 0; x < width; x++) {
-          rawScanlines[dst++] = shift ? srcData[s] >> shift : srcData[s];
-          rawScanlines[dst++] = shift ? srcData[s + 1] >> shift : srcData[s + 1];
-          rawScanlines[dst++] = shift ? srcData[s + 2] >> shift : srcData[s + 2];
-          s += 3;
-        }
-      }
-    }
-  }
-
-  return encodeRgbScanlinesToPng(rawScanlines, width, height);
-}
-
-async function parsePpmAndEncodeToPng(buffer) {
-  let offset = 0;
-  if (buffer[0] !== 0x50 || buffer[1] !== 0x36) {
+/**
+ * Parses a binary PPM (P6) stream directly into packed 8-bit RGBA pixels
+ * without any intermediate PNG zlib compression.
+ */
+function parsePpmToRgba(buffer) {
+  const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+  if (buf.length < 10 || buf[0] !== 0x50 || buf[1] !== 0x36) {
     throw new Error('未识别到有效的 PPM P6 图像流');
   }
-  offset = 2;
+  let offset = 2;
 
   function nextToken() {
-    while (offset < buffer.length) {
-      const b = buffer[offset];
+    while (offset < buf.length) {
+      const b = buf[offset];
       if (b === 0x23) {
-        while (offset < buffer.length && buffer[offset] !== 0x0a) offset++;
+        while (offset < buf.length && buf[offset] !== 0x0a) offset++;
       } else if (b <= 32) {
         offset++;
       } else {
@@ -138,52 +36,59 @@ async function parsePpmAndEncodeToPng(buffer) {
       }
     }
     const start = offset;
-    while (offset < buffer.length && buffer[offset] > 32 && buffer[offset] !== 0x23) {
+    while (offset < buf.length && buf[offset] > 32 && buf[offset] !== 0x23) {
       offset++;
     }
-    return buffer.toString('ascii', start, offset);
+    return buf.toString('ascii', start, offset);
   }
 
   const width = parseInt(nextToken(), 10);
   const height = parseInt(nextToken(), 10);
   const maxval = parseInt(nextToken(), 10);
 
-  if (buffer[offset] === 0x0d && buffer[offset + 1] === 0x0a) offset += 2;
-  else if (buffer[offset] <= 32) offset += 1;
+  if (buf[offset] === 0x0d && buf[offset + 1] === 0x0a) offset += 2;
+  else if (buf[offset] <= 32) offset += 1;
 
   if (!width || !height || width <= 0 || height <= 0 || width * height > MAX_RAW_PIXELS) {
     throw new Error(`PPM 图像尺寸超出范围 (${width}x${height})`);
   }
+  if (!Number.isFinite(maxval) || maxval <= 0 || maxval > 65535) {
+    throw new Error(`PPM 位深参数无效 (${maxval})`);
+  }
 
+  const pixelCount = width * height;
   const is16Bit = maxval > 255;
-  const rowBytes = width * 3;
-  const rowStride = 1 + rowBytes;
-  const rawScanlines = Buffer.allocUnsafe(rowStride * height);
+  const requiredBytes = pixelCount * (is16Bit ? 6 : 3);
+  if (offset + requiredBytes > buf.length) {
+    throw new Error('PPM P6 像素流不完整');
+  }
 
+  const rgba = new Uint8Array(pixelCount * 4);
   if (is16Bit) {
-    let srcPos = offset;
-    for (let y = 0; y < height; y++) {
-      let dstPos = y * rowStride;
-      rawScanlines[dstPos++] = 0;
-      for (let x = 0; x < width; x++) {
-        rawScanlines[dstPos++] = buffer[srcPos];
-        rawScanlines[dstPos++] = buffer[srcPos + 2];
-        rawScanlines[dstPos++] = buffer[srcPos + 4];
-        srcPos += 6;
-      }
+    let s = offset;
+    let d = 0;
+    for (let i = 0; i < pixelCount; i++) {
+      rgba[d] = buf[s];
+      rgba[d + 1] = buf[s + 2];
+      rgba[d + 2] = buf[s + 4];
+      rgba[d + 3] = 255;
+      s += 6;
+      d += 4;
     }
   } else {
-    let srcPos = offset;
-    for (let y = 0; y < height; y++) {
-      const dstPos = y * rowStride;
-      rawScanlines[dstPos] = 0;
-      buffer.copy(rawScanlines, dstPos + 1, srcPos, srcPos + rowBytes);
-      srcPos += rowBytes;
+    let s = offset;
+    let d = 0;
+    for (let i = 0; i < pixelCount; i++) {
+      rgba[d] = buf[s];
+      rgba[d + 1] = buf[s + 1];
+      rgba[d + 2] = buf[s + 2];
+      rgba[d + 3] = 255;
+      s += 3;
+      d += 4;
     }
   }
 
-  const png = await encodeRgbScanlinesToPng(rawScanlines, width, height);
-  return { width, height, png };
+  return { width, height, rgba };
 }
 
 function inspectJpegStreamAt(bytes, start) {
@@ -202,7 +107,12 @@ function inspectJpegStreamAt(bytes, start) {
       end = pos;
       break;
     }
-    if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7) || marker === 0xd8) {
+    if (
+      marker === 0x00 ||
+      marker === 0x01 ||
+      (marker >= 0xd0 && marker <= 0xd7) ||
+      marker === 0xd8
+    ) {
       continue;
     }
     if (pos + 2 > bytes.length) break;
@@ -264,262 +174,361 @@ function findLargestEmbeddedJpegBytes(bytes) {
   return {
     width: best.width,
     height: best.height,
-    bytes: Buffer.from(bytes.subarray(best.start, best.end)),
+    bytes: new Uint8Array(bytes.subarray(best.start, best.end)),
   };
 }
 
-let librawPromise = null;
+let cachedNativeAddon = undefined;
 
-function resolveLibRawDistDir() {
+function loadNativeLibRawAddon() {
+  if (cachedNativeAddon !== undefined) return cachedNativeAddon;
+  const unpackedDir = __dirname.replace('app.asar', 'app.asar.unpacked');
+  const fileNames = [
+    `litecanvas_libraw.${process.platform}-${process.arch}.node`,
+    'litecanvas_libraw.node',
+  ];
+  const baseDirs = [
+    path.join(unpackedDir, 'native'),
+    path.join(__dirname, 'native'),
+    path.join(unpackedDir, 'native', 'build', 'Release'),
+    path.join(__dirname, 'native', 'build', 'Release'),
+    path.join(process.resourcesPath || '', 'app.asar.unpacked', 'electron', 'native'),
+    path.join(process.resourcesPath || '', 'native'),
+    path.join(process.cwd(), 'electron', 'native'),
+    path.join(process.cwd(), 'electron', 'native', 'build', 'Release'),
+  ];
+
+  for (const dir of baseDirs) {
+    if (!dir) continue;
+    for (const name of fileNames) {
+      const candidate = path.join(dir, name);
+      if (fsSync.existsSync(candidate)) {
+        try {
+          const mod = require(candidate);
+          if (mod && typeof mod.decodeRawFileSync === 'function') {
+            cachedNativeAddon = mod;
+            return mod;
+          }
+        } catch {
+          // Incompatible ABI or missing shared libraw runtime: fall through to dcraw_emu / dcraw
+        }
+      }
+    }
+  }
+  cachedNativeAddon = null;
+  return null;
+}
+
+function findExecutableOnDisk(baseName) {
+  const isWin = process.platform === 'win32';
+  const binName = isWin ? `${baseName}.exe` : baseName;
   const unpackedDir = __dirname.replace('app.asar', 'app.asar.unpacked');
   const candidates = [
-    path.join(unpackedDir, '..', 'node_modules', 'libraw-wasm-nothread', 'dist'),
-    path.join(__dirname, '..', 'node_modules', 'libraw-wasm-nothread', 'dist'),
-    path.join(process.resourcesPath || '', 'app.asar.unpacked', 'node_modules', 'libraw-wasm-nothread', 'dist'),
-    path.join(process.cwd(), 'node_modules', 'libraw-wasm-nothread', 'dist'),
+    path.join(unpackedDir, 'bin', binName),
+    path.join(__dirname, 'bin', binName),
+    path.join(process.resourcesPath || '', 'app.asar.unpacked', 'electron', 'bin', binName),
+    path.join(process.resourcesPath || '', 'bin', binName),
+    path.join(process.resourcesPath || '', 'electron', 'bin', binName),
+    path.join(__dirname, binName),
+    path.join(process.cwd(), 'electron', 'bin', binName),
   ];
-  for (const dir of candidates) {
-    if (dir && fsSync.existsSync(path.join(dir, 'libraw.js')) && fsSync.existsSync(path.join(dir, 'libraw.wasm'))) {
-      return dir;
+  for (const p of candidates) {
+    if (p && fsSync.existsSync(p)) {
+      return p;
     }
   }
-  throw new Error('未找到 libraw-wasm-nothread 运行时资源');
+
+  // Also check system PATH entries (allows user-installed LibRaw dcraw_emu with OpenMP)
+  const pathEnv = process.env.PATH || '';
+  for (const seg of pathEnv.split(path.delimiter)) {
+    if (!seg) continue;
+    const candidate = path.join(seg, binName);
+    if (fsSync.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
 }
 
-async function getLibRawModule() {
-  if (!librawPromise) {
-    librawPromise = (async () => {
-      const distDir = resolveLibRawDistDir();
-      const wasmBytes = await fs.readFile(path.join(distDir, 'libraw.wasm'));
-      const mod = await import(pathToFileURL(path.join(distDir, 'libraw.js')).href);
-      const initLibRaw = mod.default || mod;
-      return initLibRaw({
-        instantiateWasm(imports, receiveInstance) {
-          WebAssembly.instantiate(wasmBytes, imports).then((res) => receiveInstance(res.instance));
-          return {};
-        },
-      });
-    })().catch((err) => {
-      librawPromise = null;
-      throw err;
+function getRawMetadataViaCli(binPath, filePath) {
+  if (!binPath) return Promise.resolve({});
+  return new Promise((resolve) => {
+    const proc = spawn(binPath, ['-i', '-v', filePath], { windowsHide: true });
+    let out = '';
+    proc.stdout.on('data', (d) => (out += d.toString()));
+    proc.stderr.on('data', (d) => (out += d.toString()));
+    proc.on('close', () => {
+      const exif = {};
+      const rawParams = {};
+      const lines = out.split(/\r?\n/);
+      for (const line of lines) {
+        const parts = line.split(':');
+        if (parts.length >= 2) {
+          const key = parts[0].trim().toLowerCase();
+          const val = parts.slice(1).join(':').trim();
+          if (key === 'camera') exif.cameraModel = val;
+          if (key === 'iso speed') exif.iso = parseInt(val, 10) || undefined;
+          if (key === 'shutter') exif.shutterSpeed = val;
+          if (key === 'aperture') exif.aperture = val;
+          if (key === 'focal length') exif.focalLength = val;
+          if (key === 'timestamp') exif.dateTimeOriginal = val;
+          if (key === 'dng version') rawParams.dngVersion = val;
+          if (key === 'embedded icc profile' && val.toLowerCase() === 'yes') {
+            exif.colorProfile = 'Embedded ICC Profile';
+          }
+          if (key === 'filter pattern') {
+            rawParams.cfaPattern = val.replace(/[^a-zA-Z]/g, '').toUpperCase() || val;
+          }
+          if (key === 'full size') {
+            const m = val.match(/(\d+)\s*x\s*(\d+)/i);
+            if (m) {
+              rawParams.sensorWidth = parseInt(m[1], 10);
+              rawParams.sensorHeight = parseInt(m[2], 10);
+            }
+          }
+          if (key === 'image size' || key === 'output size') {
+            const m = val.match(/(\d+)\s*x\s*(\d+)/i);
+            if (m) {
+              rawParams.effectiveWidth = parseInt(m[1], 10);
+              rawParams.effectiveHeight = parseInt(m[2], 10);
+            }
+          }
+          if (key === 'daylight multipliers') rawParams.daylightMultipliers = val;
+          if (key === 'camera multipliers') rawParams.cameraMultipliers = val;
+        }
+      }
+      if (Object.keys(rawParams).length > 0) {
+        exif.rawParams = rawParams;
+      }
+      resolve(exif);
     });
-  }
-  return librawPromise;
+    proc.on('error', () => resolve({}));
+  });
 }
 
-function mapLibRawMetaToExif(meta) {
-  if (!meta) return {};
-  let shutterSpeed;
-  if (typeof meta.shutter === 'number' && meta.shutter > 0 && Number.isFinite(meta.shutter)) {
-    shutterSpeed =
-      meta.shutter >= 1
-        ? `${Number.isInteger(meta.shutter) ? meta.shutter.toFixed(0) : meta.shutter.toFixed(1)}s`
-        : `1/${Math.max(1, Math.round(1 / meta.shutter))}s`;
-  }
-  const aperture =
-    typeof meta.aperture === 'number' && meta.aperture > 0 && Number.isFinite(meta.aperture)
-      ? `f/${meta.aperture.toFixed(1)}`
-      : undefined;
-  const focalLength =
-    typeof meta.focal_len === 'number' && meta.focal_len > 0 && Number.isFinite(meta.focal_len)
-      ? `${Number.isInteger(meta.focal_len) ? meta.focal_len : meta.focal_len.toFixed(1)} mm`
-      : undefined;
-  const focal35 = meta.lens?.FocalLengthIn35mmFormat || meta.lens?.makernotes?.FocalLengthIn35mmFormat;
-  const focalLengthIn35mm =
-    typeof focal35 === 'number' && focal35 > 0 && Number.isFinite(focal35)
-      ? `${Math.round(focal35)} mm`
-      : undefined;
-  const rawLens = (meta.lens?.Lens || meta.lens?.makernotes?.Lens || '').trim();
-  const lensMake = (meta.lens?.LensMake || '').trim();
-  const lensModel =
-    rawLens && lensMake && !rawLens.toLowerCase().includes(lensMake.toLowerCase())
-      ? `${lensMake} ${rawLens}`
-      : rawLens || undefined;
+function runSubprocessPpmDecode(binPath, args, envExtra = {}) {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(binPath, args, {
+      windowsHide: true,
+      env: { ...process.env, ...envExtra },
+    });
+    const chunks = [];
+    let stderr = '';
+    proc.stdout.on('data', (chunk) => chunks.push(chunk));
+    proc.stderr.on('data', (chunk) => (stderr += chunk.toString()));
+    proc.on('close', (code) => {
+      if (code !== 0 || chunks.length === 0) {
+        return reject(new Error(stderr.trim() || `原生 RAW 子进程退出码 ${code}`));
+      }
+      try {
+        const ppmBuf = Buffer.concat(chunks);
+        const parsed = parsePpmToRgba(ppmBuf);
+        resolve(parsed);
+      } catch (err) {
+        reject(err);
+      }
+    });
+    proc.on('error', (err) => reject(err));
+  });
+}
 
-  let gps;
-  const g = meta.gps_data;
-  if (g?.gpsparsed && Array.isArray(g.latitude) && g.latitude.length >= 3 && Array.isArray(g.longitude) && g.longitude.length >= 3) {
-    const latSign = g.latref === 'S' ? -1 : 1;
-    const lngSign = g.longref === 'W' ? -1 : 1;
-    const latitude = latSign * (g.latitude[0] + g.latitude[1] / 60 + g.latitude[2] / 3600);
-    const longitude = lngSign * (g.longitude[0] + g.longitude[1] / 60 + g.longitude[2] / 3600);
-    if (Number.isFinite(latitude) && Number.isFinite(longitude) && Math.abs(latitude) <= 90 && Math.abs(longitude) <= 180) {
-      const latDir = latitude >= 0 ? 'N' : 'S';
-      const lngDir = longitude >= 0 ? 'E' : 'W';
-      gps = {
-        latitude: Number(latitude.toFixed(6)),
-        longitude: Number(longitude.toFixed(6)),
-        ...(typeof g.altitude === 'number' && g.altitude !== 0
-          ? { altitudeMeters: Number((g.altitude * (g.altref === 1 ? -1 : 1)).toFixed(1)) }
-          : {}),
-        formatted: `${Math.abs(latitude).toFixed(4)}° ${latDir}, ${Math.abs(longitude).toFixed(4)}° ${lngDir}`,
-      };
-    }
-  }
-
-  let dateTimeOriginal;
-  if (typeof meta.timestamp === 'number' && meta.timestamp > 0) {
-    const d = new Date(meta.timestamp * 1000);
+function normalizeNativeExif(exif) {
+  if (!exif || typeof exif !== 'object') return {};
+  const next = { ...exif };
+  if (typeof next.timestamp === 'number' && next.timestamp > 0 && !next.dateTimeOriginal) {
+    const d = new Date(next.timestamp * 1000);
     if (!Number.isNaN(d.getTime()) && d.getUTCFullYear() >= 1980) {
       const p = (n) => String(n).padStart(2, '0');
-      dateTimeOriginal = `${d.getFullYear()}:${p(d.getMonth() + 1)}:${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+      next.dateTimeOriginal = `${d.getFullYear()}:${p(d.getMonth() + 1)}:${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
     }
+    delete next.timestamp;
   }
-
-  const rawParams = {};
-  if (meta.raw_width && meta.raw_height) {
-    rawParams.sensorWidth = meta.raw_width;
-    rawParams.sensorHeight = meta.raw_height;
-  }
-  if (meta.width && meta.height) {
-    rawParams.effectiveWidth = meta.width;
-    rawParams.effectiveHeight = meta.height;
-  }
-  if (meta.cdesc && meta.cdesc.trim()) rawParams.cfaPattern = meta.cdesc.trim().slice(0, 4);
-  const bps = meta.color_data?.raw_bps;
-  if (typeof bps === 'number' && bps >= 8 && bps <= 32) rawParams.bitsPerSample = bps;
-  if (meta.dng_version > 0) {
-    const v = meta.dng_version >>> 0;
-    rawParams.dngVersion = `${(v >>> 24) & 0xff}.${(v >>> 16) & 0xff}.${(v >>> 8) & 0xff}.${v & 0xff}`;
-  }
-  if (Array.isArray(meta.color_data?.cam_mul) && meta.color_data.cam_mul.some((n) => n > 0)) {
-    rawParams.cameraMultipliers = meta.color_data.cam_mul.slice(0, 4).map((v) => Number(v || 0).toFixed(3)).join(' ');
-  }
-  if (Array.isArray(meta.color_data?.pre_mul) && meta.color_data.pre_mul.some((n) => n > 0)) {
-    rawParams.daylightMultipliers = meta.color_data.pre_mul.slice(0, 4).map((v) => Number(v || 0).toFixed(3)).join(' ');
-  }
-  if (meta.color_data?.black > 0) rawParams.blackLevel = String(Math.round(meta.color_data.black));
-  if (meta.color_data?.maximum > 0) rawParams.whiteLevel = String(Math.round(meta.color_data.maximum));
-
-  return {
-    ...(meta.camera_make?.trim() ? { cameraMake: meta.camera_make.trim() } : {}),
-    ...(meta.camera_model?.trim() ? { cameraModel: meta.camera_model.trim() } : {}),
-    ...(lensModel ? { lensModel } : {}),
-    ...(dateTimeOriginal ? { dateTimeOriginal } : {}),
-    ...(meta.iso_speed > 0 ? { iso: Math.round(meta.iso_speed) } : {}),
-    ...(aperture ? { aperture } : {}),
-    ...(shutterSpeed ? { shutterSpeed } : {}),
-    ...(focalLength ? { focalLength } : {}),
-    ...(focalLengthIn35mm ? { focalLengthIn35mm } : {}),
-    ...(gps ? { gps } : {}),
-    ...(Object.keys(rawParams).length > 0 ? { rawParams } : {}),
-  };
+  return next;
 }
 
-async function decodeWithLibRaw(filePath) {
+async function decodeRawMultiEngine(filePath, options = {}) {
   const stat = await fs.stat(filePath);
   if (stat.size > MAX_RAW_FILE_BYTES) {
     throw new Error(`RAW 文件超过 512 MB 安全限制 (${Math.round(stat.size / 1024 / 1024)} MB)`);
   }
-  const fileBuffer = await fs.readFile(filePath);
-  const inputBytes = new Uint8Array(fileBuffer);
-  const mod = await getLibRawModule();
-  let inst = new mod.LibRaw();
-  let warning;
 
-  try {
-    const baseSettings = {
-      useCameraWb: true,
-      useAutoWb: false,
-      outputColor: 1,
-      outputBps: 8,
-      userQual: 3,
-      halfSize: false,
-      noAutoBright: false,
-    };
+  const wantHalfSize = Boolean(options && options.halfSize);
+  const threads = resolveWorkerEnvThreads();
+  if (!process.env.OMP_NUM_THREADS) {
+    process.env.OMP_NUM_THREADS = String(threads);
+  }
 
-    inst.open(inputBytes, baseSettings);
-    let meta = inst.metadata(true);
-    if (meta?.width && meta?.height && meta.width * meta.height > MAX_RAW_PIXELS) {
-      const origW = meta.width;
-      const origH = meta.height;
-      inst.delete();
-      inst = new mod.LibRaw();
-      inst.open(inputBytes, { ...baseSettings, halfSize: true });
-      meta = inst.metadata(true);
-      warning = `像素规模 (${origW}×${origH}) 超过 100MP 安全限制，已自动切换至 1/2 分辨率显影`;
-    }
-
-    const exif = mapLibRawMetaToExif(meta);
-    const processed = inst.imageData();
-    if (!processed || !processed.data || !processed.width || !processed.height) {
-      throw new Error('LibRaw 返回了空像素缓冲区');
-    }
-    if (processed.width * processed.height > MAX_RAW_PIXELS) {
-      throw new Error(`显影尺寸超出限制 (${processed.width}×${processed.height})`);
-    }
-
-    const pngBuf = await encodeLibRawPixelsToPng(
-      processed.data,
-      processed.width,
-      processed.height,
-      processed.colors || 3,
-      processed.bits || 8
-    );
-
-    return {
-      ok: true,
-      bytes: new Uint8Array(pngBuf),
-      mime: 'image/png',
-      width: processed.width,
-      height: processed.height,
-      decodeEngine: 'libraw',
-      warning,
-      exif,
-      fileSizeBytes: stat.size,
-    };
-  } finally {
+  // Tier 1: Native C++ Node-API (.node) backed by multi-threaded LibRaw + OpenMP
+  let nativeErr = '';
+  const nativeAddon = loadNativeLibRawAddon();
+  if (nativeAddon) {
     try {
-      inst.delete();
-    } catch {
-      // ignore
+      const decoded = nativeAddon.decodeRawFileSync(filePath, { halfSize: wantHalfSize });
+      if (decoded && decoded.rgba && decoded.width > 0 && decoded.height > 0) {
+        const transferableRgba = new Uint8Array(decoded.rgba.length);
+        transferableRgba.set(decoded.rgba);
+        return {
+          ok: true,
+          kind: 'rgba',
+          rgba: transferableRgba,
+          width: decoded.width,
+          height: decoded.height,
+          decodeEngine: 'libraw-native',
+          rawStage: decoded.rawStage || (wantHalfSize ? 'working-proxy' : 'full'),
+          warning: decoded.warning,
+          exif: normalizeNativeExif(decoded.exif),
+          fileSizeBytes: stat.size,
+        };
+      }
+    } catch (err) {
+      nativeErr = err instanceof Error ? err.message : String(err);
     }
   }
+
+  // Tier 2: Multi-threaded OpenMP + SIMD native dcraw_emu CLI writing raw P6 PPM to stdout
+  let emuErr = '';
+  const dcrawEmuBin = findExecutableOnDisk('dcraw_emu');
+  if (dcrawEmuBin) {
+    try {
+      const emuArgs = wantHalfSize
+        ? ['-h', '-w', '-q', '3', '-o', '1', '-Z', '-', filePath]
+        : ['-w', '-q', '3', '-o', '1', '-Z', '-', filePath];
+      const [exif, decoded] = await Promise.all([
+        getRawMetadataViaCli(dcrawEmuBin, filePath),
+        runSubprocessPpmDecode(
+          dcrawEmuBin,
+          emuArgs,
+          { OMP_NUM_THREADS: String(threads) }
+        ),
+      ]);
+      return {
+        ok: true,
+        kind: 'rgba',
+        rgba: decoded.rgba,
+        width: decoded.width,
+        height: decoded.height,
+        decodeEngine: 'dcraw-emu',
+        rawStage: wantHalfSize ? 'working-proxy' : 'full',
+        exif,
+        fileSizeBytes: stat.size,
+      };
+    } catch (err) {
+      emuErr = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  // Tier 3: Bundled native dcraw executable writing raw P6 PPM directly to RGBA
+  let dcrawErr = '';
+  const dcrawBin = findExecutableOnDisk('dcraw');
+  if (dcrawBin) {
+    try {
+      const dcrawArgs = wantHalfSize
+        ? ['-c', '-h', '-w', '-q', '3', filePath]
+        : ['-c', '-w', '-q', '3', filePath];
+      const [exif, decoded] = await Promise.all([
+        getRawMetadataViaCli(dcrawBin, filePath),
+        runSubprocessPpmDecode(dcrawBin, dcrawArgs),
+      ]);
+      return {
+        ok: true,
+        kind: 'rgba',
+        rgba: decoded.rgba,
+        width: decoded.width,
+        height: decoded.height,
+        decodeEngine: 'dcraw',
+        rawStage: wantHalfSize ? 'working-proxy' : 'full',
+        ...(nativeErr || emuErr
+          ? {
+              warning: `原生多核插件未激活 (${nativeErr || emuErr})，已通过内置 dcraw 原生加速完成显影`,
+            }
+          : {}),
+        exif,
+        fileSizeBytes: stat.size,
+      };
+    } catch (err) {
+      dcrawErr = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  // Tier 4: Full-resolution embedded JPEG preview fallback
+  const fileBuf = await fs.readFile(filePath);
+  const largest = findLargestEmbeddedJpegBytes(new Uint8Array(fileBuf));
+  if (!largest) {
+    throw new Error(
+      `原生 RAW 显影均未成功 (${nativeErr || emuErr || dcrawErr || '无可用原生解码器'})，且文件不包含全分辨率内嵌 JPEG 预览`
+    );
+  }
+  const metaBin = dcrawEmuBin || dcrawBin;
+  const meta = await getRawMetadataViaCli(metaBin, filePath);
+  return {
+    ok: true,
+    kind: 'jpeg',
+    jpegBytes: largest.bytes,
+    mime: 'image/jpeg',
+    width: largest.width,
+    height: largest.height,
+    decodeEngine: 'embedded-preview',
+    rawStage: 'embedded-preview',
+    warning: `RAW 传感器原片显影受限 (${nativeErr || emuErr || dcrawErr || 'unavailable'})，已回退至内嵌 JPEG 预览`,
+    exif: meta,
+    fileSizeBytes: stat.size,
+  };
 }
 
-parentPort.on('message', async (msg) => {
-  const { id, task } = msg;
-  try {
-    if (task === 'decode-libraw') {
-      const result = await decodeWithLibRaw(msg.filePath);
-      parentPort.postMessage(
-        { id, ...result },
-        [result.bytes.buffer]
-      );
-      return;
-    }
-
-    if (task === 'encode-ppm') {
-      const parsed = await parsePpmAndEncodeToPng(Buffer.from(msg.ppmBuffer));
-      const out = new Uint8Array(parsed.png);
-      parentPort.postMessage(
-        { id, ok: true, bytes: out, width: parsed.width, height: parsed.height },
-        [out.buffer]
-      );
-      return;
-    }
-
-    if (task === 'scan-embedded-jpeg') {
-      const fileBuf = await fs.readFile(msg.filePath);
-      const largest = findLargestEmbeddedJpegBytes(new Uint8Array(fileBuf));
-      if (!largest) {
-        parentPort.postMessage({ id, ok: false, error: '未包含内嵌全分辨率 JPEG 预览' });
+if (parentPort) {
+  parentPort.on('message', async (msg) => {
+    const { id, task } = msg;
+    try {
+      if (task === 'decode-raw' || task === 'decode-libraw') {
+        const result = await decodeRawMultiEngine(msg.filePath, {
+          halfSize: Boolean(msg.halfSize),
+        });
+        const transfer =
+          result.kind === 'rgba' && result.rgba
+            ? [result.rgba.buffer]
+            : result.jpegBytes
+              ? [result.jpegBytes.buffer]
+              : [];
+        parentPort.postMessage({ id, ...result }, transfer);
         return;
       }
-      const out = new Uint8Array(largest.bytes);
-      parentPort.postMessage(
-        { id, ok: true, bytes: out, mime: 'image/jpeg', width: largest.width, height: largest.height },
-        [out.buffer]
-      );
-      return;
-    }
 
-    parentPort.postMessage({ id, ok: false, error: `未知 Worker 任务: ${task}` });
-  } catch (err) {
-    parentPort.postMessage({
-      id,
-      ok: false,
-      error: err instanceof Error ? err.message : String(err),
-    });
-  }
-});
+      if (task === 'scan-embedded-jpeg') {
+        const fileBuf = await fs.readFile(msg.filePath);
+        const largest = findLargestEmbeddedJpegBytes(new Uint8Array(fileBuf));
+        if (!largest) {
+          parentPort.postMessage({ id, ok: false, error: '未包含内嵌全分辨率 JPEG 预览' });
+          return;
+        }
+        parentPort.postMessage(
+          {
+            id,
+            ok: true,
+            kind: 'jpeg',
+            jpegBytes: largest.bytes,
+            mime: 'image/jpeg',
+            width: largest.width,
+            height: largest.height,
+            rawStage: 'embedded-preview',
+          },
+          [largest.bytes.buffer]
+        );
+        return;
+      }
+
+      parentPort.postMessage({ id, ok: false, error: `未知 Worker 任务: ${task}` });
+    } catch (err) {
+      parentPort.postMessage({
+        id,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+}
+
+module.exports = {
+  parsePpmToRgba,
+  findLargestEmbeddedJpegBytes,
+  resolveWorkerEnvThreads,
+};

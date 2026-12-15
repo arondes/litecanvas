@@ -61,6 +61,7 @@ import {
   clearAssetRenderCache,
   clearLayerRenderCache,
   exportProjectToBlob,
+  getImageSourceDimensions,
   LoadedImageCache,
 } from './engine/canvasRenderer';
 import {
@@ -111,7 +112,12 @@ import {
   rotateProjectCanvas,
   updateStackProject,
 } from './engine/projectOps';
-import { loadLocalImageFile, resolveDataUrlDimensions } from './utils/exif';
+import {
+  isRawFileName,
+  loadFastEmbeddedRawPreview,
+  loadLocalImageFile,
+  resolveDataUrlDimensions,
+} from './utils/exif';
 import {
   getRegisteredRawBitmap,
   isRawBitmapUri,
@@ -190,6 +196,7 @@ import type {
   PhotoRating,
   PointColorSwatch,
   ProjectState,
+  RawPipelineStage,
   RecentFileEntry,
   RetouchSettings,
   RetouchStroke,
@@ -457,6 +464,7 @@ export default function App() {
     undefined
   );
   const [isExporting, setIsExporting] = useState(false);
+  const [isUpgradingRaw, setIsUpgradingRaw] = useState(false);
   const [batchExportProgress, setBatchExportProgress] =
     useState<BatchExportProgressState | null>(null);
   const batchCancelRef = useRef(false);
@@ -470,6 +478,17 @@ export default function App() {
   const openLcpInputRef = useRef<HTMLInputElement>(null);
   const autosaveHydratedRef = useRef(false);
   const histCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const rawSourceRefMapRef = useRef<
+    Map<
+      string,
+      {
+        file?: File & { path?: string };
+        filePath?: string;
+        stage: RawPipelineStage;
+      }
+    >
+  >(new Map());
+  const rawUpgradePromiseMapRef = useRef<Map<string, Promise<boolean>>>(new Map());
 
   const allPresets = useMemo(
     () => [...BUILTIN_FILTER_PRESETS, ...customPresets],
@@ -944,6 +963,10 @@ export default function App() {
         for (const asset of Object.values(cd.state.assets)) {
           if (asset.src?.startsWith('blob:') && !liveSrcs.has(asset.src)) {
             URL.revokeObjectURL(asset.src);
+          }
+          const stillLive = remainingDocs.some((rd) => Boolean(rd.state.assets[asset.id]));
+          if (!stillLive) {
+            rawSourceRefMapRef.current.delete(asset.id);
           }
         }
         if (cd.thumbnailSrc?.startsWith('blob:') && !liveSrcs.has(cd.thumbnailSrc)) {
@@ -1793,8 +1816,7 @@ export default function App() {
     height: number;
   } | null => {
     if (!targetSourceImage) return null;
-    const natW = targetSourceImage.naturalWidth || targetSourceImage.width;
-    const natH = targetSourceImage.naturalHeight || targetSourceImage.height;
+    const { width: natW, height: natH } = getImageSourceDimensions(targetSourceImage);
     if (!natW || !natH) return null;
     const scale = Math.min(1, 320 / Math.max(natW, natH));
     const sw = Math.max(16, Math.round(natW * scale));
@@ -2015,8 +2037,7 @@ export default function App() {
         showToast('请先等待照片加载完成', 'error');
         return;
       }
-      const natW = targetSourceImage.naturalWidth || targetSourceImage.width;
-      const natH = targetSourceImage.naturalHeight || targetSourceImage.height;
+      const { width: natW, height: natH } = getImageSourceDimensions(targetSourceImage);
       if (!natW || !natH) return;
 
       const maxDim = 360;
@@ -2692,6 +2713,219 @@ export default function App() {
     });
   }, [openLcpContent, showToast]);
 
+  const swapAssetSourceInDocs = useCallback(
+    async (
+      assetId: string,
+      next: {
+        src: string;
+        imageBitmap?: ImageBitmap;
+        width: number;
+        height: number;
+        rawStage: RawPipelineStage;
+        exif: import('./types/editor').ExifMetadata;
+        filePath?: string;
+      }
+    ) => {
+      const stillReferenced = docsRef.current.some((d) =>
+        Boolean(d.state.assets[assetId])
+      );
+      if (!stillReferenced) {
+        if (next.src.startsWith('blob:')) URL.revokeObjectURL(next.src);
+        return;
+      }
+
+      let resolvedSource: import('./engine/canvasRenderer').CachedImageSource | undefined =
+        next.imageBitmap;
+      if (!resolvedSource) {
+        resolvedSource = await new Promise<HTMLImageElement | undefined>((resolve) => {
+          const el = new Image();
+          el.crossOrigin = 'anonymous';
+          el.onload = () => resolve(el);
+          el.onerror = () => resolve(undefined);
+          el.src = next.src;
+        });
+      }
+      if (!resolvedSource) return;
+
+      const oldBlobUrls: string[] = [];
+      const nextDocs = docsRef.current.map((doc) => {
+        const existingAsset = doc.state.assets[assetId];
+        if (!existingAsset) return doc;
+        if (existingAsset.src?.startsWith('blob:') && existingAsset.src !== next.src) {
+          oldBlobUrls.push(existingAsset.src);
+        }
+
+        const nextAsset = {
+          ...existingAsset,
+          src: next.src,
+          naturalWidth: next.width,
+          naturalHeight: next.height,
+          rawStage: next.rawStage,
+          ...(next.filePath ? { sourceFilePath: next.filePath } : {}),
+          exif: {
+            ...(existingAsset.exif || {}),
+            ...next.exif,
+            rawParams: {
+              ...(existingAsset.exif?.rawParams || {}),
+              ...(next.exif.rawParams || {}),
+              rawStage: next.rawStage,
+            },
+          },
+        };
+
+        // If project canvas opened at Stage-A preview dimensions (smaller than sensor/full)
+        // and user hasn't cropped/resized canvas yet, upgrade canvas & layer transform smoothly.
+        const singleImgLayer =
+          doc.state.layers.length === 1 && doc.state.layers[0].type === 'image'
+            ? doc.state.layers[0]
+            : null;
+        const canExpandProjectDims =
+          Boolean(singleImgLayer) &&
+          singleImgLayer!.assetId === assetId &&
+          (existingAsset.rawStage === 'embedded-preview' ||
+            existingAsset.rawStage === 'working-proxy') &&
+          next.width > doc.state.project.width &&
+          Math.abs(
+            doc.state.project.width / Math.max(1, doc.state.project.height) -
+              next.width / Math.max(1, next.height)
+          ) < 0.04;
+
+        let nextProject = doc.state.project;
+        let nextLayers = doc.state.layers;
+        let nextZoom = doc.zoom;
+        if (canExpandProjectDims && singleImgLayer) {
+          const rx = next.width / Math.max(1, doc.state.project.width);
+          const ry = next.height / Math.max(1, doc.state.project.height);
+          nextProject = {
+            ...doc.state.project,
+            width: next.width,
+            height: next.height,
+          };
+          nextLayers = [
+            {
+              ...singleImgLayer,
+              transform: {
+                ...singleImgLayer.transform,
+                x: singleImgLayer.transform.x * rx,
+                y: singleImgLayer.transform.y * ry,
+                width: singleImgLayer.transform.width * rx,
+                height: singleImgLayer.transform.height * ry,
+              },
+            },
+          ];
+          nextZoom = doc.zoom / rx;
+        }
+
+        return {
+          ...doc,
+          zoom: nextZoom,
+          state: {
+            ...doc.state,
+            project: nextProject,
+            layers: nextLayers,
+            assets: {
+              ...doc.state.assets,
+              [assetId]: nextAsset,
+            },
+          },
+        };
+      });
+
+      docsRef.current = nextDocs;
+      setDocs(nextDocs);
+      setImageCache((prev) => ({ ...prev, [assetId]: resolvedSource! }));
+      clearAssetRenderCache([assetId]);
+
+      const liveRawBitmapUris = new Set<string>();
+      for (const rd of nextDocs) {
+        for (const a of Object.values(rd.state.assets)) {
+          if (isRawBitmapUri(a.src)) liveRawBitmapUris.add(a.src);
+        }
+        if (isRawBitmapUri(rd.thumbnailSrc)) liveRawBitmapUris.add(rd.thumbnailSrc);
+      }
+      for (const u of oldBlobUrls) URL.revokeObjectURL(u);
+      releaseOrphanRawBitmaps(liveRawBitmapUris);
+    },
+    []
+  );
+
+  const upgradeAssetToFullResolution = useCallback(
+    async (assetId: string): Promise<boolean> => {
+      const existingInFlight = rawUpgradePromiseMapRef.current.get(assetId);
+      if (existingInFlight) return existingInFlight;
+
+      const refEntry = rawSourceRefMapRef.current.get(assetId);
+      if (!refEntry || refEntry.stage === 'full') return false;
+
+      const promise = (async () => {
+        setIsUpgradingRaw(true);
+        try {
+          const desktop = typeof window !== 'undefined' ? window.litecanvasDesktop : undefined;
+          if (desktop?.isElectron && desktop.decodeRaw && refEntry.filePath) {
+            const decoded = await desktop.decodeRaw(refEntry.filePath, { halfSize: false });
+            if (decoded) {
+              let finalSrc = decoded.dataUrl || '';
+              let imageBitmap: ImageBitmap | undefined;
+              if (decoded.rgba && decoded.width > 0 && decoded.height > 0) {
+                const reg = await registerRawRgbaAsBitmap(
+                  decoded.rgba,
+                  decoded.width,
+                  decoded.height
+                );
+                finalSrc = reg.uri;
+                imageBitmap = reg.imageBitmap;
+              }
+              const stage: RawPipelineStage = decoded.rawStage ?? 'full';
+              await swapAssetSourceInDocs(assetId, {
+                src: finalSrc,
+                imageBitmap,
+                width: decoded.width,
+                height: decoded.height,
+                rawStage: stage,
+                filePath: refEntry.filePath,
+                exif: {
+                  ...decoded.exif,
+                  width: decoded.width,
+                  height: decoded.height,
+                },
+              });
+              rawSourceRefMapRef.current.set(assetId, { ...refEntry, stage });
+              return true;
+            }
+          }
+
+          if (refEntry.file) {
+            const loaded = await loadLocalImageFile(refEntry.file, { rawHalfSize: false });
+            const stage: RawPipelineStage = loaded.rawStage ?? 'full';
+            await swapAssetSourceInDocs(assetId, {
+              src: loaded.dataUrl,
+              imageBitmap: loaded.imageBitmap,
+              width: loaded.width,
+              height: loaded.height,
+              rawStage: stage,
+              filePath: loaded.filePath,
+              exif: loaded.exif,
+            });
+            rawSourceRefMapRef.current.set(assetId, { ...refEntry, stage });
+            return true;
+          }
+          return false;
+        } catch {
+          return false;
+        } finally {
+          rawUpgradePromiseMapRef.current.delete(assetId);
+          if (rawUpgradePromiseMapRef.current.size === 0) {
+            setIsUpgradingRaw(false);
+          }
+        }
+      })();
+
+      rawUpgradePromiseMapRef.current.set(assetId, promise);
+      return promise;
+    },
+    [swapAssetSourceInDocs]
+  );
+
   const openOrImportFile = async (file: File, asLayer: boolean) => {
     if (file.name.toLowerCase().endsWith('.lcp')) {
       try {
@@ -2706,8 +2940,109 @@ export default function App() {
       return;
     }
 
+    const desktop = typeof window !== 'undefined' ? window.litecanvasDesktop : undefined;
+    if (isRawFileName(file.name)) {
+      try {
+        const fastPreview = await loadFastEmbeddedRawPreview(file);
+        if (fastPreview) {
+          const smallThumb = await createSmallThumbnailDataUrl(fastPreview.dataUrl, 160);
+          const initW = fastPreview.sensorWidth || fastPreview.width;
+          const initH = fastPreview.sensorHeight || fastPreview.height;
+          let createdAssetId = '';
+          if (asLayer) {
+            const { state } = addImageLayerToProject(projectState, {
+              name: fastPreview.name,
+              src: fastPreview.dataUrl,
+              width: initW,
+              height: initH,
+              rawStage: 'embedded-preview',
+              sourceFilePath: fastPreview.filePath,
+              exif: fastPreview.exif,
+            });
+            const keys = Object.keys(state.assets);
+            createdAssetId = keys[keys.length - 1] || '';
+            const layerId = state.layers[state.layers.length - 1]?.id;
+            commitState(state, `导入图层: ${fastPreview.name}`, layerId, 'layer_add');
+            setInspectorTab('layers');
+            setActiveTool('move');
+          } else {
+            const { state, layerId } = createProjectFromImage({
+              name: fastPreview.name,
+              src: fastPreview.dataUrl,
+              width: initW,
+              height: initH,
+              rawStage: 'embedded-preview',
+              sourceFilePath: fastPreview.filePath,
+              exif: fastPreview.exif,
+            });
+            createdAssetId = Object.keys(state.assets)[0] || '';
+            openStateAsNewTab(
+              state,
+              layerId,
+              `打开照片: ${fastPreview.name}`,
+              'open_image',
+              smallThumb || fastPreview.dataUrl
+            );
+          }
+
+          if (createdAssetId) {
+            rawSourceRefMapRef.current.set(createdAssetId, {
+              file,
+              filePath: fastPreview.filePath,
+              stage: 'embedded-preview',
+            });
+            showToast(
+              `已秒开预览「${fastPreview.name}」(${initW}×${initH})，正在后台显影传感器数据…`
+            );
+            void (async () => {
+              try {
+                const decoded = await loadLocalImageFile(file, {
+                  rawHalfSize: desktop?.isElectron ? false : 'auto',
+                });
+                const stage: RawPipelineStage = decoded.rawStage ?? 'full';
+                await swapAssetSourceInDocs(createdAssetId, {
+                  src: decoded.dataUrl,
+                  imageBitmap: decoded.imageBitmap,
+                  width: decoded.width,
+                  height: decoded.height,
+                  rawStage: stage,
+                  filePath: decoded.filePath || fastPreview.filePath,
+                  exif: decoded.exif,
+                });
+                rawSourceRefMapRef.current.set(createdAssetId, {
+                  file,
+                  filePath: decoded.filePath || fastPreview.filePath,
+                  stage,
+                });
+                setRecentFiles(
+                  recordRecentFile({
+                    id: `recent_${decoded.name}`,
+                    name: decoded.name,
+                    width: decoded.width,
+                    height: decoded.height,
+                    format: decoded.exif.fileFormat,
+                    openedAt: Date.now(),
+                    thumbnailSrc: smallThumb,
+                    ...(decoded.filePath ? { filePath: decoded.filePath } : {}),
+                    exif: decoded.exif,
+                  })
+                );
+              } catch {
+                // Keep embedded preview active if background RAW decode fails
+              }
+            })();
+          }
+          return;
+        }
+      } catch {
+        // Fall back to direct decode below
+      }
+    }
+
     try {
-      const loaded = await loadLocalImageFile(file);
+      const loaded = await loadLocalImageFile(file, {
+        rawHalfSize: desktop?.isElectron ? false : 'auto',
+      });
       const smallThumb = await createSmallThumbnailDataUrl(loaded.dataUrl, 160);
       setRecentFiles(
         recordRecentFile({
@@ -2734,14 +3069,19 @@ export default function App() {
         ])
       );
 
+      let createdAssetId = '';
       if (asLayer) {
         const { state, layerId } = addImageLayerToProject(projectState, {
           name: loaded.name,
           src: loaded.dataUrl,
           width: loaded.width,
           height: loaded.height,
+          rawStage: loaded.rawStage,
+          sourceFilePath: loaded.filePath,
           exif: loaded.exif,
         });
+        const keys = Object.keys(state.assets);
+        createdAssetId = keys[keys.length - 1] || '';
         commitState(state, `导入图层: ${loaded.name}`, layerId, 'layer_add');
         setInspectorTab('layers');
         setActiveTool('move');
@@ -2751,8 +3091,11 @@ export default function App() {
           src: loaded.dataUrl,
           width: loaded.width,
           height: loaded.height,
+          rawStage: loaded.rawStage,
+          sourceFilePath: loaded.filePath,
           exif: loaded.exif,
         });
+        createdAssetId = Object.keys(state.assets)[0] || '';
         openStateAsNewTab(
           state,
           layerId,
@@ -2761,7 +3104,15 @@ export default function App() {
           smallThumb || loaded.dataUrl
         );
       }
+
       const isRaw = Boolean(loaded.exif?.fileFormat?.startsWith('RAW'));
+      if (isRaw && createdAssetId && loaded.rawStage && loaded.rawStage !== 'full') {
+        rawSourceRefMapRef.current.set(createdAssetId, {
+          file,
+          filePath: loaded.filePath,
+          stage: loaded.rawStage,
+        });
+      }
       if (
         isRaw &&
         (loaded.decodeEngine === 'libraw-native' ||
@@ -2802,6 +3153,78 @@ export default function App() {
     async (fp: string, asLayer: boolean) => {
       const desktop = typeof window !== 'undefined' ? window.litecanvasDesktop : undefined;
       if (!desktop?.readImageFileFromPath) return false;
+      const baseName = fp.split(/[/\\]/).pop() || fp;
+
+      // Stage A fast embedded JPEG preview for desktop RAWs before full-res native decode completes
+      if (isRawFileName(fp) && desktop.extractRawPreview) {
+        try {
+          const preview = await desktop.extractRawPreview(fp);
+          if (preview && preview.dataUrl && preview.width > 0 && preview.height > 0) {
+            const smallThumb = await createSmallThumbnailDataUrl(preview.dataUrl, 160);
+            const extUpper = (baseName.split('.').pop() || 'RAW').toUpperCase();
+            const previewExif = {
+              fileName: baseName,
+              fileFormat: `RAW (${extUpper})`,
+              width: preview.width,
+              height: preview.height,
+              bitDepth: 14,
+              colorProfile: 'sRGB IEC61966-2.1',
+              rawParams: {
+                rawFormat: extUpper,
+                decodeEngine: 'embedded-preview' as const,
+                rawStage: 'embedded-preview' as const,
+              },
+            };
+            let createdAssetId = '';
+            if (asLayer) {
+              const { state, layerId } = addImageLayerToProject(getActiveDoc().state, {
+                name: baseName,
+                src: preview.dataUrl,
+                width: preview.width,
+                height: preview.height,
+                rawStage: 'embedded-preview',
+                sourceFilePath: fp,
+                exif: previewExif,
+              });
+              const keys = Object.keys(state.assets);
+              createdAssetId = keys[keys.length - 1] || '';
+              commitState(state, `导入图层: ${baseName}`, layerId, 'layer_add');
+              setInspectorTab('layers');
+              setActiveTool('move');
+            } else {
+              const { state, layerId } = createProjectFromImage({
+                name: baseName,
+                src: preview.dataUrl,
+                width: preview.width,
+                height: preview.height,
+                rawStage: 'embedded-preview',
+                sourceFilePath: fp,
+                exif: previewExif,
+              });
+              createdAssetId = Object.keys(state.assets)[0] || '';
+              openStateAsNewTab(
+                state,
+                layerId,
+                `打开照片: ${baseName}`,
+                'open_image',
+                smallThumb || preview.dataUrl
+              );
+            }
+            if (createdAssetId) {
+              rawSourceRefMapRef.current.set(createdAssetId, {
+                filePath: fp,
+                stage: 'embedded-preview',
+              });
+              showToast(`已秒开预览「${baseName}」，后台原生多线程显影中…`);
+              void upgradeAssetToFullResolution(createdAssetId);
+            }
+            return true;
+          }
+        } catch {
+          // Fall through to full readImageFileFromPath below
+        }
+      }
+
       const loaded = await desktop.readImageFileFromPath(fp);
       if (!loaded) return false;
       let finalSrc = loaded.dataUrl || '';
@@ -2854,14 +3277,19 @@ export default function App() {
           },
         ])
       );
+      let createdAssetId = '';
       if (asLayer) {
         const { state, layerId } = addImageLayerToProject(getActiveDoc().state, {
           name: loaded.name,
           src: finalSrc,
           width: finalW,
           height: finalH,
+          rawStage: loaded.rawStage,
+          sourceFilePath: fp,
           exif: finalExif,
         });
+        const keys = Object.keys(state.assets);
+        createdAssetId = keys[keys.length - 1] || '';
         commitState(state, `导入图层: ${loaded.name}`, layerId, 'layer_add');
         setInspectorTab('layers');
         setActiveTool('move');
@@ -2871,8 +3299,11 @@ export default function App() {
           src: finalSrc,
           width: finalW,
           height: finalH,
+          rawStage: loaded.rawStage,
+          sourceFilePath: fp,
           exif: finalExif,
         });
+        createdAssetId = Object.keys(state.assets)[0] || '';
         openStateAsNewTab(
           state,
           layerId,
@@ -2882,6 +3313,12 @@ export default function App() {
         );
       }
       const isRaw = Boolean(finalExif?.fileFormat?.startsWith('RAW'));
+      if (isRaw && createdAssetId && loaded.rawStage && loaded.rawStage !== 'full') {
+        rawSourceRefMapRef.current.set(createdAssetId, {
+          filePath: fp,
+          stage: loaded.rawStage,
+        });
+      }
       if (
         isRaw &&
         (loaded.decodeEngine === 'libraw-native' ||
@@ -2911,7 +3348,7 @@ export default function App() {
       }
       return true;
     },
-    [commitState, getActiveDoc, openStateAsNewTab, showToast]
+    [commitState, getActiveDoc, openStateAsNewTab, showToast, swapAssetSourceInDocs, upgradeAssetToFullResolution]
   );
 
   const handleOpenRecent = async (entry: RecentFileEntry) => {
@@ -3234,6 +3671,31 @@ export default function App() {
     return nextCache;
   };
 
+  const prepareDocForFullResExport = useCallback(
+    async (docId: string): Promise<{ state: ProjectState; cache: LoadedImageCache }> => {
+      const current = docsRef.current.find((d) => d.id === docId) ?? getActiveDoc();
+      const pendingAssetIds = Object.values(current.state.assets)
+        .filter(
+          (a) =>
+            a.rawStage &&
+            a.rawStage !== 'full' &&
+            rawSourceRefMapRef.current.has(a.id)
+        )
+        .map((a) => a.id);
+
+      if (pendingAssetIds.length > 0) {
+        for (const aid of pendingAssetIds) {
+          await upgradeAssetToFullResolution(aid);
+        }
+      }
+
+      const refreshed = docsRef.current.find((d) => d.id === docId) ?? getActiveDoc();
+      const cache = await ensureDocImagesLoaded(refreshed.state);
+      return { state: refreshed.state, cache };
+    },
+    [getActiveDoc, upgradeAssetToFullResolution]
+  );
+
   const runBatchExportList = async (
     targetIds: string[],
     opts: ExportModalOptions
@@ -3282,15 +3744,15 @@ export default function App() {
         });
 
         try {
-          const cache = await ensureDocImagesLoaded(doc.state);
+          const { state: exportState, cache } = await prepareDocForFullResExport(doc.id);
           const scaledDims = opts.maxLongEdgePx
             ? computeScaledDimensionsForLongEdge(
-                doc.state.project.width,
-                doc.state.project.height,
+                exportState.project.width,
+                exportState.project.height,
                 opts.maxLongEdgePx
               )
             : undefined;
-          const blob = await exportProjectToBlob(doc.state, cache, allPresets, {
+          const blob = await exportProjectToBlob(exportState, cache, allPresets, {
             format: opts.format,
             quality: opts.quality,
             scale: scaledDims ? 1 : opts.scale,
@@ -3386,8 +3848,8 @@ export default function App() {
     setIsExporting(true);
     try {
       const doc = getActiveDoc();
-      const cache = await ensureDocImagesLoaded(doc.state);
-      const blob = await exportProjectToBlob(doc.state, cache, allPresets, {
+      const { state: exportState, cache } = await prepareDocForFullResExport(doc.id);
+      const blob = await exportProjectToBlob(exportState, cache, allPresets, {
         format: opts.format,
         quality: opts.quality,
         scale: opts.scale,
@@ -3432,19 +3894,19 @@ export default function App() {
     const safeName =
       (doc.state.project.name || 'LiteCanvas_Export').replace(/[\\/:*?"<>|]/g, '_') ||
       'LiteCanvas_Export';
-    const scaled =
-      settings.resizeMode === 'dimensions' && settings.maxLongEdgePx
-        ? computeScaledDimensionsForLongEdge(
-            doc.state.project.width,
-            doc.state.project.height,
-            settings.maxLongEdgePx
-          )
-        : undefined;
 
     setIsExporting(true);
     try {
-      const cache = await ensureDocImagesLoaded(doc.state);
-      const blob = await exportProjectToBlob(doc.state, cache, allPresets, {
+      const { state: exportState, cache } = await prepareDocForFullResExport(doc.id);
+      const scaled =
+        settings.resizeMode === 'dimensions' && settings.maxLongEdgePx
+          ? computeScaledDimensionsForLongEdge(
+              exportState.project.width,
+              exportState.project.height,
+              settings.maxLongEdgePx
+            )
+          : undefined;
+      const blob = await exportProjectToBlob(exportState, cache, allPresets, {
         format: settings.format,
         quality: settings.quality,
         scale: scaled ? 1 : settings.scale,
@@ -3469,7 +3931,7 @@ export default function App() {
     } finally {
       setIsExporting(false);
     }
-  }, [getActiveDoc, allPresets, showToast]);
+  }, [getActiveDoc, prepareDocForFullResExport, allPresets, showToast]);
 
   // Stack Studio handlers
   const handleOpenStackStudioFromMenu = useCallback(() => {
@@ -4347,6 +4809,20 @@ export default function App() {
           onSaveFilmRecipe={handleSaveFilmRecipe}
           onDeleteFilmRecipe={handleDeleteFilmRecipe}
           onImportFilmRecipe={handleImportFilmRecipe}
+          canUpgradeRaw={Boolean(
+            targetAsset &&
+              targetAsset.rawStage &&
+              targetAsset.rawStage !== 'full' &&
+              rawSourceRefMapRef.current.has(targetAsset.id)
+          )}
+          isUpgradingRaw={isUpgradingRaw}
+          onUpgradeRawFullRes={() => {
+            if (targetAsset) {
+              void upgradeAssetToFullResolution(targetAsset.id).then((ok) => {
+                if (ok) showToast(`已升级「${targetAsset.name}」至全分辨率原片`);
+              });
+            }
+          }}
           onOpenPhotoStats={() => setModal('stats')}
         />
       </div>

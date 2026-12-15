@@ -10,7 +10,7 @@ interface RegisteredRawBitmapEntry {
 const rawBitmapRegistry = new Map<string, RegisteredRawBitmapEntry>();
 let nextRawBitmapSeq = 1;
 
-export function isRawBitmapUri(src: unknown): src is string {
+export function isRawBitmapUri(src: unknown): boolean {
   return typeof src === 'string' && src.startsWith(RAW_BITMAP_URI_PREFIX);
 }
 
@@ -67,17 +67,17 @@ export function registerRawImageBitmap(bitmap: ImageBitmap): {
 }
 
 export function getRegisteredRawBitmap(uri: string | null | undefined): ImageBitmap | null {
-  if (!isRawBitmapUri(uri)) return null;
+  if (!uri || !isRawBitmapUri(uri)) return null;
   return rawBitmapRegistry.get(uri)?.bitmap ?? null;
 }
 
 export function getRegisteredRawThumbnail(uri: string | null | undefined): string {
-  if (!isRawBitmapUri(uri)) return '';
+  if (!uri || !isRawBitmapUri(uri)) return '';
   return rawBitmapRegistry.get(uri)?.thumbnailDataUrl ?? '';
 }
 
 export function releaseRawBitmapUri(uri: string | null | undefined): boolean {
-  if (!isRawBitmapUri(uri)) return false;
+  if (!uri || !isRawBitmapUri(uri)) return false;
   const entry = rawBitmapRegistry.get(uri);
   if (!entry) return false;
   rawBitmapRegistry.delete(uri);

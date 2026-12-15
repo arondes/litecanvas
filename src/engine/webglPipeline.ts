@@ -13,6 +13,11 @@ import {
   hasActivePointColors,
   prepareColorGrading,
 } from './colorScience';
+import {
+  canRunFilmLabOnGpu,
+  isFilmLabNeutral,
+  prepareFilmLabGpuUniforms,
+} from './filmEngine';
 import { ByteBudgetLruCache } from './renderCache';
 import type {
   HslAdjustments,
@@ -141,6 +146,49 @@ export function computeViewportRoiRect(params: {
   }
 
   return { x, y, width, height };
+}
+
+export interface ExportTileSpec {
+  tileRect: ViewportRoiRect;
+  paddedRect: ViewportRoiRect;
+  insetX: number;
+  insetY: number;
+}
+
+/**
+ * Splits a full-resolution canvas into bounded tiles with optional overlap halo
+ * so 60MP–150MP exports never exceed WebGL maxTextureSize or exhaust RAM/VRAM
+ * while keeping blur/sharpen neighborhood filters seamless at boundaries.
+ */
+export function computeExportTileGrid(
+  totalWidth: number,
+  totalHeight: number,
+  tileSize = 1536,
+  haloPx = 32
+): ExportTileSpec[] {
+  const safeW = Math.max(1, Math.round(totalWidth));
+  const safeH = Math.max(1, Math.round(totalHeight));
+  const step = Math.max(128, Math.round(tileSize));
+  const pad = Math.max(0, Math.round(haloPx));
+  const tiles: ExportTileSpec[] = [];
+
+  for (let y = 0; y < safeH; y += step) {
+    const h = Math.min(step, safeH - y);
+    const py0 = Math.max(0, y - pad);
+    const py1 = Math.min(safeH, y + h + pad);
+    for (let x = 0; x < safeW; x += step) {
+      const w = Math.min(step, safeW - x);
+      const px0 = Math.max(0, x - pad);
+      const px1 = Math.min(safeW, x + w + pad);
+      tiles.push({
+        tileRect: { x, y, width: w, height: h },
+        paddedRect: { x: px0, y: py0, width: px1 - px0, height: py1 - py0 },
+        insetX: x - px0,
+        insetY: y - py0,
+      });
+    }
+  }
+  return tiles;
 }
 
 /**
@@ -956,6 +1004,7 @@ precision highp float;
 precision highp int;
 
 in vec2 v_uv;
+in vec2 v_fullUv;
 out vec4 fragColor;
 
 uniform sampler2D u_baseTex;
@@ -1073,6 +1122,329 @@ void main() {
   fragColor = vec4(clamp(outC / 255.0, 0.0, 1.0), basePx.a);
 }`;
 
+export const GLOW_EXTRACT_FRAG_SRC = `#version 300 es
+precision highp float;
+precision highp int;
+
+in vec2 v_uv;
+out vec4 fragColor;
+
+uniform sampler2D u_srcTex;
+uniform int u_mode; // 0 = Halation extract, 1 = Bloom extract
+uniform float u_halThresh;
+uniform vec3 u_halColor;
+uniform float u_bloomHiBias;
+
+float smoothstep01g(float e0, float e1, float x) {
+  float denom = e1 - e0;
+  float t = clamp((x - e0) / (abs(denom) < 1e-5 ? 1e-5 : denom), 0.0, 1.0);
+  return t * t * (3.0 - 2.0 * t);
+}
+
+void main() {
+  vec4 px = texture(u_srcTex, v_uv);
+  if (px.a <= 0.001) {
+    fragColor = vec4(0.0, 0.0, 0.0, 1.0);
+    return;
+  }
+  vec3 lin = pow(clamp(px.rgb, 0.0, 1.0), vec3(2.2));
+  float luma = 0.2126 * lin.r + 0.7152 * lin.g + 0.0722 * lin.b;
+  if (u_mode == 0) {
+    if (luma <= u_halThresh) {
+      fragColor = vec4(0.0, 0.0, 0.0, 1.0);
+      return;
+    }
+    float excess = (luma - u_halThresh) / max(0.05, 1.0 - u_halThresh);
+    fragColor = vec4(u_halColor * excess, 1.0);
+  } else {
+    float weight = (1.0 - u_bloomHiBias) + u_bloomHiBias * smoothstep01g(0.18, 0.85, luma);
+    fragColor = vec4(lin * weight, 1.0);
+  }
+}`;
+
+export const GLOW_BLUR_FRAG_SRC = `#version 300 es
+precision highp float;
+precision highp int;
+
+in vec2 v_uv;
+out vec4 fragColor;
+
+uniform sampler2D u_srcTex;
+uniform ivec2 u_texSize;
+uniform int u_axis; // 0 = horizontal, 1 = vertical
+uniform int u_radius;
+
+void main() {
+  ivec2 maxCoord = max(ivec2(0), u_texSize - ivec2(1));
+  ivec2 pCoord = clamp(ivec2(floor(v_uv * vec2(u_texSize))), ivec2(0), maxCoord);
+  int rad = clamp(u_radius, 1, 24);
+  vec3 sum = vec3(0.0);
+  float count = 0.0;
+  for (int k = -24; k <= 24; k++) {
+    if (abs(k) > rad) continue;
+    ivec2 sc = u_axis == 0
+      ? clamp(pCoord + ivec2(k, 0), ivec2(0), maxCoord)
+      : clamp(pCoord + ivec2(0, k), ivec2(0), maxCoord);
+    sum += texelFetch(u_srcTex, sc, 0).rgb;
+    count += 1.0;
+  }
+  fragColor = vec4(sum / max(1.0, count), 1.0);
+}`;
+
+export const FILM_FRAG_SRC = `#version 300 es
+precision highp float;
+precision highp int;
+
+in vec2 v_uv;
+in vec2 v_fullUv;
+out vec4 fragColor;
+
+uniform sampler2D u_srcTex;
+uniform sampler2D u_filmCurveLut;
+uniform sampler2D u_halTex;
+uniform sampler2D u_bloomTex;
+uniform sampler2D u_brushMaskTex;
+uniform ivec2 u_texSize;
+uniform ivec2 u_fullSize;
+uniform int u_filmPassMode; // 0 = full single-pass, 1 = stage1+2 (pre-glow), 2 = stage3+4+5 (post-glow)
+
+// Stage 1: Film Sim
+uniform float u_simActive;
+uniform mat3 u_filmMatrix;
+uniform float u_filmWarmth;
+uniform float u_filmTint;
+uniform float u_filmContrast;
+uniform float u_filmSat;
+uniform float u_filmMonoMix;
+uniform vec3 u_filmMonoWeights;
+uniform vec3 u_filmShadowTint;
+uniform vec3 u_filmHighlightTint;
+uniform float u_filmBlackLift;
+
+// Stage 2: Vignette & Light Leak
+uniform float u_vigActive;
+uniform vec4 u_vigParams; // intensity, range, feather, roundness
+uniform vec2 u_vigCenter;
+
+uniform float u_leakActive;
+uniform vec4 u_leakParams; // x, y, sizeNorm, feather
+uniform vec3 u_leakAngInt; // cos(-ang), sin(-ang), intensity
+uniform vec3 u_leakColor; // 0..255
+
+// Stage 3: Halation & Bloom
+uniform float u_halActive;
+uniform float u_halInt;
+uniform float u_bloomActive;
+uniform vec2 u_bloomIntDetail; // x=bloomInt, y=detailRetain
+
+// Stage 4: Fade
+uniform float u_fadeActive;
+uniform vec3 u_fadeParams; // blackLiftPx, spanScale, satMult
+uniform vec4 u_fadeShTint; // rgb, str
+uniform vec4 u_fadeHiTint; // rgb, str
+
+// Stage 5: Grain
+uniform float u_grainActive;
+uniform vec4 u_grainParams; // amp, baseCell, roughAmt, chromaRatio
+uniform vec2 u_grainHiSeed; // hiBias, seedNorm
+
+// Overlays
+uniform float u_applyOverlays;
+uniform float u_overlayMaskActive;
+uniform vec4 u_overlayMaskMeta;
+uniform vec4 u_overlayMaskGeom;
+uniform int u_overlayMaskBrushCh;
+uniform float u_previewPcActive;
+uniform vec4 u_previewPcTarget;
+
+${SHARED_MASK_AND_COLOR_GLSL}
+
+float hash21(vec2 p, float seedOffset) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031 + seedOffset);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+
+float smoothValueNoise(vec2 coord, float seedOffset) {
+  vec2 i = floor(coord);
+  vec2 f = fract(coord);
+  float n00 = (hash21(i, seedOffset) + hash21(i + vec2(17.0, 31.0), seedOffset)) - 1.0;
+  float n10 = (hash21(i + vec2(1.0, 0.0), seedOffset) + hash21(i + vec2(18.0, 31.0), seedOffset)) - 1.0;
+  float n01 = (hash21(i + vec2(0.0, 1.0), seedOffset) + hash21(i + vec2(17.0, 32.0), seedOffset)) - 1.0;
+  float n11 = (hash21(i + vec2(1.0, 1.0), seedOffset) + hash21(i + vec2(18.0, 32.0), seedOffset)) - 1.0;
+  return mix(mix(n00, n10, f.x), mix(n01, n11, f.x), f.y);
+}
+
+vec3 lookupFilmCurve(vec3 rgb255) {
+  vec3 u = (clamp(rgb255, 0.0, 255.0) + 0.5) / 256.0;
+  float r1 = texture(u_filmCurveLut, vec2(u.r, 0.5)).r * 255.0;
+  float g1 = texture(u_filmCurveLut, vec2(u.g, 0.5)).g * 255.0;
+  float b1 = texture(u_filmCurveLut, vec2(u.b, 0.5)).b * 255.0;
+  float rm = texture(u_filmCurveLut, vec2((clamp(r1, 0.0, 255.0) + 0.5) / 256.0, 0.5)).a * 255.0;
+  float gm = texture(u_filmCurveLut, vec2((clamp(g1, 0.0, 255.0) + 0.5) / 256.0, 0.5)).a * 255.0;
+  float bm = texture(u_filmCurveLut, vec2((clamp(b1, 0.0, 255.0) + 0.5) / 256.0, 0.5)).a * 255.0;
+  return vec3(rm, gm, bm);
+}
+
+void main() {
+  ivec2 maxCoord = max(ivec2(0), u_texSize - ivec2(1));
+  ivec2 pCoord = clamp(ivec2(floor(v_uv * vec2(u_texSize))), ivec2(0), maxCoord);
+  vec4 srcPx = texelFetch(u_srcTex, pCoord, 0);
+  if (srcPx.a <= 0.001) {
+    fragColor = vec4(0.0);
+    return;
+  }
+
+  vec3 c = srcPx.rgb * 255.0;
+  vec2 fullSizeF = vec2(max(ivec2(1), u_fullSize));
+  vec2 fullCoord = clamp(v_fullUv, 0.0, 1.0) * fullSizeF;
+
+  if (u_filmPassMode != 2) {
+    if (u_simActive > 0.5) {
+      c = u_filmMatrix * c;
+      c.r += u_filmWarmth + u_filmTint * 0.3;
+      c.g -= u_filmTint * 0.55;
+      c.b += -u_filmWarmth + u_filmTint * 0.3;
+
+      if (u_filmMonoMix > 0.0) {
+        float gray = dot(u_filmMonoWeights, c);
+        c = mix(c, vec3(gray), u_filmMonoMix);
+      } else if (abs(u_filmSat - 1.0) > 0.002) {
+        float luma = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+        c = luma + (c - luma) * u_filmSat;
+      }
+
+      c = lookupFilmCurve(c);
+
+      float lumNorm = clamp((0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b) / 255.0, 0.0, 1.0);
+      float shW = (1.0 - lumNorm) * (1.0 - lumNorm);
+      float hiW = lumNorm * lumNorm;
+      c = (c - 128.0) * u_filmContrast + 128.0 + u_filmShadowTint * shW + u_filmHighlightTint * hiW;
+
+      if (u_filmBlackLift > 0.0) {
+        float lf = u_filmBlackLift / 255.0;
+        c = u_filmBlackLift + c * (1.0 - lf);
+      }
+      c = clamp(c, 0.0, 255.0);
+    }
+
+    if (u_vigActive > 0.5) {
+      vec2 halfWH = max(vec2(1.0), fullSizeF * 0.5);
+      float halfMax = max(1.0, max(fullSizeF.x, fullSizeF.y) * 0.5);
+      vec2 vigCenterPx = u_vigCenter * fullSizeF;
+      vec2 dNorm = (fullCoord - vigCenterPx) / halfWH;
+      float ellipDist = length(dNorm);
+      float circDist = length((fullCoord - vigCenterPx) / halfMax) * 1.1;
+      float rParam = u_vigParams.w;
+      float roundW = (rParam + 1.0) * 0.5;
+      float boxDist = max(abs(dNorm.x), abs(dNorm.y));
+      float dist = rParam >= 0.0
+        ? mix(ellipDist, circDist, rParam)
+        : mix(boxDist, ellipDist, roundW * 2.0);
+      float startR = 0.25 + (1.0 - u_vigParams.y) * 0.85;
+      float endR = startR + 0.18 + u_vigParams.z * 0.85;
+      float fall = smoothstep01(startR, endR, dist);
+      c *= (1.0 - fall * u_vigParams.x * 0.88);
+    }
+
+    if (u_leakActive > 0.5) {
+      vec2 leakCenter = u_leakParams.xy * fullSizeF;
+      float leakRad = max(16.0, max(fullSizeF.x, fullSizeF.y) * u_leakParams.z);
+      vec2 dl = fullCoord - leakCenter;
+      float lx = dl.x * u_leakAngInt.x - dl.y * u_leakAngInt.y;
+      float ly = dl.x * u_leakAngInt.y + dl.y * u_leakAngInt.x;
+      float anisoDist = length(vec2(lx / (leakRad * 1.45), ly / (leakRad * 0.72)));
+      float inner = max(0.0, 0.35 - u_leakParams.w * 0.3);
+      float falloff = 1.0 - smoothstep01(inner, 1.05 + u_leakParams.w * 0.45, anisoDist);
+      if (falloff > 0.002) {
+        vec3 lc = u_leakColor * (falloff * u_leakAngInt.z);
+        c = 255.0 - ((255.0 - c) * (255.0 - lc)) / 255.0;
+      }
+    }
+    c = clamp(c, 0.0, 255.0);
+  }
+
+  if (u_filmPassMode == 2) {
+    vec3 lin = pow(clamp(c / 255.0, 0.0, 1.0), vec3(2.2));
+    if (u_bloomActive > 0.5) {
+      vec3 bRgb = texture(u_bloomTex, v_uv).rgb;
+      float bInt = u_bloomIntDetail.x;
+      float det = u_bloomIntDetail.y;
+      vec3 soft = 1.0 - (1.0 - lin) * (1.0 - clamp(bRgb * bInt, 0.0, 1.0));
+      float hazeMix = bInt * (0.45 - det * 0.35);
+      lin = mix(soft, bRgb, hazeMix);
+    }
+    if (u_halActive > 0.5) {
+      vec3 hRgb = clamp(texture(u_halTex, v_uv).rgb * u_halInt, 0.0, 1.0);
+      lin = 1.0 - (1.0 - lin) * (1.0 - hRgb);
+    }
+    c = pow(clamp(lin, 0.0, 1.0), vec3(1.0 / 2.2)) * 255.0;
+  }
+
+  if (u_filmPassMode != 1) {
+    if (u_fadeActive > 0.5) {
+      if (u_fadeParams.z < 0.999) {
+        float gray = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+        c = gray + (c - gray) * u_fadeParams.z;
+      }
+      c = u_fadeParams.x + c * u_fadeParams.y;
+      float lumN = clamp((0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b) / 255.0, 0.0, 1.0);
+      float shW = (1.0 - lumN) * (1.0 - lumN) * u_fadeShTint.w;
+      float hiW = lumN * lumN * u_fadeHiTint.w;
+      if (shW > 0.001) c = mix(c, u_fadeShTint.rgb, shW);
+      if (hiW > 0.001) c = mix(c, u_fadeHiTint.rgb, hiW);
+      c = clamp(c, 0.0, 255.0);
+    }
+
+    if (u_grainActive > 0.5) {
+      float resScale = max(0.65, max(fullSizeF.x, fullSizeF.y) / 1000.0);
+      float stepSz = max(1.0, u_grainParams.y * resScale);
+      float microW = 0.16 + u_grainParams.z * 0.44;
+      float coarseW = 1.0 - microW * 0.5;
+      float coarse = smoothValueNoise(fullCoord / stepSz, u_grainHiSeed.y);
+      float micro = hash21(floor(fullCoord), u_grainHiSeed.y + 0.37) - 0.5;
+      float lumaN = coarse * coarseW + micro * microW;
+
+      float lumN = clamp((0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b) / 255.0, 0.0, 1.0);
+      float midEnv = 0.45 + 0.55 * sin(lumN * 3.14159265);
+      float hiB = u_grainHiSeed.x;
+      float biasEnv = mix(1.15 - lumN * 0.65, 0.45 + lumN * 0.75, hiB);
+      float weight = midEnv * biasEnv * u_grainParams.x;
+      float lShift = lumaN * weight;
+      float chromaRatio = u_grainParams.w;
+      float cR = 0.0;
+      float cB = 0.0;
+      if (chromaRatio > 0.001) {
+        float cgStep = max(2.0, stepSz * 1.45);
+        cR = (smoothValueNoise(fullCoord / cgStep, u_grainHiSeed.y + 0.61) * 0.5) * weight * chromaRatio;
+        cB = (smoothValueNoise(fullCoord / cgStep, u_grainHiSeed.y + 0.89) * 0.5) * weight * chromaRatio;
+      }
+      c.r = clamp(c.r + lShift + cR, 0.0, 255.0);
+      c.g = clamp(c.g + lShift - (cR + cB) * 0.35, 0.0, 255.0);
+      c.b = clamp(c.b + lShift + cB, 0.0, 255.0);
+    }
+
+    if (u_applyOverlays > 0.5) {
+      if (u_overlayMaskActive > 0.5) {
+        float mAlpha = evalMaskAlpha(u_overlayMaskMeta, u_overlayMaskGeom, u_overlayMaskBrushCh, v_fullUv, u_brushMaskTex);
+        if (mAlpha > 0.01) {
+          c = mix(c, vec3(239.0, 45.0, 68.0), mAlpha * 0.45);
+        }
+      }
+      if (u_previewPcActive > 0.5) {
+        vec3 hsl = rgbToHslDeg(c);
+        float w = evalPointColorWeight(hsl.x, hsl.y, hsl.z, u_previewPcTarget);
+        if (w < 0.99) {
+          float gray = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+          c = mix(vec3(gray * 0.35), c, w);
+        }
+      }
+    }
+  }
+
+  fragColor = vec4(clamp(c / 255.0, 0.0, 1.0), srcPx.a);
+}`;
+
 /* ---------------- WebGL2 Engine Singleton ---------------- */
 
 export interface WebGL2RenderResult {
@@ -1081,12 +1453,42 @@ export interface WebGL2RenderResult {
   reason?: string;
 }
 
+export interface GpuDiagnosticsSnapshot {
+  available: boolean;
+  renderer: string;
+  vendor: string;
+  isSoftwareRenderer: boolean;
+  maxTexSize: number;
+  sourceTextureCount: number;
+  sourceTextureBytes: number;
+  fboBytes: number;
+  totalGpuBytes: number;
+  gpuRenderCount: number;
+  lastRenderMs: number;
+  lastUploadMs: number;
+  lastPassMs: number;
+}
+
 interface GpuSourceTextureEntry {
   key: string;
   assetId: string;
   width: number;
   height: number;
   texture: WebGLTexture;
+}
+
+interface DehazeCacheEntry {
+  dw: number;
+  dh: number;
+  airR: number;
+  airG: number;
+  airB: number;
+  dBytes: Uint8Array;
+}
+
+interface CachedProgram<K extends string> {
+  program: WebGLProgram;
+  uniforms: Record<K, WebGLUniformLocation | null>;
 }
 
 function compileShader(
@@ -1106,11 +1508,12 @@ function compileShader(
   return sh;
 }
 
-function createProgram(
+function createProgramWithUniforms<K extends string>(
   gl: WebGL2RenderingContext,
   vsSource: string,
-  fsSource: string
-): WebGLProgram {
+  fsSource: string,
+  uniformNames: readonly K[]
+): CachedProgram<K> {
   const vs = compileShader(gl, gl.VERTEX_SHADER, vsSource);
   const fs = compileShader(gl, gl.FRAGMENT_SHADER, fsSource);
   const prog = gl.createProgram();
@@ -1129,7 +1532,11 @@ function createProgram(
     gl.deleteProgram(prog);
     throw new Error(log);
   }
-  return prog;
+  const uniforms = {} as Record<K, WebGLUniformLocation | null>;
+  for (const name of uniformNames) {
+    uniforms[name] = gl.getUniformLocation(prog, name);
+  }
+  return { program: prog, uniforms };
 }
 
 function createRgbaTexture(
@@ -1165,21 +1572,191 @@ function hashMaskBrushStrokes(masks: LocalMask[]): string {
     .join('|');
 }
 
+const GRADE_UNIFORM_NAMES = [
+  'u_flipY',
+  'u_uvRegion',
+  'u_texSize',
+  'u_fullSize',
+  'u_srcTex',
+  'u_curveLut',
+  'u_dehazeMap',
+  'u_brushMaskTex',
+  'u_denoiseActive',
+  'u_lumaMix',
+  'u_colorMix',
+  'u_dehazeStrength',
+  'u_dehazeAir',
+  'u_exposureMult',
+  'u_tempShift',
+  'u_tintShift',
+  'u_highlightsAmt',
+  'u_shadowsAmt',
+  'u_whitesOffset',
+  'u_blacksOffset',
+  'u_brightOffset',
+  'u_contrastFactor',
+  'u_contrastNonZero',
+  'u_vibAmt',
+  'u_satFactor',
+  'u_satNonZero',
+  'u_curvesActive',
+  'u_hslActive',
+  'u_hslDelta',
+  'u_pcCount',
+  'u_pcTargets',
+  'u_pcShifts',
+  'u_cgActive',
+  'u_cgSTint',
+  'u_cgMTint',
+  'u_cgHTint',
+  'u_cgLum',
+  'u_cgBlendBalance',
+  'u_maskCount',
+  'u_maskMeta',
+  'u_maskGeom',
+  'u_maskAdjA',
+  'u_maskAdjB',
+  'u_maskBrushCh',
+  'u_grayAmt',
+  'u_sepiaAmt',
+  'u_vignetteAmt',
+  'u_grainAmt',
+  'u_applyOverlays',
+  'u_overlayMaskActive',
+  'u_overlayMaskMeta',
+  'u_overlayMaskGeom',
+  'u_overlayMaskBrushCh',
+  'u_previewPcActive',
+  'u_previewPcTarget',
+] as const;
+
+const BLUR_UNIFORM_NAMES = [
+  'u_flipY',
+  'u_uvRegion',
+  'u_srcTex',
+  'u_texSize',
+  'u_axis',
+  'u_rad1',
+  'u_rad2',
+] as const;
+
+const DETAIL_UNIFORM_NAMES = [
+  'u_flipY',
+  'u_uvRegion',
+  'u_texSize',
+  'u_baseTex',
+  'u_blurTex',
+  'u_brushMaskTex',
+  'u_textureNorm',
+  'u_totalSpatial',
+  'u_thresh',
+  'u_sharpenAmt',
+  'u_clarityAmt',
+  'u_hasLocalClarity',
+  'u_maskCount',
+  'u_maskMeta',
+  'u_maskGeom',
+  'u_maskClarity',
+  'u_maskBrushCh',
+  'u_overlayMaskActive',
+  'u_overlayMaskMeta',
+  'u_overlayMaskGeom',
+  'u_overlayMaskBrushCh',
+  'u_previewPcActive',
+  'u_previewPcTarget',
+] as const;
+
+const GLOW_EXTRACT_UNIFORM_NAMES = [
+  'u_flipY',
+  'u_uvRegion',
+  'u_srcTex',
+  'u_mode',
+  'u_halThresh',
+  'u_halColor',
+  'u_bloomHiBias',
+] as const;
+
+const GLOW_BLUR_UNIFORM_NAMES = [
+  'u_flipY',
+  'u_uvRegion',
+  'u_srcTex',
+  'u_texSize',
+  'u_axis',
+  'u_radius',
+] as const;
+
+const FILM_UNIFORM_NAMES = [
+  'u_flipY',
+  'u_uvRegion',
+  'u_srcTex',
+  'u_filmCurveLut',
+  'u_halTex',
+  'u_bloomTex',
+  'u_brushMaskTex',
+  'u_texSize',
+  'u_fullSize',
+  'u_filmPassMode',
+  'u_simActive',
+  'u_filmMatrix',
+  'u_filmWarmth',
+  'u_filmTint',
+  'u_filmContrast',
+  'u_filmSat',
+  'u_filmMonoMix',
+  'u_filmMonoWeights',
+  'u_filmShadowTint',
+  'u_filmHighlightTint',
+  'u_filmBlackLift',
+  'u_vigActive',
+  'u_vigParams',
+  'u_vigCenter',
+  'u_leakActive',
+  'u_leakParams',
+  'u_leakAngInt',
+  'u_leakColor',
+  'u_halActive',
+  'u_halInt',
+  'u_bloomActive',
+  'u_bloomIntDetail',
+  'u_fadeActive',
+  'u_fadeParams',
+  'u_fadeShTint',
+  'u_fadeHiTint',
+  'u_grainActive',
+  'u_grainParams',
+  'u_grainHiSeed',
+  'u_applyOverlays',
+  'u_overlayMaskActive',
+  'u_overlayMaskMeta',
+  'u_overlayMaskGeom',
+  'u_overlayMaskBrushCh',
+  'u_previewPcActive',
+  'u_previewPcTarget',
+] as const;
+
 class WebGL2ColorEngine {
   private gl: WebGL2RenderingContext | null = null;
   private canvas: HTMLCanvasElement | null = null;
   private disabled = false;
   private maxTexSize = 4096;
+  private rendererName = 'Unknown';
+  private vendorName = 'Unknown';
+  private isSoftwareRenderer = false;
 
-  private gradeProg: WebGLProgram | null = null;
-  private blurProg: WebGLProgram | null = null;
-  private detailProg: WebGLProgram | null = null;
+  private gradeProg: CachedProgram<(typeof GRADE_UNIFORM_NAMES)[number]> | null = null;
+  private blurProg: CachedProgram<(typeof BLUR_UNIFORM_NAMES)[number]> | null = null;
+  private detailProg: CachedProgram<(typeof DETAIL_UNIFORM_NAMES)[number]> | null = null;
+  private glowExtractProg: CachedProgram<(typeof GLOW_EXTRACT_UNIFORM_NAMES)[number]> | null = null;
+  private glowBlurProg: CachedProgram<(typeof GLOW_BLUR_UNIFORM_NAMES)[number]> | null = null;
+  private filmProg: CachedProgram<(typeof FILM_UNIFORM_NAMES)[number]> | null = null;
   private vao: WebGLVertexArrayObject | null = null;
 
   private curveTex: WebGLTexture | null = null;
+  private filmCurveTex: WebGLTexture | null = null;
   private dehazeTex: WebGLTexture | null = null;
   private brushMaskTex: WebGLTexture | null = null;
   private lastBrushHash = '';
+  private lastDehazeKey = '';
 
   private fboBase: WebGLFramebuffer | null = null;
   private texBase: WebGLTexture | null = null;
@@ -1187,15 +1764,32 @@ class WebGL2ColorEngine {
   private texBlurA: WebGLTexture | null = null;
   private fboBlurB: WebGLFramebuffer | null = null;
   private texBlurB: WebGLTexture | null = null;
+  private fboFilm: WebGLFramebuffer | null = null;
+  private texFilm: WebGLTexture | null = null;
   private fboW = 0;
   private fboH = 0;
 
+  private fboGlowA: WebGLFramebuffer | null = null;
+  private texGlowA: WebGLTexture | null = null;
+  private fboGlowB: WebGLFramebuffer | null = null;
+  private texGlowB: WebGLTexture | null = null;
+  private fboGlowHal: WebGLFramebuffer | null = null;
+  private texGlowHal: WebGLTexture | null = null;
+  private glowW = 0;
+  private glowH = 0;
+
   private uploadCanvas: HTMLCanvasElement | null = null;
   private dehazeProbeCanvas: HTMLCanvasElement | null = null;
+  private dehazeEstCache = new Map<string, DehazeCacheEntry>();
+
+  private gpuRenderCount = 0;
+  private lastRenderMs = 0;
+  private lastUploadMs = 0;
+  private lastPassMs = 0;
 
   private sourceTextures = new ByteBudgetLruCache<GpuSourceTextureEntry>({
     maxEntries: 16,
-    maxBytes: 384 * 1024 * 1024,
+    maxBytes: 256 * 1024 * 1024,
     onEvict: (entry) => {
       if (this.gl && !this.gl.isContextLost()) {
         this.gl.deleteTexture(entry.texture);
@@ -1238,9 +1832,36 @@ class WebGL2ColorEngine {
         Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 4096
       );
 
-      this.gradeProg = createProgram(gl, VERTEX_SHADER_SRC, GRADE_FRAG_SRC);
-      this.blurProg = createProgram(gl, VERTEX_SHADER_SRC, TEX_BLUR_FRAG_SRC);
-      this.detailProg = createProgram(gl, VERTEX_SHADER_SRC, DETAIL_FRAG_SRC);
+      const debugExt = gl.getExtension('WEBGL_debug_renderer_info');
+      const rawRenderer = debugExt
+        ? String(gl.getParameter(debugExt.UNMASKED_RENDERER_WEBGL) || '')
+        : String(gl.getParameter(gl.RENDERER) || '');
+      const rawVendor = debugExt
+        ? String(gl.getParameter(debugExt.UNMASKED_VENDOR_WEBGL) || '')
+        : String(gl.getParameter(gl.VENDOR) || '');
+      this.rendererName = rawRenderer || 'WebGL2 Renderer';
+      this.vendorName = rawVendor || 'Unknown';
+      this.isSoftwareRenderer = /swiftshader|llvmpipe|softpipe|software rasterizer|microsoft basic render/i.test(
+        this.rendererName
+      );
+      console.info('[WebGL Renderer]', this.rendererName, `(${this.vendorName})`);
+
+      this.gradeProg = createProgramWithUniforms(gl, VERTEX_SHADER_SRC, GRADE_FRAG_SRC, GRADE_UNIFORM_NAMES);
+      this.blurProg = createProgramWithUniforms(gl, VERTEX_SHADER_SRC, TEX_BLUR_FRAG_SRC, BLUR_UNIFORM_NAMES);
+      this.detailProg = createProgramWithUniforms(gl, VERTEX_SHADER_SRC, DETAIL_FRAG_SRC, DETAIL_UNIFORM_NAMES);
+      this.glowExtractProg = createProgramWithUniforms(
+        gl,
+        VERTEX_SHADER_SRC,
+        GLOW_EXTRACT_FRAG_SRC,
+        GLOW_EXTRACT_UNIFORM_NAMES
+      );
+      this.glowBlurProg = createProgramWithUniforms(
+        gl,
+        VERTEX_SHADER_SRC,
+        GLOW_BLUR_FRAG_SRC,
+        GLOW_BLUR_UNIFORM_NAMES
+      );
+      this.filmProg = createProgramWithUniforms(gl, VERTEX_SHADER_SRC, FILM_FRAG_SRC, FILM_UNIFORM_NAMES);
 
       const vao = gl.createVertexArray();
       const vbo = gl.createBuffer();
@@ -1258,6 +1879,7 @@ class WebGL2ColorEngine {
       this.vao = vao;
 
       this.curveTex = createRgbaTexture(gl, gl.NEAREST);
+      this.filmCurveTex = createRgbaTexture(gl, gl.NEAREST);
       this.dehazeTex = createRgbaTexture(gl, gl.LINEAR);
       this.brushMaskTex = createRgbaTexture(gl, gl.LINEAR);
       gl.bindTexture(gl.TEXTURE_2D, this.brushMaskTex);
@@ -1283,32 +1905,57 @@ class WebGL2ColorEngine {
 
   private resetResources(): void {
     this.sourceTextures.clear();
+    this.dehazeEstCache.clear();
     this.gradeProg = null;
     this.blurProg = null;
     this.detailProg = null;
+    this.glowExtractProg = null;
+    this.glowBlurProg = null;
+    this.filmProg = null;
     this.vao = null;
     this.curveTex = null;
+    this.filmCurveTex = null;
     this.dehazeTex = null;
     this.brushMaskTex = null;
     this.lastBrushHash = '';
+    this.lastDehazeKey = '';
     this.fboBase = null;
     this.texBase = null;
     this.fboBlurA = null;
     this.texBlurA = null;
     this.fboBlurB = null;
     this.texBlurB = null;
+    this.fboFilm = null;
+    this.texFilm = null;
+    this.fboGlowA = null;
+    this.texGlowA = null;
+    this.fboGlowB = null;
+    this.texGlowB = null;
+    this.fboGlowHal = null;
+    this.texGlowHal = null;
     this.fboW = 0;
     this.fboH = 0;
+    this.glowW = 0;
+    this.glowH = 0;
     this.gl = null;
   }
 
   public clearAsset(assetIds?: string[]): void {
     if (!assetIds || assetIds.length === 0) {
       this.sourceTextures.clear();
+      this.dehazeEstCache.clear();
+      this.releaseAllIntermediateFbos();
       return;
     }
     const set = new Set(assetIds);
     this.sourceTextures.deleteMatching((_, entry) => set.has(entry.assetId));
+    for (const key of Array.from(this.dehazeEstCache.keys())) {
+      for (const id of set) {
+        if (key.startsWith(`${id}::`)) {
+          this.dehazeEstCache.delete(key);
+        }
+      }
+    }
   }
 
   public isAvailable(): boolean {
@@ -1320,30 +1967,137 @@ class WebGL2ColorEngine {
     return this.maxTexSize;
   }
 
-  private ensureFbos(gl: WebGL2RenderingContext, w: number, h: number, needBlur: boolean): void {
+  private computeFboBytes(): number {
+    let total = 0;
+    const baseBytes = this.fboW * this.fboH * 4;
+    if (this.texBase) total += baseBytes;
+    if (this.texBlurA) total += baseBytes;
+    if (this.texBlurB) total += baseBytes;
+    if (this.texFilm) total += baseBytes;
+    const gBytes = this.glowW * this.glowH * 4;
+    if (this.texGlowA) total += gBytes;
+    if (this.texGlowB) total += gBytes;
+    if (this.texGlowHal) total += gBytes;
+    return total;
+  }
+
+  public getDiagnostics(): GpuDiagnosticsSnapshot {
+    const available = this.gl !== null && !this.gl.isContextLost() ? true : this.ensureContext() !== null;
+    const srcStats = this.sourceTextures.getStats();
+    const fboBytes = this.computeFboBytes();
+    return {
+      available,
+      renderer: this.rendererName,
+      vendor: this.vendorName,
+      isSoftwareRenderer: this.isSoftwareRenderer,
+      maxTexSize: this.maxTexSize,
+      sourceTextureCount: srcStats.entries,
+      sourceTextureBytes: srcStats.totalBytes,
+      fboBytes,
+      totalGpuBytes: srcStats.totalBytes + fboBytes,
+      gpuRenderCount: this.gpuRenderCount,
+      lastRenderMs: this.lastRenderMs,
+      lastUploadMs: this.lastUploadMs,
+      lastPassMs: this.lastPassMs,
+    };
+  }
+
+  private releaseAllIntermediateFbos(): void {
+    const gl = this.gl;
+    if (!gl || gl.isContextLost()) return;
+    if (this.fboBase) gl.deleteFramebuffer(this.fboBase);
+    if (this.texBase) gl.deleteTexture(this.texBase);
+    this.fboBase = null;
+    this.texBase = null;
+    this.releaseBlurFbos(gl);
+    this.releaseFilmIntermediateFbo(gl);
+    this.releaseGlowFbos(gl);
+    this.fboW = 0;
+    this.fboH = 0;
+  }
+
+  private releaseBlurFbos(gl: WebGL2RenderingContext): void {
+    if (this.fboBlurA) gl.deleteFramebuffer(this.fboBlurA);
+    if (this.texBlurA) gl.deleteTexture(this.texBlurA);
+    if (this.fboBlurB) gl.deleteFramebuffer(this.fboBlurB);
+    if (this.texBlurB) gl.deleteTexture(this.texBlurB);
+    this.fboBlurA = null;
+    this.texBlurA = null;
+    this.fboBlurB = null;
+    this.texBlurB = null;
+  }
+
+  private releaseFilmIntermediateFbo(gl: WebGL2RenderingContext): void {
+    if (this.fboFilm) gl.deleteFramebuffer(this.fboFilm);
+    if (this.texFilm) gl.deleteTexture(this.texFilm);
+    this.fboFilm = null;
+    this.texFilm = null;
+  }
+
+  private releaseGlowFbos(gl: WebGL2RenderingContext): void {
+    if (this.fboGlowA) gl.deleteFramebuffer(this.fboGlowA);
+    if (this.texGlowA) gl.deleteTexture(this.texGlowA);
+    if (this.fboGlowB) gl.deleteFramebuffer(this.fboGlowB);
+    if (this.texGlowB) gl.deleteTexture(this.texGlowB);
+    if (this.fboGlowHal) gl.deleteFramebuffer(this.fboGlowHal);
+    if (this.texGlowHal) gl.deleteTexture(this.texGlowHal);
+    this.fboGlowA = null;
+    this.texGlowA = null;
+    this.fboGlowB = null;
+    this.texGlowB = null;
+    this.fboGlowHal = null;
+    this.texGlowHal = null;
+    this.glowW = 0;
+    this.glowH = 0;
+  }
+
+  private ensureFbos(
+    gl: WebGL2RenderingContext,
+    w: number,
+    h: number,
+    needBase: boolean,
+    needBlur: boolean,
+    needFilmIntermediate: boolean
+  ): void {
+    if (!needBase && !needBlur && !needFilmIntermediate) {
+      if (this.fboBase || this.fboBlurA || this.fboFilm) {
+        if (this.fboBase) gl.deleteFramebuffer(this.fboBase);
+        if (this.texBase) gl.deleteTexture(this.texBase);
+        this.fboBase = null;
+        this.texBase = null;
+        this.releaseBlurFbos(gl);
+        this.releaseFilmIntermediateFbo(gl);
+        this.fboW = 0;
+        this.fboH = 0;
+      }
+      return;
+    }
+
     const sizeChanged = this.fboW !== w || this.fboH !== h;
-    if (sizeChanged || !this.fboBase || !this.texBase) {
+    if (sizeChanged) {
       if (this.fboBase) gl.deleteFramebuffer(this.fboBase);
       if (this.texBase) gl.deleteTexture(this.texBase);
+      this.fboBase = null;
+      this.texBase = null;
+      this.releaseBlurFbos(gl);
+      this.releaseFilmIntermediateFbo(gl);
+      this.fboW = w;
+      this.fboH = h;
+    }
+
+    if (needBase && (!this.fboBase || !this.texBase)) {
       this.texBase = createRgbaTexture(gl, gl.NEAREST);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
       this.fboBase = gl.createFramebuffer();
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboBase);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.texBase, 0);
-
-      if (this.fboBlurA) gl.deleteFramebuffer(this.fboBlurA);
-      if (this.texBlurA) gl.deleteTexture(this.texBlurA);
-      if (this.fboBlurB) gl.deleteFramebuffer(this.fboBlurB);
-      if (this.texBlurB) gl.deleteTexture(this.texBlurB);
-      this.fboBlurA = null;
-      this.texBlurA = null;
-      this.fboBlurB = null;
-      this.texBlurB = null;
-      this.fboW = w;
-      this.fboH = h;
     }
 
-    if (needBlur && (!this.fboBlurA || !this.texBlurA || !this.fboBlurB || !this.texBlurB)) {
+    if (!needBlur) {
+      if (this.fboBlurA || this.fboBlurB) {
+        this.releaseBlurFbos(gl);
+      }
+    } else if (!this.fboBlurA || !this.texBlurA || !this.fboBlurB || !this.texBlurB) {
       this.texBlurA = createRgbaTexture(gl, gl.NEAREST);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
       this.fboBlurA = gl.createFramebuffer();
@@ -1355,6 +2109,65 @@ class WebGL2ColorEngine {
       this.fboBlurB = gl.createFramebuffer();
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboBlurB);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.texBlurB, 0);
+    }
+
+    if (!needFilmIntermediate) {
+      if (this.fboFilm) {
+        this.releaseFilmIntermediateFbo(gl);
+      }
+    } else if (!this.fboFilm || !this.texFilm) {
+      this.texFilm = createRgbaTexture(gl, gl.LINEAR);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      this.fboFilm = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboFilm);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.texFilm, 0);
+    }
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+
+  private ensureGlowFbos(
+    gl: WebGL2RenderingContext,
+    dw: number,
+    dh: number,
+    needHal: boolean
+  ): void {
+    const changed = this.glowW !== dw || this.glowH !== dh;
+    if (changed) {
+      this.releaseGlowFbos(gl);
+      this.glowW = dw;
+      this.glowH = dh;
+    }
+    if (!this.fboGlowA || !this.texGlowA || !this.fboGlowB || !this.texGlowB) {
+      this.texGlowA = createRgbaTexture(gl, gl.LINEAR);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, dw, dh, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      this.fboGlowA = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboGlowA);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.texGlowA, 0);
+
+      this.texGlowB = createRgbaTexture(gl, gl.LINEAR);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, dw, dh, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      this.fboGlowB = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboGlowB);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.texGlowB, 0);
+    }
+    if (needHal && (!this.fboGlowHal || !this.texGlowHal)) {
+      this.texGlowHal = createRgbaTexture(gl, gl.LINEAR);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, dw, dh, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      this.fboGlowHal = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboGlowHal);
+      gl.framebufferTexture2D(
+        gl.FRAMEBUFFER,
+        gl.COLOR_ATTACHMENT0,
+        gl.TEXTURE_2D,
+        this.texGlowHal,
+        0
+      );
+    } else if (!needHal && this.fboGlowHal) {
+      gl.deleteFramebuffer(this.fboGlowHal);
+      if (this.texGlowHal) gl.deleteTexture(this.texGlowHal);
+      this.fboGlowHal = null;
+      this.texGlowHal = null;
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   }
@@ -1447,8 +2260,19 @@ class WebGL2ColorEngine {
       fullHeight?: number;
     } = {}
   ): WebGL2RenderResult {
+    const tStart = typeof performance !== 'undefined' ? performance.now() : 0;
     const gl = this.ensureContext();
-    if (!gl || !this.canvas || !this.gradeProg || !this.blurProg || !this.detailProg || !this.vao) {
+    if (
+      !gl ||
+      !this.canvas ||
+      !this.gradeProg ||
+      !this.blurProg ||
+      !this.detailProg ||
+      !this.glowExtractProg ||
+      !this.glowBlurProg ||
+      !this.filmProg ||
+      !this.vao
+    ) {
       return { ok: false, reason: 'webgl2-unavailable' };
     }
     if (targetW > this.maxTexSize || targetH > this.maxTexSize) {
@@ -1468,9 +2292,7 @@ class WebGL2ColorEngine {
     const encodedMasks = encodeLocalMasks(profile.masks);
     const adj = profile.adjustments;
 
-    // Check spatial pass requirements against full image scale (clamped to shader loop radius 17)
     const resRad = Math.min(17, Math.max(1, Math.round(Math.max(fullW, fullH) / 700)));
-
     const sharpenBoost = adj.sharpen * 0.011 * clamp(adj.sharpenRadius, 0.5, 3);
     const clarityBoost = adj.clarity * 0.0055 - profile.soften * 0.0065;
     const totalSpatial = sharpenBoost + clarityBoost;
@@ -1480,10 +2302,26 @@ class WebGL2ColorEngine {
         targetW > 2 &&
         targetH > 2);
 
+    const filmGpuSupported = canRunFilmLabOnGpu(profile.filmLab);
+    const runFilmGpuPass = filmGpuSupported && !isFilmLabNeutral(profile.filmLab);
+    const filmUni = runFilmGpuPass ? prepareFilmLabGpuUniforms(profile.filmLab) : null;
+    const needGlow = Boolean(
+      filmUni &&
+        (filmUni.halEnabled || filmUni.bloomEnabled) &&
+        targetW > 4 &&
+        targetH > 4
+    );
+
+    const needBaseFbo = needsDetailPass || runFilmGpuPass;
+    const needTexBlurFbo = needsDetailPass && adj.texture !== 0;
+    const needFilmIntermediateFbo =
+      runFilmGpuPass && (needsDetailPass || needGlow);
+
     try {
       if (this.canvas.width !== targetW) this.canvas.width = targetW;
       if (this.canvas.height !== targetH) this.canvas.height = targetH;
 
+      const tUpload0 = typeof performance !== 'undefined' ? performance.now() : 0;
       const srcTex = this.getOrUploadSourceTexture(
         gl,
         sourceKey,
@@ -1495,8 +2333,9 @@ class WebGL2ColorEngine {
         fullW,
         fullH
       );
+      const tUpload1 = typeof performance !== 'undefined' ? performance.now() : 0;
 
-      // Prepare brush masks texture (active brush masks + optional brush overlayMask)
+      // Prepare brush masks texture (only rebuilt when brush geometry hash changes)
       const brushList = [...encodedMasks.brushMasks];
       let overlayBrushCh = -1;
       const overlayMask = options.overlayMask ?? null;
@@ -1552,34 +2391,55 @@ class WebGL2ColorEngine {
         );
       }
 
-      // Prepare Dehaze 220px dark-channel atmosphere estimate
+      // Cached Dehaze 220px atmosphere estimate
       let dehazeAir: [number, number, number] = [0.85, 0.85, 0.85];
       let dehazeStrength = 0;
       if (adj.dehaze !== 0 && targetW > 4 && targetH > 4 && this.dehazeTex) {
-        const probeDims = computeScaledPreviewDimensions(targetW, targetH, false, 220);
-        if (!this.dehazeProbeCanvas) {
-          this.dehazeProbeCanvas = document.createElement('canvas');
-        }
-        this.dehazeProbeCanvas.width = probeDims.width;
-        this.dehazeProbeCanvas.height = probeDims.height;
-        const pctx = this.dehazeProbeCanvas.getContext('2d', { willReadFrequently: true });
-        if (pctx) {
-          pctx.clearRect(0, 0, probeDims.width, probeDims.height);
-          pctx.drawImage(source, 0, 0, probeDims.width, probeDims.height);
-          const probeData = pctx.getImageData(0, 0, probeDims.width, probeDims.height).data;
-          const est = estimateDehazeAtmosphere(probeData, probeDims.width, probeDims.height);
-          if (est) {
-            dehazeAir = [est.airR, est.airG, est.airB];
-            dehazeStrength = clamp(adj.dehaze, -100, 100) / 100;
-            const dBytes = new Uint8Array(est.dw * est.dh * 4);
-            for (let i = 0; i < est.smoothDark.length; i++) {
-              const v = clampByte(est.smoothDark[i] * 255);
-              const idx = i * 4;
-              dBytes[idx] = v;
-              dBytes[idx + 1] = v;
-              dBytes[idx + 2] = v;
-              dBytes[idx + 3] = 255;
+        const dKey = `${assetId}::${sourceKey}`;
+        let est = this.dehazeEstCache.get(dKey);
+        if (!est) {
+          const probeDims = computeScaledPreviewDimensions(fullW, fullH, false, 220);
+          if (!this.dehazeProbeCanvas) {
+            this.dehazeProbeCanvas = document.createElement('canvas');
+          }
+          this.dehazeProbeCanvas.width = probeDims.width;
+          this.dehazeProbeCanvas.height = probeDims.height;
+          const pctx = this.dehazeProbeCanvas.getContext('2d', { willReadFrequently: true });
+          if (pctx) {
+            pctx.clearRect(0, 0, probeDims.width, probeDims.height);
+            pctx.drawImage(source, 0, 0, probeDims.width, probeDims.height);
+            const probeData = pctx.getImageData(0, 0, probeDims.width, probeDims.height).data;
+            const computed = estimateDehazeAtmosphere(probeData, probeDims.width, probeDims.height);
+            if (computed) {
+              const dBytes = new Uint8Array(computed.dw * computed.dh * 4);
+              for (let i = 0; i < computed.smoothDark.length; i++) {
+                const v = clampByte(computed.smoothDark[i] * 255);
+                const idx = i * 4;
+                dBytes[idx] = v;
+                dBytes[idx + 1] = v;
+                dBytes[idx + 2] = v;
+                dBytes[idx + 3] = 255;
+              }
+              est = {
+                dw: computed.dw,
+                dh: computed.dh,
+                airR: computed.airR,
+                airG: computed.airG,
+                airB: computed.airB,
+                dBytes,
+              };
+              if (this.dehazeEstCache.size >= 8) {
+                const oldest = this.dehazeEstCache.keys().next().value;
+                if (oldest) this.dehazeEstCache.delete(oldest);
+              }
+              this.dehazeEstCache.set(dKey, est);
             }
+          }
+        }
+        if (est) {
+          dehazeAir = [est.airR, est.airG, est.airB];
+          dehazeStrength = clamp(adj.dehaze, -100, 100) / 100;
+          if (this.lastDehazeKey !== dKey) {
             gl.bindTexture(gl.TEXTURE_2D, this.dehazeTex);
             gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
             gl.texImage2D(
@@ -1591,107 +2451,22 @@ class WebGL2ColorEngine {
               0,
               gl.RGBA,
               gl.UNSIGNED_BYTE,
-              dBytes
+              est.dBytes
             );
+            this.lastDehazeKey = dKey;
           }
         }
       }
 
-      if (needsDetailPass) {
-        this.ensureFbos(gl, targetW, targetH, adj.texture !== 0);
+      // Allocate strictly required FBOs and immediately release unused Blur/Film/Glow FBOs
+      this.ensureFbos(gl, targetW, targetH, needBaseFbo, needTexBlurFbo, needFilmIntermediateFbo);
+      if (!needGlow) {
+        this.releaseGlowFbos(gl);
       }
 
       gl.bindVertexArray(this.vao);
       gl.disable(gl.BLEND);
       gl.viewport(0, 0, targetW, targetH);
-
-      // ---- Pass 1: Grade Shader ----
-      const gp = this.gradeProg;
-      gl.useProgram(gp);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, needsDetailPass ? this.fboBase : null);
-      gl.uniform1f(gl.getUniformLocation(gp, 'u_flipY'), needsDetailPass ? 0 : 1);
-      gl.uniform4f(
-        gl.getUniformLocation(gp, 'u_uvRegion'),
-        uvRegion[0],
-        uvRegion[1],
-        uvRegion[2],
-        uvRegion[3]
-      );
-      gl.uniform2i(gl.getUniformLocation(gp, 'u_texSize'), targetW, targetH);
-      gl.uniform2i(gl.getUniformLocation(gp, 'u_fullSize'), fullW, fullH);
-
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, srcTex);
-      gl.uniform1i(gl.getUniformLocation(gp, 'u_srcTex'), 0);
-
-      gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, this.curveTex);
-      gl.uniform1i(gl.getUniformLocation(gp, 'u_curveLut'), 1);
-
-      gl.activeTexture(gl.TEXTURE2);
-      gl.bindTexture(gl.TEXTURE_2D, this.dehazeTex);
-      gl.uniform1i(gl.getUniformLocation(gp, 'u_dehazeMap'), 2);
-
-      gl.activeTexture(gl.TEXTURE3);
-      gl.bindTexture(gl.TEXTURE_2D, this.brushMaskTex);
-      gl.uniform1i(gl.getUniformLocation(gp, 'u_brushMaskTex'), 3);
-
-      const denoiseActive = (adj.denoiseColor > 0 || adj.denoiseLuma > 0) && targetW > 2 && targetH > 2;
-      gl.uniform1f(gl.getUniformLocation(gp, 'u_denoiseActive'), denoiseActive ? 1 : 0);
-      gl.uniform1f(gl.getUniformLocation(gp, 'u_lumaMix'), clamp(adj.denoiseLuma / 100, 0, 0.85));
-      gl.uniform1f(gl.getUniformLocation(gp, 'u_colorMix'), clamp(adj.denoiseColor / 100, 0, 0.9));
-
-      gl.uniform1f(gl.getUniformLocation(gp, 'u_dehazeStrength'), dehazeStrength);
-      gl.uniform3f(gl.getUniformLocation(gp, 'u_dehazeAir'), dehazeAir[0], dehazeAir[1], dehazeAir[2]);
-
-      const contrastFactor =
-        adj.contrast >= 0
-          ? 1 + (adj.contrast / 100) * 1.4
-          : 1 / (1 + (-adj.contrast / 100) * 1.4);
-      gl.uniform1f(gl.getUniformLocation(gp, 'u_exposureMult'), Math.pow(2, adj.exposure));
-      gl.uniform1f(gl.getUniformLocation(gp, 'u_tempShift'), (adj.temperature / 100) * 42);
-      gl.uniform1f(gl.getUniformLocation(gp, 'u_tintShift'), (adj.tint / 100) * 32);
-      gl.uniform1f(gl.getUniformLocation(gp, 'u_highlightsAmt'), adj.highlights / 100);
-      gl.uniform1f(gl.getUniformLocation(gp, 'u_shadowsAmt'), adj.shadows / 100);
-      gl.uniform1f(gl.getUniformLocation(gp, 'u_whitesOffset'), (adj.whites / 100) * 45);
-      gl.uniform1f(gl.getUniformLocation(gp, 'u_blacksOffset'), (adj.blacks / 100) * 45);
-      gl.uniform1f(gl.getUniformLocation(gp, 'u_brightOffset'), (adj.brightness / 100) * 85);
-      gl.uniform1f(gl.getUniformLocation(gp, 'u_contrastFactor'), contrastFactor);
-      gl.uniform1f(gl.getUniformLocation(gp, 'u_contrastNonZero'), adj.contrast !== 0 ? 1 : 0);
-      gl.uniform1f(gl.getUniformLocation(gp, 'u_vibAmt'), adj.vibrance / 100);
-      gl.uniform1f(gl.getUniformLocation(gp, 'u_satFactor'), 1 + adj.saturation / 100);
-      gl.uniform1f(gl.getUniformLocation(gp, 'u_satNonZero'), adj.saturation !== 0 ? 1 : 0);
-
-      gl.uniform1f(gl.getUniformLocation(gp, 'u_curvesActive'), packedCurves.active ? 1 : 0);
-
-      const hslEnc = encodeHslUniforms(profile.hsl);
-      gl.uniform1f(gl.getUniformLocation(gp, 'u_hslActive'), hslEnc.active ? 1 : 0);
-      gl.uniform3fv(gl.getUniformLocation(gp, 'u_hslDelta'), hslEnc.deltas);
-
-      const pcEnc = encodePointColorUniforms(profile.pointColors);
-      gl.uniform1i(gl.getUniformLocation(gp, 'u_pcCount'), pcEnc.count);
-      gl.uniform4fv(gl.getUniformLocation(gp, 'u_pcTargets'), pcEnc.targets);
-      gl.uniform3fv(gl.getUniformLocation(gp, 'u_pcShifts'), pcEnc.shifts);
-
-      const cg = prepareColorGrading(profile.colorGrading);
-      gl.uniform1f(gl.getUniformLocation(gp, 'u_cgActive'), cg.active ? 1 : 0);
-      gl.uniform3fv(gl.getUniformLocation(gp, 'u_cgSTint'), cg.sTint);
-      gl.uniform3fv(gl.getUniformLocation(gp, 'u_cgMTint'), cg.mTint);
-      gl.uniform3fv(gl.getUniformLocation(gp, 'u_cgHTint'), cg.hTint);
-      gl.uniform3f(gl.getUniformLocation(gp, 'u_cgLum'), cg.sLum, cg.mLum, cg.hLum);
-      gl.uniform2f(gl.getUniformLocation(gp, 'u_cgBlendBalance'), cg.blending, cg.balance);
-
-      gl.uniform1i(gl.getUniformLocation(gp, 'u_maskCount'), encodedMasks.count);
-      gl.uniform4fv(gl.getUniformLocation(gp, 'u_maskMeta'), encodedMasks.meta);
-      gl.uniform4fv(gl.getUniformLocation(gp, 'u_maskGeom'), encodedMasks.geom);
-      gl.uniform4fv(gl.getUniformLocation(gp, 'u_maskAdjA'), encodedMasks.adjA);
-      gl.uniform4fv(gl.getUniformLocation(gp, 'u_maskAdjB'), encodedMasks.adjB);
-      gl.uniform1iv(gl.getUniformLocation(gp, 'u_maskBrushCh'), encodedMasks.brushChannel);
-
-      gl.uniform1f(gl.getUniformLocation(gp, 'u_grayAmt'), profile.grayscale);
-      gl.uniform1f(gl.getUniformLocation(gp, 'u_sepiaAmt'), profile.sepia);
-      gl.uniform1f(gl.getUniformLocation(gp, 'u_vignetteAmt'), profile.vignette / 100);
-      gl.uniform1f(gl.getUniformLocation(gp, 'u_grainAmt'), profile.grain);
 
       const overlayMeta = [0, 0.5, 1, 0];
       const overlayGeom = [0, 0, 1, 1];
@@ -1717,14 +2492,98 @@ class WebGL2ColorEngine {
       }
       const previewPc = options.previewPointColor ?? null;
 
-      gl.uniform1f(gl.getUniformLocation(gp, 'u_applyOverlays'), needsDetailPass ? 0 : 1);
-      gl.uniform1f(gl.getUniformLocation(gp, 'u_overlayMaskActive'), overlayMask ? 1 : 0);
-      gl.uniform4fv(gl.getUniformLocation(gp, 'u_overlayMaskMeta'), overlayMeta);
-      gl.uniform4fv(gl.getUniformLocation(gp, 'u_overlayMaskGeom'), overlayGeom);
-      gl.uniform1i(gl.getUniformLocation(gp, 'u_overlayMaskBrushCh'), overlayBrushCh);
-      gl.uniform1f(gl.getUniformLocation(gp, 'u_previewPcActive'), previewPc ? 1 : 0);
+      // ---- Pass 1: Grade Shader ----
+      const gp = this.gradeProg.program;
+      const gu = this.gradeProg.uniforms;
+      const gradeIsFinal = !needsDetailPass && !runFilmGpuPass;
+      gl.useProgram(gp);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, gradeIsFinal ? null : this.fboBase);
+      gl.uniform1f(gu.u_flipY, gradeIsFinal ? 1 : 0);
+      gl.uniform4f(gu.u_uvRegion, uvRegion[0], uvRegion[1], uvRegion[2], uvRegion[3]);
+      gl.uniform2i(gu.u_texSize, targetW, targetH);
+      gl.uniform2i(gu.u_fullSize, fullW, fullH);
+
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, srcTex);
+      gl.uniform1i(gu.u_srcTex, 0);
+
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.curveTex);
+      gl.uniform1i(gu.u_curveLut, 1);
+
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, this.dehazeTex);
+      gl.uniform1i(gu.u_dehazeMap, 2);
+
+      gl.activeTexture(gl.TEXTURE3);
+      gl.bindTexture(gl.TEXTURE_2D, this.brushMaskTex);
+      gl.uniform1i(gu.u_brushMaskTex, 3);
+
+      const denoiseActive = (adj.denoiseColor > 0 || adj.denoiseLuma > 0) && targetW > 2 && targetH > 2;
+      gl.uniform1f(gu.u_denoiseActive, denoiseActive ? 1 : 0);
+      gl.uniform1f(gu.u_lumaMix, clamp(adj.denoiseLuma / 100, 0, 0.85));
+      gl.uniform1f(gu.u_colorMix, clamp(adj.denoiseColor / 100, 0, 0.9));
+
+      gl.uniform1f(gu.u_dehazeStrength, dehazeStrength);
+      gl.uniform3f(gu.u_dehazeAir, dehazeAir[0], dehazeAir[1], dehazeAir[2]);
+
+      const contrastFactor =
+        adj.contrast >= 0
+          ? 1 + (adj.contrast / 100) * 1.4
+          : 1 / (1 + (-adj.contrast / 100) * 1.4);
+      gl.uniform1f(gu.u_exposureMult, Math.pow(2, adj.exposure));
+      gl.uniform1f(gu.u_tempShift, (adj.temperature / 100) * 42);
+      gl.uniform1f(gu.u_tintShift, (adj.tint / 100) * 32);
+      gl.uniform1f(gu.u_highlightsAmt, adj.highlights / 100);
+      gl.uniform1f(gu.u_shadowsAmt, adj.shadows / 100);
+      gl.uniform1f(gu.u_whitesOffset, (adj.whites / 100) * 45);
+      gl.uniform1f(gu.u_blacksOffset, (adj.blacks / 100) * 45);
+      gl.uniform1f(gu.u_brightOffset, (adj.brightness / 100) * 85);
+      gl.uniform1f(gu.u_contrastFactor, contrastFactor);
+      gl.uniform1f(gu.u_contrastNonZero, adj.contrast !== 0 ? 1 : 0);
+      gl.uniform1f(gu.u_vibAmt, adj.vibrance / 100);
+      gl.uniform1f(gu.u_satFactor, 1 + adj.saturation / 100);
+      gl.uniform1f(gu.u_satNonZero, adj.saturation !== 0 ? 1 : 0);
+
+      gl.uniform1f(gu.u_curvesActive, packedCurves.active ? 1 : 0);
+
+      const hslEnc = encodeHslUniforms(profile.hsl);
+      gl.uniform1f(gu.u_hslActive, hslEnc.active ? 1 : 0);
+      gl.uniform3fv(gu.u_hslDelta, hslEnc.deltas);
+
+      const pcEnc = encodePointColorUniforms(profile.pointColors);
+      gl.uniform1i(gu.u_pcCount, pcEnc.count);
+      gl.uniform4fv(gu.u_pcTargets, pcEnc.targets);
+      gl.uniform3fv(gu.u_pcShifts, pcEnc.shifts);
+
+      const cg = prepareColorGrading(profile.colorGrading);
+      gl.uniform1f(gu.u_cgActive, cg.active ? 1 : 0);
+      gl.uniform3fv(gu.u_cgSTint, cg.sTint);
+      gl.uniform3fv(gu.u_cgMTint, cg.mTint);
+      gl.uniform3fv(gu.u_cgHTint, cg.hTint);
+      gl.uniform3f(gu.u_cgLum, cg.sLum, cg.mLum, cg.hLum);
+      gl.uniform2f(gu.u_cgBlendBalance, cg.blending, cg.balance);
+
+      gl.uniform1i(gu.u_maskCount, encodedMasks.count);
+      gl.uniform4fv(gu.u_maskMeta, encodedMasks.meta);
+      gl.uniform4fv(gu.u_maskGeom, encodedMasks.geom);
+      gl.uniform4fv(gu.u_maskAdjA, encodedMasks.adjA);
+      gl.uniform4fv(gu.u_maskAdjB, encodedMasks.adjB);
+      gl.uniform1iv(gu.u_maskBrushCh, encodedMasks.brushChannel);
+
+      gl.uniform1f(gu.u_grayAmt, profile.grayscale);
+      gl.uniform1f(gu.u_sepiaAmt, profile.sepia);
+      gl.uniform1f(gu.u_vignetteAmt, profile.vignette / 100);
+      gl.uniform1f(gu.u_grainAmt, profile.grain);
+
+      gl.uniform1f(gu.u_applyOverlays, gradeIsFinal ? 1 : 0);
+      gl.uniform1f(gu.u_overlayMaskActive, overlayMask ? 1 : 0);
+      gl.uniform4fv(gu.u_overlayMaskMeta, overlayMeta);
+      gl.uniform4fv(gu.u_overlayMaskGeom, overlayGeom);
+      gl.uniform1i(gu.u_overlayMaskBrushCh, overlayBrushCh);
+      gl.uniform1f(gu.u_previewPcActive, previewPc ? 1 : 0);
       gl.uniform4f(
-        gl.getUniformLocation(gp, 'u_previewPcTarget'),
+        gu.u_previewPcTarget,
         previewPc?.targetHue ?? 0,
         previewPc?.targetSat ?? 0,
         previewPc?.targetLum ?? 0,
@@ -1733,84 +2592,83 @@ class WebGL2ColorEngine {
 
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
+      let filmInputTex: WebGLTexture | null = this.texBase;
+
       if (needsDetailPass) {
         // ---- Pass 2 (Optional): Separable Texture Blur ----
         if (adj.texture !== 0 && targetW > 4 && targetH > 4) {
-          const bp = this.blurProg;
+          const bp = this.blurProg.program;
+          const bu = this.blurProg.uniforms;
           const rad1 = resRad;
           const rad2 = resRad * 2 + 1;
           gl.useProgram(bp);
-          gl.uniform1f(gl.getUniformLocation(bp, 'u_flipY'), 0);
-          gl.uniform4f(gl.getUniformLocation(bp, 'u_uvRegion'), 0, 0, 1, 1);
-          gl.uniform2i(gl.getUniformLocation(bp, 'u_texSize'), targetW, targetH);
-          gl.uniform1i(gl.getUniformLocation(bp, 'u_rad1'), rad1);
-          gl.uniform1i(gl.getUniformLocation(bp, 'u_rad2'), rad2);
+          gl.uniform1f(bu.u_flipY, 0);
+          gl.uniform4f(bu.u_uvRegion, 0, 0, 1, 1);
+          gl.uniform2i(bu.u_texSize, targetW, targetH);
+          gl.uniform1i(bu.u_rad1, rad1);
+          gl.uniform1i(bu.u_rad2, rad2);
 
           gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboBlurA);
-          gl.uniform1i(gl.getUniformLocation(bp, 'u_axis'), 0);
+          gl.uniform1i(bu.u_axis, 0);
           gl.activeTexture(gl.TEXTURE0);
           gl.bindTexture(gl.TEXTURE_2D, this.texBase);
-          gl.uniform1i(gl.getUniformLocation(bp, 'u_srcTex'), 0);
+          gl.uniform1i(bu.u_srcTex, 0);
           gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
           gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboBlurB);
-          gl.uniform1i(gl.getUniformLocation(bp, 'u_axis'), 1);
+          gl.uniform1i(bu.u_axis, 1);
           gl.activeTexture(gl.TEXTURE0);
           gl.bindTexture(gl.TEXTURE_2D, this.texBlurA);
-          gl.uniform1i(gl.getUniformLocation(bp, 'u_srcTex'), 0);
+          gl.uniform1i(bu.u_srcTex, 0);
           gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
         }
 
-        // ---- Pass 3: Texture + Clarity + Sharpen + Overlays ----
-        const dp = this.detailProg;
+        // ---- Pass 3: Texture + Clarity + Sharpen (+ Overlays if final) ----
+        const detailIsFinal = !runFilmGpuPass;
+        const dp = this.detailProg.program;
+        const du = this.detailProg.uniforms;
         gl.useProgram(dp);
-        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-        gl.uniform1f(gl.getUniformLocation(dp, 'u_flipY'), 1);
-        gl.uniform4f(
-          gl.getUniformLocation(dp, 'u_uvRegion'),
-          uvRegion[0],
-          uvRegion[1],
-          uvRegion[2],
-          uvRegion[3]
-        );
-        gl.uniform2i(gl.getUniformLocation(dp, 'u_texSize'), targetW, targetH);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, detailIsFinal ? null : this.fboFilm);
+        gl.uniform1f(du.u_flipY, detailIsFinal ? 1 : 0);
+        gl.uniform4f(du.u_uvRegion, uvRegion[0], uvRegion[1], uvRegion[2], uvRegion[3]);
+        gl.uniform2i(du.u_texSize, targetW, targetH);
 
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, this.texBase);
-        gl.uniform1i(gl.getUniformLocation(dp, 'u_baseTex'), 0);
+        gl.uniform1i(du.u_baseTex, 0);
 
         gl.activeTexture(gl.TEXTURE1);
         gl.bindTexture(gl.TEXTURE_2D, this.texBlurB || this.texBase);
-        gl.uniform1i(gl.getUniformLocation(dp, 'u_blurTex'), 1);
+        gl.uniform1i(du.u_blurTex, 1);
 
         gl.activeTexture(gl.TEXTURE2);
         gl.bindTexture(gl.TEXTURE_2D, this.brushMaskTex);
-        gl.uniform1i(gl.getUniformLocation(dp, 'u_brushMaskTex'), 2);
+        gl.uniform1i(du.u_brushMaskTex, 2);
 
-        gl.uniform1f(gl.getUniformLocation(dp, 'u_textureNorm'), clamp(adj.texture, -100, 100) / 100);
-        gl.uniform1f(gl.getUniformLocation(dp, 'u_totalSpatial'), totalSpatial);
-        gl.uniform1f(gl.getUniformLocation(dp, 'u_thresh'), (adj.sharpenThreshold / 100) * 28);
-        gl.uniform1f(gl.getUniformLocation(dp, 'u_sharpenAmt'), adj.sharpen);
-        gl.uniform1f(gl.getUniformLocation(dp, 'u_clarityAmt'), adj.clarity);
-        gl.uniform1f(gl.getUniformLocation(dp, 'u_hasLocalClarity'), encodedMasks.hasLocalClarity ? 1 : 0);
+        gl.uniform1f(du.u_textureNorm, clamp(adj.texture, -100, 100) / 100);
+        gl.uniform1f(du.u_totalSpatial, totalSpatial);
+        gl.uniform1f(du.u_thresh, (adj.sharpenThreshold / 100) * 28);
+        gl.uniform1f(du.u_sharpenAmt, adj.sharpen);
+        gl.uniform1f(du.u_clarityAmt, adj.clarity);
+        gl.uniform1f(du.u_hasLocalClarity, encodedMasks.hasLocalClarity ? 1 : 0);
 
         const clarityArr = new Float32Array(MAX_GPU_MASKS);
         for (let i = 0; i < encodedMasks.count; i++) {
           clarityArr[i] = encodedMasks.adjB[i * 4 + 3];
         }
-        gl.uniform1i(gl.getUniformLocation(dp, 'u_maskCount'), encodedMasks.count);
-        gl.uniform4fv(gl.getUniformLocation(dp, 'u_maskMeta'), encodedMasks.meta);
-        gl.uniform4fv(gl.getUniformLocation(dp, 'u_maskGeom'), encodedMasks.geom);
-        gl.uniform1fv(gl.getUniformLocation(dp, 'u_maskClarity'), clarityArr);
-        gl.uniform1iv(gl.getUniformLocation(dp, 'u_maskBrushCh'), encodedMasks.brushChannel);
+        gl.uniform1i(du.u_maskCount, encodedMasks.count);
+        gl.uniform4fv(du.u_maskMeta, encodedMasks.meta);
+        gl.uniform4fv(du.u_maskGeom, encodedMasks.geom);
+        gl.uniform1fv(du.u_maskClarity, clarityArr);
+        gl.uniform1iv(du.u_maskBrushCh, encodedMasks.brushChannel);
 
-        gl.uniform1f(gl.getUniformLocation(dp, 'u_overlayMaskActive'), overlayMask ? 1 : 0);
-        gl.uniform4fv(gl.getUniformLocation(dp, 'u_overlayMaskMeta'), overlayMeta);
-        gl.uniform4fv(gl.getUniformLocation(dp, 'u_overlayMaskGeom'), overlayGeom);
-        gl.uniform1i(gl.getUniformLocation(dp, 'u_overlayMaskBrushCh'), overlayBrushCh);
-        gl.uniform1f(gl.getUniformLocation(dp, 'u_previewPcActive'), previewPc ? 1 : 0);
+        gl.uniform1f(du.u_overlayMaskActive, detailIsFinal && overlayMask ? 1 : 0);
+        gl.uniform4fv(du.u_overlayMaskMeta, overlayMeta);
+        gl.uniform4fv(du.u_overlayMaskGeom, overlayGeom);
+        gl.uniform1i(du.u_overlayMaskBrushCh, overlayBrushCh);
+        gl.uniform1f(du.u_previewPcActive, detailIsFinal && previewPc ? 1 : 0);
         gl.uniform4f(
-          gl.getUniformLocation(dp, 'u_previewPcTarget'),
+          du.u_previewPcTarget,
           previewPc?.targetHue ?? 0,
           previewPc?.targetSat ?? 0,
           previewPc?.targetLum ?? 0,
@@ -1818,10 +2676,208 @@ class WebGL2ColorEngine {
         );
 
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        filmInputTex = this.texFilm;
+      }
+
+      // ---- Pass 4: GPU Film Lab Pipeline (zero CPU getImageData readback!) ----
+      if (runFilmGpuPass && filmUni && filmInputTex) {
+        if (filmUni.simActive && this.filmCurveTex) {
+          gl.bindTexture(gl.TEXTURE_2D, this.filmCurveTex);
+          gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+          gl.texImage2D(
+            gl.TEXTURE_2D,
+            0,
+            gl.RGBA,
+            256,
+            1,
+            0,
+            gl.RGBA,
+            gl.UNSIGNED_BYTE,
+            filmUni.curveLutRgba
+          );
+        }
+
+        const bindFilmCommonUniforms = (
+          passMode: 0 | 1 | 2,
+          srcTexture: WebGLTexture | null,
+          isFinalOut: boolean
+        ) => {
+          const fp = this.filmProg!.program;
+          const fu = this.filmProg!.uniforms;
+          gl.useProgram(fp);
+          gl.uniform1f(fu.u_flipY, isFinalOut ? 1 : 0);
+          gl.uniform4f(fu.u_uvRegion, uvRegion[0], uvRegion[1], uvRegion[2], uvRegion[3]);
+          gl.uniform2i(fu.u_texSize, targetW, targetH);
+          gl.uniform2i(fu.u_fullSize, fullW, fullH);
+          gl.uniform1i(fu.u_filmPassMode, passMode);
+
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, srcTexture);
+          gl.uniform1i(fu.u_srcTex, 0);
+
+          gl.activeTexture(gl.TEXTURE1);
+          gl.bindTexture(gl.TEXTURE_2D, this.filmCurveTex);
+          gl.uniform1i(fu.u_filmCurveLut, 1);
+
+          gl.activeTexture(gl.TEXTURE2);
+          gl.bindTexture(gl.TEXTURE_2D, this.texGlowHal || this.texBase);
+          gl.uniform1i(fu.u_halTex, 2);
+
+          gl.activeTexture(gl.TEXTURE3);
+          gl.bindTexture(gl.TEXTURE_2D, this.texGlowA || this.texBase);
+          gl.uniform1i(fu.u_bloomTex, 3);
+
+          gl.activeTexture(gl.TEXTURE4);
+          gl.bindTexture(gl.TEXTURE_2D, this.brushMaskTex);
+          gl.uniform1i(fu.u_brushMaskTex, 4);
+
+          gl.uniform1f(fu.u_simActive, filmUni.simActive ? 1 : 0);
+          gl.uniformMatrix3fv(fu.u_filmMatrix, true, filmUni.matrix);
+          gl.uniform1f(fu.u_filmWarmth, filmUni.warmthShift);
+          gl.uniform1f(fu.u_filmTint, filmUni.tintShift);
+          gl.uniform1f(fu.u_filmContrast, filmUni.contrastFactor);
+          gl.uniform1f(fu.u_filmSat, filmUni.satFactor);
+          gl.uniform1f(fu.u_filmMonoMix, filmUni.monoMix);
+          gl.uniform3fv(fu.u_filmMonoWeights, filmUni.monoWeights);
+          gl.uniform3fv(fu.u_filmShadowTint, filmUni.shadowTint);
+          gl.uniform3fv(fu.u_filmHighlightTint, filmUni.highlightTint);
+          gl.uniform1f(fu.u_filmBlackLift, filmUni.blackLift);
+
+          gl.uniform1f(fu.u_vigActive, filmUni.vigEnabled ? 1 : 0);
+          gl.uniform4fv(fu.u_vigParams, filmUni.vigParams);
+          gl.uniform2fv(fu.u_vigCenter, filmUni.vigCenter);
+
+          gl.uniform1f(fu.u_leakActive, filmUni.leakEnabled ? 1 : 0);
+          gl.uniform4fv(fu.u_leakParams, filmUni.leakParams);
+          gl.uniform3fv(fu.u_leakAngInt, filmUni.leakAngleAndInt);
+          gl.uniform3fv(fu.u_leakColor, filmUni.leakColor);
+
+          gl.uniform1f(fu.u_halActive, filmUni.halEnabled ? 1 : 0);
+          gl.uniform1f(fu.u_halInt, filmUni.halParams[0]);
+          gl.uniform1f(fu.u_bloomActive, filmUni.bloomEnabled ? 1 : 0);
+          gl.uniform2f(fu.u_bloomIntDetail, filmUni.bloomParams[0], filmUni.bloomParams[3]);
+
+          gl.uniform1f(fu.u_fadeActive, filmUni.fadeEnabled ? 1 : 0);
+          gl.uniform3fv(fu.u_fadeParams, filmUni.fadeParams);
+          gl.uniform4fv(fu.u_fadeShTint, filmUni.fadeShadowTint);
+          gl.uniform4fv(fu.u_fadeHiTint, filmUni.fadeHighlightTint);
+
+          gl.uniform1f(fu.u_grainActive, filmUni.grainEnabled ? 1 : 0);
+          gl.uniform4fv(fu.u_grainParams, filmUni.grainParams);
+          gl.uniform2fv(fu.u_grainHiSeed, filmUni.grainHiBiasAndSeed);
+
+          gl.uniform1f(fu.u_applyOverlays, isFinalOut ? 1 : 0);
+          gl.uniform1f(fu.u_overlayMaskActive, isFinalOut && overlayMask ? 1 : 0);
+          gl.uniform4fv(fu.u_overlayMaskMeta, overlayMeta);
+          gl.uniform4fv(fu.u_overlayMaskGeom, overlayGeom);
+          gl.uniform1i(fu.u_overlayMaskBrushCh, overlayBrushCh);
+          gl.uniform1f(fu.u_previewPcActive, isFinalOut && previewPc ? 1 : 0);
+          gl.uniform4f(
+            fu.u_previewPcTarget,
+            previewPc?.targetHue ?? 0,
+            previewPc?.targetSat ?? 0,
+            previewPc?.targetLum ?? 0,
+            previewPc ? clamp(previewPc.range, 5, 100) : 45
+          );
+        };
+
+        if (!needGlow) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          bindFilmCommonUniforms(0, filmInputTex, true);
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        } else {
+          // Stage 1: Film Sim + Vignette + Leak -> intermediate texture
+          const stage1DestFbo = filmInputTex === this.texBase ? this.fboFilm : this.fboBase;
+          const stage1OutTex = filmInputTex === this.texBase ? this.texFilm : this.texBase;
+          gl.bindFramebuffer(gl.FRAMEBUFFER, stage1DestFbo);
+          bindFilmCommonUniforms(1, filmInputTex, false);
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+          // Tiny <=360px linear-space Glow FBOs (< 0.5 MB total VRAM)
+          const maxD = Math.max(targetW, targetH);
+          const dsScale = Math.min(1, 360 / Math.max(1, maxD));
+          const dw = Math.max(8, Math.round(targetW * dsScale));
+          const dh = Math.max(8, Math.round(targetH * dsScale));
+          this.ensureGlowFbos(gl, dw, dh, filmUni.halEnabled);
+          gl.viewport(0, 0, dw, dh);
+
+          const gep = this.glowExtractProg.program;
+          const geu = this.glowExtractProg.uniforms;
+          const gbp = this.glowBlurProg.program;
+          const gbu = this.glowBlurProg.uniforms;
+
+          const blurGlowBuffer = (rad: number, targetFinalFbo: WebGLFramebuffer | null) => {
+            gl.useProgram(gbp);
+            gl.uniform1f(gbu.u_flipY, 0);
+            gl.uniform4f(gbu.u_uvRegion, 0, 0, 1, 1);
+            gl.uniform2i(gbu.u_texSize, dw, dh);
+            gl.uniform1i(gbu.u_radius, rad);
+            for (let pass = 0; pass < 2; pass++) {
+              gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboGlowB);
+              gl.uniform1i(gbu.u_axis, 0);
+              gl.activeTexture(gl.TEXTURE0);
+              gl.bindTexture(gl.TEXTURE_2D, this.texGlowA);
+              gl.uniform1i(gbu.u_srcTex, 0);
+              gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+              gl.bindFramebuffer(gl.FRAMEBUFFER, pass === 1 && targetFinalFbo ? targetFinalFbo : this.fboGlowA);
+              gl.uniform1i(gbu.u_axis, 1);
+              gl.activeTexture(gl.TEXTURE0);
+              gl.bindTexture(gl.TEXTURE_2D, this.texGlowB);
+              gl.uniform1i(gbu.u_srcTex, 0);
+              gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+            }
+          };
+
+          if (filmUni.halEnabled && this.fboGlowHal) {
+            gl.useProgram(gep);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboGlowA);
+            gl.uniform1f(geu.u_flipY, 0);
+            gl.uniform4f(geu.u_uvRegion, 0, 0, 1, 1);
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, stage1OutTex);
+            gl.uniform1i(geu.u_srcTex, 0);
+            gl.uniform1i(geu.u_mode, 0);
+            gl.uniform1f(geu.u_halThresh, filmUni.halParams[2]);
+            gl.uniform3fv(geu.u_halColor, filmUni.halColor);
+            gl.uniform1f(geu.u_bloomHiBias, 0);
+            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+            const halRad = Math.max(2, Math.round((filmUni.halParams[1] * 18 + 2) * (dw / 360)));
+            blurGlowBuffer(halRad, this.fboGlowHal);
+          }
+
+          if (filmUni.bloomEnabled) {
+            gl.useProgram(gep);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboGlowA);
+            gl.uniform1f(geu.u_flipY, 0);
+            gl.uniform4f(geu.u_uvRegion, 0, 0, 1, 1);
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, stage1OutTex);
+            gl.uniform1i(geu.u_srcTex, 0);
+            gl.uniform1i(geu.u_mode, 1);
+            gl.uniform1f(geu.u_halThresh, 0);
+            gl.uniform3f(geu.u_halColor, 0, 0, 0);
+            gl.uniform1f(geu.u_bloomHiBias, filmUni.bloomParams[2]);
+            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+            const bloomRad = Math.max(2, Math.round((filmUni.bloomParams[1] * 20 + 2) * (dw / 360)));
+            blurGlowBuffer(bloomRad, null);
+          }
+
+          // Stage 2: Composite Halation/Bloom + Fade + Grain -> default framebuffer
+          gl.viewport(0, 0, targetW, targetH);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          bindFilmCommonUniforms(2, stage1OutTex, true);
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        }
       }
 
       gl.bindVertexArray(null);
       gl.flush();
+      const tEnd = typeof performance !== 'undefined' ? performance.now() : 0;
+      this.gpuRenderCount += 1;
+      this.lastUploadMs = Math.max(0, tUpload1 - tUpload0);
+      this.lastPassMs = Math.max(0, tEnd - tUpload1);
+      this.lastRenderMs = Math.max(0, tEnd - tStart);
       return { ok: true, canvas: this.canvas };
     } catch (err) {
       return {

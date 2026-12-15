@@ -15,12 +15,21 @@ import { ByteBudgetLruCache } from './renderCache';
 import { isRawBitmapUri } from '../utils/rawBitmapCache';
 import { collectNonPortableAssetNames } from '../utils/storage';
 import {
+  canRunFilmLabOnGpu,
+  createDefaultFilmLabConfig,
+  prepareFilmLabGpuUniforms,
+} from './filmEngine';
+import {
   buildBrushMaskTextureBytes,
+  computeExportTileGrid,
   computeScaledPreviewDimensions,
   computeViewportRoiRect,
   DETAIL_FRAG_SRC,
   encodeLocalMasks,
   encodePointColorUniforms,
+  FILM_FRAG_SRC,
+  GLOW_BLUR_FRAG_SRC,
+  GLOW_EXTRACT_FRAG_SRC,
   GRADE_FRAG_SRC,
   isWebGL2ProfileSupported,
   MAX_GPU_BRUSH_MASKS,
@@ -316,11 +325,28 @@ test('ByteBudgetLruCache onEvict fires for LRU eviction, deletion, and clear', (
 });
 
 test('GLSL ES 3.00 shaders start cleanly and webgl2Engine degrades gracefully in Node', () => {
-  for (const src of [VERTEX_SHADER_SRC, GRADE_FRAG_SRC, TEX_BLUR_FRAG_SRC, DETAIL_FRAG_SRC]) {
+  for (const src of [
+    VERTEX_SHADER_SRC,
+    GRADE_FRAG_SRC,
+    TEX_BLUR_FRAG_SRC,
+    DETAIL_FRAG_SRC,
+    GLOW_EXTRACT_FRAG_SRC,
+    GLOW_BLUR_FRAG_SRC,
+    FILM_FRAG_SRC,
+  ]) {
     assert.ok(src.startsWith('#version 300 es\n'), 'Shader must start with #version 300 es at byte 0');
   }
+  assert.ok(DETAIL_FRAG_SRC.includes('in vec2 v_fullUv;'), 'DETAIL_FRAG_SRC must declare v_fullUv');
 
   assert.equal(webgl2Engine.isAvailable(), false);
+  const diag = webgl2Engine.getDiagnostics();
+  assert.equal(diag.available, false);
+  assert.equal(diag.sourceTextureCount, 0);
+  assert.equal(diag.sourceTextureBytes, 0);
+  assert.equal(diag.fboBytes, 0);
+  assert.equal(diag.totalGpuBytes, 0);
+  assert.equal(diag.gpuRenderCount, 0);
+
   const profile = composeEffectiveProfile(
     { ...DEFAULT_ADJUSTMENTS, exposure: 0.6 },
     { presetId: null, intensity: 100 },
@@ -400,7 +426,7 @@ test('litecanvas-bitmap URI schema validation and autosave non-portable asset de
   assert.equal(isSafeProjectAssetSrc(sampleUri), true);
   assert.equal(isSafeProjectAssetSrc('litecanvas-bitmap://../etc/passwd'), false);
 
-  const proj = createBlankProject('RAW Test', 1000, 800);
+  const proj = createBlankProject({ name: 'RAW Test', width: 1000, height: 800 });
   proj.assets['raw-1'] = {
     id: 'raw-1',
     name: 'DSC_0001.NEF',
@@ -436,4 +462,88 @@ test('electron native rawWorker parses 8-bit and 16-bit P6 PPM directly into pac
   assert.equal(res16.height, 1);
   assert.deepEqual(Array.from(res16.rgba), [0xab, 0xcd, 0xef, 255]);
 });
+
+test('canRunFilmLabOnGpu gates dust/scratches cleanly and prepares GPU uniforms', () => {
+  const base = createDefaultFilmLabConfig(42);
+  assert.equal(canRunFilmLabOnGpu(base), true);
+
+  const gpuSupported = createDefaultFilmLabConfig(42);
+  gpuSupported.presetId = 'film_1950_slide';
+  gpuSupported.presetIntensity = 80;
+  gpuSupported.effects.vignette.enabled = true;
+  gpuSupported.effects.vignette.intensity = 55;
+  gpuSupported.effects.lightLeak.enabled = true;
+  gpuSupported.effects.lightLeak.intensity = 40;
+  gpuSupported.effects.halation.enabled = true;
+  gpuSupported.effects.halation.intensity = 50;
+  gpuSupported.effects.bloom.enabled = true;
+  gpuSupported.effects.bloom.intensity = 45;
+  gpuSupported.effects.fade.enabled = true;
+  gpuSupported.effects.fade.blackLift = 30;
+  gpuSupported.effects.grain.enabled = true;
+  gpuSupported.effects.grain.intensity = 35;
+  assert.equal(canRunFilmLabOnGpu(gpuSupported), true);
+
+  const uniforms = prepareFilmLabGpuUniforms(gpuSupported);
+  assert.equal(uniforms.active, true);
+  assert.equal(uniforms.simActive, true);
+  assert.equal(uniforms.curveLutRgba.length, 256 * 4);
+  assert.equal(uniforms.matrix.length, 9);
+  assert.equal(uniforms.vigEnabled, true);
+  assert.equal(uniforms.leakEnabled, true);
+  assert.equal(uniforms.halEnabled, true);
+  assert.equal(uniforms.bloomEnabled, true);
+  assert.equal(uniforms.fadeEnabled, true);
+  assert.equal(uniforms.grainEnabled, true);
+
+  const withScratches = createDefaultFilmLabConfig(42);
+  withScratches.effects.scratches.enabled = true;
+  withScratches.effects.scratches.density = 30;
+  withScratches.effects.scratches.opacity = 50;
+  assert.equal(canRunFilmLabOnGpu(withScratches), false);
+
+  const withDust = createDefaultFilmLabConfig(42);
+  withDust.effects.dust.enabled = true;
+  withDust.effects.dust.count = 20;
+  withDust.effects.dust.opacity = 40;
+  assert.equal(canRunFilmLabOnGpu(withDust), false);
+});
+
+test('computeExportTileGrid partitions 60MP frames seamlessly with halo padding', () => {
+  const totalW = 9504;
+  const totalH = 6336;
+  const tiles = computeExportTileGrid(totalW, totalH, 1536, 32);
+
+  // 9504 / 1536 = 7 cols (ceil), 6336 / 1536 = 5 rows (ceil) -> 35 tiles
+  assert.equal(tiles.length, 35);
+
+  let coveredArea = 0;
+  for (const t of tiles) {
+    assert.ok(t.tileRect.width > 0 && t.tileRect.height > 0);
+    assert.ok(t.paddedRect.x >= 0 && t.paddedRect.y >= 0);
+    assert.ok(t.paddedRect.x + t.paddedRect.width <= totalW);
+    assert.ok(t.paddedRect.y + t.paddedRect.height <= totalH);
+    assert.equal(t.insetX, t.tileRect.x - t.paddedRect.x);
+    assert.equal(t.insetY, t.tileRect.y - t.paddedRect.y);
+    coveredArea += t.tileRect.width * t.tileRect.height;
+  }
+  assert.equal(coveredArea, totalW * totalH);
+
+  // Top-left corner tile has zero left/top inset and right/bottom 32px halo
+  const topLeft = tiles[0];
+  assert.equal(topLeft.tileRect.x, 0);
+  assert.equal(topLeft.tileRect.y, 0);
+  assert.equal(topLeft.insetX, 0);
+  assert.equal(topLeft.insetY, 0);
+  assert.equal(topLeft.paddedRect.width, 1536 + 32);
+  assert.equal(topLeft.paddedRect.height, 1536 + 32);
+
+  // Interior tile gets 32px halo on both sides -> insetX === 32, insetY === 32
+  const interior = tiles[8];
+  assert.equal(interior.insetX, 32);
+  assert.equal(interior.insetY, 32);
+  assert.equal(interior.paddedRect.width, 1536 + 64);
+  assert.equal(interior.paddedRect.height, 1536 + 64);
+});
+
 

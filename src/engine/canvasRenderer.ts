@@ -20,7 +20,11 @@ import {
   injectPngMetadata,
 } from './exportBinary';
 import { resolveExportExifSource } from './exportPresets';
-import { applyFilmLabToPixels, isFilmLabNeutral } from './filmEngine';
+import {
+  applyFilmLabToPixels,
+  canRunFilmLabOnGpu,
+  isFilmLabNeutral,
+} from './filmEngine';
 import {
   applyGeometryAndLensToPixels,
   applyRetouchStrokesToPixels,
@@ -32,6 +36,7 @@ import {
 } from './renderCache';
 import {
   type CachedImageSource,
+  computeExportTileGrid,
   computeScaledPreviewDimensions,
   isWebGL2ProfileSupported,
   type ViewportRoiRect,
@@ -439,7 +444,9 @@ function getProcessedImageCanvas(
   const hasPreStage =
     !isGeometryNeutral(preCheckProfile.geometry) || preCheckProfile.retouchStrokes.length > 0;
   const effectiveRoi =
-    roiRect && !hasPreStage && isFilmLabNeutral(preCheckProfile.filmLab) ? roiRect : null;
+    roiRect && !hasPreStage && canRunFilmLabOnGpu(preCheckProfile.filmLab)
+      ? roiRect
+      : null;
 
   const { cacheKey, maxDim, profile } = buildLayerCacheKey(
     layer,
@@ -510,7 +517,7 @@ function getProcessedImageCanvas(
       sourceKey = pre.sourceKey;
     }
 
-    const filmNeutral = isFilmLabNeutral(profile.filmLab);
+    const filmGpu = canRunFilmLabOnGpu(profile.filmLab);
     const gpuRes = webgl2Engine.render(
       sourceEl,
       sourceKey,
@@ -519,7 +526,7 @@ function getProcessedImageCanvas(
       targetH,
       profile,
       {
-        ...(filmNeutral
+        ...(filmGpu
           ? {
               overlayMask: !fullResolution ? overlayMask : null,
               previewPointColor:
@@ -538,11 +545,11 @@ function getProcessedImageCanvas(
       outCanvas.height = targetH;
       const outCtx = outCanvas.getContext(
         '2d',
-        filmNeutral ? undefined : { willReadFrequently: true }
+        filmGpu ? undefined : { willReadFrequently: true }
       );
       if (outCtx) {
         outCtx.drawImage(gpuRes.canvas, 0, 0);
-        if (!filmNeutral) {
+        if (!filmGpu && !isFilmLabNeutral(profile.filmLab)) {
           const imgData = outCtx.getImageData(0, 0, targetW, targetH);
           applyFilmLabToPixels(imgData.data, targetW, targetH, profile.filmLab);
           outCtx.putImageData(imgData, 0, 0);
@@ -575,6 +582,9 @@ function getProcessedImageCanvas(
         const srcImgData = outCtx.getImageData(0, 0, targetW, targetH);
         const outImgData = outCtx.createImageData(targetW, targetH);
         applyProfileToPixels(srcImgData.data, outImgData.data, targetW, targetH, profile);
+        if (!isFilmLabNeutral(profile.filmLab)) {
+          applyFilmLabToPixels(outImgData.data, targetW, targetH, profile.filmLab);
+        }
         outCtx.putImageData(outImgData, 0, 0);
       }
       baseCanvas = outCanvas;
@@ -593,6 +603,14 @@ function getProcessedImageCanvas(
           srcBundle.height,
           profile
         );
+        if (!isFilmLabNeutral(profile.filmLab)) {
+          applyFilmLabToPixels(
+            outImgData.data,
+            srcBundle.width,
+            srcBundle.height,
+            profile.filmLab
+          );
+        }
         outCtx.putImageData(outImgData, 0, 0);
       }
       baseCanvas = outCanvas;
@@ -1000,7 +1018,7 @@ export async function renderProjectToCanvasAsync(
         : null;
       if (roiPlacement && !roiPlacement.visible) continue;
       const effectiveRoi =
-        roiPlacement?.sourceRoi && !hasPreStage && isFilmLabNeutral(preProfile.filmLab)
+        roiPlacement?.sourceRoi && !hasPreStage && canRunFilmLabOnGpu(preProfile.filmLab)
           ? roiPlacement.sourceRoi
           : null;
 
@@ -1170,7 +1188,7 @@ function drawSingleLayer(
       }
 
       const layerRoi =
-        roiPlacement?.sourceRoi && !hasPreStage && isFilmLabNeutral(profile.filmLab)
+        roiPlacement?.sourceRoi && !hasPreStage && canRunFilmLabOnGpu(profile.filmLab)
           ? roiPlacement.sourceRoi
           : null;
 
@@ -1353,6 +1371,7 @@ export async function exportProjectToBlob(
     stripGps?: boolean;
     colorSpace?: ColorSpaceProfile;
     exifSourceLayerId?: string | null;
+    onProgress?: (progress: number) => void;
   }
 ): Promise<Blob> {
   const exportCanvas = document.createElement('canvas');
@@ -1370,15 +1389,6 @@ export async function exportProjectToBlob(
   const resolvedExif = resolveExportExifSource(state, options.exifSourceLayerId);
   const primaryExif = resolvedExif.exif;
 
-  const baseCanvas = document.createElement('canvas');
-  renderProjectToCanvas(baseCanvas, state, imageCache, {
-    fullResolution: true,
-    showOriginal: false,
-    presets,
-    skipBackgroundFill:
-      options.format !== 'image/jpeg' && state.project.background === 'transparent',
-  });
-
   exportCanvas.width = outW;
   exportCanvas.height = outH;
   const ectx = exportCanvas.getContext('2d', {
@@ -1393,7 +1403,65 @@ export async function exportProjectToBlob(
   }
   ectx.imageSmoothingEnabled = true;
   ectx.imageSmoothingQuality = 'high';
-  ectx.drawImage(baseCanvas, 0, 0, outW, outH);
+
+  const skipBg =
+    options.format !== 'image/jpeg' && state.project.background === 'transparent';
+  const maxTex = webgl2Engine.isAvailable() ? webgl2Engine.getMaxTextureSize() : 4096;
+  const projW = Math.max(1, state.project.width);
+  const projH = Math.max(1, state.project.height);
+  const useTiledExport =
+    Math.max(projW, projH, outW, outH) > 2400 ||
+    outW * outH > 4_000_000 ||
+    Math.max(projW, projH) > maxTex;
+
+  if (!useTiledExport) {
+    const baseCanvas = document.createElement('canvas');
+    renderProjectToCanvas(baseCanvas, state, imageCache, {
+      fullResolution: true,
+      showOriginal: false,
+      presets,
+      skipBackgroundFill: skipBg,
+    });
+    ectx.drawImage(baseCanvas, 0, 0, outW, outH);
+    options.onProgress?.(1);
+  } else {
+    const tileMaxSize = Math.min(1536, Math.max(512, maxTex - 128));
+    const tiles = computeExportTileGrid(projW, projH, tileMaxSize, 32);
+    const tileCanvas = document.createElement('canvas');
+    for (let i = 0; i < tiles.length; i++) {
+      const tile = tiles[i];
+      renderProjectToCanvas(tileCanvas, state, imageCache, {
+        fullResolution: true,
+        showOriginal: false,
+        presets,
+        skipBackgroundFill: skipBg,
+        roiRect: tile.paddedRect,
+      });
+      const destX0 = Math.round((tile.tileRect.x / projW) * outW);
+      const destY0 = Math.round((tile.tileRect.y / projH) * outH);
+      const destX1 = Math.round(((tile.tileRect.x + tile.tileRect.width) / projW) * outW);
+      const destY1 = Math.round(((tile.tileRect.y + tile.tileRect.height) / projH) * outH);
+      const destW = Math.max(1, destX1 - destX0);
+      const destH = Math.max(1, destY1 - destY0);
+      ectx.drawImage(
+        tileCanvas,
+        tile.insetX,
+        tile.insetY,
+        tile.tileRect.width,
+        tile.tileRect.height,
+        destX0,
+        destY0,
+        destW,
+        destH
+      );
+      options.onProgress?.((i + 1) / tiles.length);
+      if (i + 1 < tiles.length) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
+    }
+    tileCanvas.width = 0;
+    tileCanvas.height = 0;
+  }
 
   // Convert working sRGB pixels when exporting Adobe RGB (or Display P3 fallback)
   const actualCtxSpace =

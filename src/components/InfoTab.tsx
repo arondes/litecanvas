@@ -1,9 +1,14 @@
-import React, { useState } from 'react';
-import { BarChart3, Camera, Check, Copy, MapPin } from 'lucide-react';
-import type { AssetRecord } from '../types/editor';
+import React, { useEffect, useState } from 'react';
+import { BarChart3, Camera, Check, Copy, MapPin, Sparkles } from 'lucide-react';
+import { webgl2Engine } from '../engine/webglPipeline';
+import type { DesktopGpuInfoSnapshot } from '../types/desktop';
+import type { AssetRecord, RawPipelineStage } from '../types/editor';
 
 interface InfoTabProps {
   asset: AssetRecord | null;
+  canUpgradeRaw?: boolean;
+  isUpgradingRaw?: boolean;
+  onUpgradeRawFullRes?: () => void;
   onOpenPhotoStats?: () => void;
 }
 
@@ -25,8 +30,48 @@ function formatDecodeEngine(engine?: string): string {
   return '—';
 }
 
-export const InfoTab: React.FC<InfoTabProps> = ({ asset, onOpenPhotoStats }) => {
+function formatRawStage(stage?: RawPipelineStage): string {
+  if (stage === 'embedded-preview') return '极速预览 (Stage A · 内嵌 JPEG)';
+  if (stage === 'working-proxy') return '工作分辨率代理 (Stage B · 流畅编辑)';
+  if (stage === 'full') return '全分辨率传感器原片 (Stage C)';
+  return '—';
+}
+
+function summarizeGpuRenderer(rawRenderer: string): string {
+  if (!rawRenderer) return 'GPU 硬件加速';
+  if (/swiftshader/i.test(rawRenderer)) return 'SwiftShader';
+  if (/llvmpipe/i.test(rawRenderer)) return 'llvmpipe';
+  const angleMatch = rawRenderer.match(/ANGLE\s*\([^,]+,\s*([^,()]+)/i);
+  if (angleMatch?.[1]) {
+    return angleMatch[1].trim();
+  }
+  return rawRenderer.length > 36 ? `${rawRenderer.slice(0, 33)}...` : rawRenderer;
+}
+
+export const InfoTab: React.FC<InfoTabProps> = ({
+  asset,
+  canUpgradeRaw,
+  isUpgradingRaw,
+  onUpgradeRawFullRes,
+  onOpenPhotoStats,
+}) => {
   const [copiedGps, setCopiedGps] = useState(false);
+  const [desktopGpu, setDesktopGpu] = useState<DesktopGpuInfoSnapshot | null>(null);
+
+  useEffect(() => {
+    const desktop = typeof window !== 'undefined' ? window.litecanvasDesktop : undefined;
+    if (!desktop?.isElectron || !desktop.getGpuInfo) return;
+    let active = true;
+    desktop
+      .getGpuInfo()
+      .then((info) => {
+        if (active && info) setDesktopGpu(info);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   if (!asset) {
     return (
@@ -70,11 +115,15 @@ export const InfoTab: React.FC<InfoTabProps> = ({ asset, onOpenPhotoStats }) => 
     { label: '拍摄时间', value: exif?.dateTimeOriginal || '未记录' },
   ];
 
+  const rawStage = asset.rawStage ?? rawParams?.rawStage;
   const rawRows: Array<{ label: string; value: string }> = [];
   if (isRaw || rawParams?.cfaPattern || rawParams?.sensorWidth) {
     if (rawParams?.rawFormat) rawRows.push({ label: 'RAW 格式', value: rawParams.rawFormat });
     if (rawParams?.decodeEngine) {
       rawRows.push({ label: '显影引擎', value: formatDecodeEngine(rawParams.decodeEngine) });
+    }
+    if (rawStage) {
+      rawRows.push({ label: '显影阶段', value: formatRawStage(rawStage) });
     }
     if (rawParams?.sensorWidth && rawParams?.sensorHeight) {
       rawRows.push({
@@ -140,6 +189,15 @@ export const InfoTab: React.FC<InfoTabProps> = ({ asset, onOpenPhotoStats }) => 
         ]
       : [];
 
+  const gpuDiag = webgl2Engine.getDiagnostics();
+  const gpuShort = summarizeGpuRenderer(gpuDiag.renderer);
+  const vramMb = Math.round(gpuDiag.totalGpuBytes / (1024 * 1024));
+  const hwAccelTag =
+    desktopGpu && !desktopGpu.hardwareAcceleration ? ' · 软件回退' : '';
+  const engineSummary = gpuDiag.available
+    ? `WebGL2 · ${gpuShort}${gpuDiag.isSoftwareRenderer ? ' (软件渲染)' : ''}${hwAccelTag}${vramMb > 0 ? ` · ${vramMb} MB` : ''}`
+    : 'Canvas 2D (CPU)';
+
   const fileSpecRows: Array<{ label: string; value: string }> = [
     { label: '文件名称', value: exif?.fileName || asset.name },
     { label: '文件格式', value: exif?.fileFormat || 'JPEG / 位图' },
@@ -156,6 +214,7 @@ export const InfoTab: React.FC<InfoTabProps> = ({ asset, onOpenPhotoStats }) => 
           : `${exif?.bitDepth ?? 8}-bit`,
     },
     { label: '色彩配置', value: exif?.colorProfile || 'sRGB IEC61966-2.1' },
+    { label: '渲染引擎', value: engineSummary },
   ];
 
   const handleCopyGps = () => {
@@ -296,9 +355,22 @@ export const InfoTab: React.FC<InfoTabProps> = ({ asset, onOpenPhotoStats }) => 
         {/* RAW Original Parameters Section */}
         {rawRows.length > 0 && (
           <section aria-label="RAW 原始参数" data-testid="info-raw-section">
-            <h3 className="text-[11px] font-semibold text-amber-300 pb-1.5 border-b border-white/[0.08]">
-              RAW 原始参数
-            </h3>
+            <div className="pb-1.5 border-b border-white/[0.08] flex items-center justify-between gap-2">
+              <h3 className="text-[11px] font-semibold text-amber-300">
+                RAW 原始参数
+              </h3>
+              {rawStage && rawStage !== 'full' && canUpgradeRaw && onUpgradeRawFullRes && (
+                <button
+                  type="button"
+                  disabled={isUpgradingRaw}
+                  onClick={onUpgradeRawFullRes}
+                  className="px-2 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 disabled:opacity-50 border border-amber-400/30 text-[10px] text-amber-200 flex items-center gap-1 whitespace-nowrap transition-colors"
+                >
+                  <Sparkles className="w-2.5 h-2.5" />
+                  <span>{isUpgradingRaw ? '升级中…' : '加载全分辨率原片'}</span>
+                </button>
+              )}
+            </div>
             {rawParams?.decodeWarning && (
               <div className="mt-2 mb-1 px-2.5 py-1.5 rounded bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200 leading-relaxed">
                 {rawParams.decodeWarning}
@@ -354,11 +426,15 @@ export const InfoTab: React.FC<InfoTabProps> = ({ asset, onOpenPhotoStats }) => 
             {fileSpecRows.map((row) => (
               <div
                 key={row.label}
-                className="py-1.5 flex items-center justify-between gap-3 text-xs"
+                className="py-1.5 flex items-start justify-between gap-3 text-xs"
               >
                 <span className="text-[#8E96A4] shrink-0">{row.label}</span>
                 <span
-                  className="text-[#E4E7EC] font-mono-tabular text-right truncate"
+                  className={
+                    row.label === '渲染引擎'
+                      ? 'text-[#E4E7EC] font-mono-tabular text-right break-words leading-snug'
+                      : 'text-[#E4E7EC] font-mono-tabular text-right truncate'
+                  }
                   title={row.value}
                 >
                   {row.value}

@@ -270,8 +270,8 @@ napi_value BuildExifObject(napi_env env, const LibRaw& raw) {
 }
 
 napi_value DecodeRawFileSync(napi_env env, napi_callback_info info) {
-  size_t argc = 1;
-  napi_value argv[1] = {nullptr};
+  size_t argc = 2;
+  napi_value argv[2] = {nullptr, nullptr};
   napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
   if (argc < 1) {
     napi_throw_type_error(env, nullptr, "Expected RAW file path string");
@@ -286,6 +286,20 @@ napi_value DecodeRawFileSync(napi_env env, napi_callback_info info) {
   std::string filePath(strLen, '\0');
   napi_get_value_string_utf8(env, argv[0], &filePath[0], strLen + 1, &strLen);
   filePath.resize(strLen);
+
+  bool requestedHalfSize = false;
+  if (argc >= 2 && argv[1] != nullptr) {
+    napi_valuetype optType = napi_undefined;
+    if (napi_typeof(env, argv[1], &optType) == napi_ok && optType == napi_object) {
+      napi_value halfVal = nullptr;
+      if (napi_get_named_property(env, argv[1], "halfSize", &halfVal) == napi_ok) {
+        bool hv = false;
+        if (napi_get_value_bool(env, halfVal, &hv) == napi_ok) {
+          requestedHalfSize = hv;
+        }
+      }
+    }
+  }
 
   LibRaw raw;
   int rc = raw.open_file(filePath.c_str());
@@ -306,8 +320,12 @@ napi_value DecodeRawFileSync(napi_env env, napi_callback_info info) {
   raw.imgdata.params.output_bps = 8;
   raw.imgdata.params.user_qual = 3; // AHD multi-threaded with OpenMP
   raw.imgdata.params.no_auto_bright = 0;
-  if (expectedPixels > MAX_RAW_PIXELS) {
+  bool usedHalf = requestedHalfSize;
+  if (requestedHalfSize) {
     raw.imgdata.params.half_size = 1;
+  } else if (expectedPixels > MAX_RAW_PIXELS) {
+    raw.imgdata.params.half_size = 1;
+    usedHalf = true;
     char wbuf[160];
     std::snprintf(
         wbuf,
@@ -368,6 +386,8 @@ napi_value DecodeRawFileSync(napi_env env, napi_callback_info info) {
   napi_set_named_property(env, result, "rgba", rgbaBuf);
   napi_set_named_property(env, result, "width", MakeInt32(env, static_cast<int32_t>(outW)));
   napi_set_named_property(env, result, "height", MakeInt32(env, static_cast<int32_t>(outH)));
+  napi_set_named_property(
+      env, result, "rawStage", MakeString(env, usedHalf ? "working-proxy" : "full"));
   napi_set_named_property(env, result, "exif", BuildExifObject(env, raw));
   if (!warning.empty()) {
     napi_set_named_property(env, result, "warning", MakeString(env, warning));

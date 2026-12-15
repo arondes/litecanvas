@@ -492,18 +492,6 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   const maxProjectDim = Math.max(projectState.project.width, projectState.project.height, 1);
   const dpr = typeof window !== 'undefined' ? Math.min(2, window.devicePixelRatio || 1) : 1;
   const displayedMaxDim = Math.ceil(maxProjectDim * zoom * dpr);
-  const baseFullRes = zoom >= 0.85 || maxProjectDim <= 2400;
-  const basePreviewDim = Math.min(
-    maxProjectDim,
-    Math.max(1800, Math.min(3200, Math.ceil(displayedMaxDim * 1.35)))
-  );
-  const effectiveShowOriginal = compareMode === 'toggle' || showOriginalPeek;
-  const useFullRes = isInteracting && !effectiveShowOriginal ? false : baseFullRes;
-  const dynamicPreviewDim =
-    isInteracting && !effectiveShowOriginal
-      ? Math.min(1150, basePreviewDim)
-      : basePreviewDim;
-
   const activeRoiRect: ViewportRoiRect | null =
     compareMode !== 'side-by-side' &&
     activeTool !== 'crop' &&
@@ -520,6 +508,18 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           panY: pan.y,
         })
       : null;
+
+  const baseFullRes = activeRoiRect !== null || maxProjectDim <= 2400;
+  const basePreviewDim = Math.min(
+    maxProjectDim,
+    Math.max(1800, Math.min(3200, Math.ceil(displayedMaxDim * 1.35)))
+  );
+  const effectiveShowOriginal = compareMode === 'toggle' || showOriginalPeek;
+  const useFullRes = isInteracting && !effectiveShowOriginal ? false : baseFullRes;
+  const dynamicPreviewDim =
+    isInteracting && !effectiveShowOriginal
+      ? Math.min(1150, basePreviewDim)
+      : basePreviewDim;
 
   const applyCanvasRoiPlacement = (
     el: HTMLCanvasElement | null,

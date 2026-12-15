@@ -1286,6 +1286,203 @@ function getOrBuildArtifactsMask(
   return mask;
 }
 
+export interface FilmLabGpuUniforms {
+  active: boolean;
+  simActive: boolean;
+  curveLutRgba: Uint8Array; // 256x1 RGBA: R=rLut, G=gLut, B=bLut, A=rgbLut
+  matrix: [number, number, number, number, number, number, number, number, number];
+  warmthShift: number;
+  tintShift: number;
+  contrastFactor: number;
+  satFactor: number;
+  monoMix: number;
+  monoWeights: [number, number, number];
+  shadowTint: [number, number, number];
+  highlightTint: [number, number, number];
+  blackLift: number;
+  // Vignette
+  vigEnabled: boolean;
+  vigParams: [number, number, number, number]; // intensity, range, feather, roundness
+  vigCenter: [number, number]; // cx, cy
+  // Light leak
+  leakEnabled: boolean;
+  leakParams: [number, number, number, number]; // x, y, sizeNorm, feather
+  leakAngleAndInt: [number, number, number]; // cos(-ang), sin(-ang), intensity
+  leakColor: [number, number, number]; // 0..255
+  // Halation & Bloom
+  halEnabled: boolean;
+  halParams: [number, number, number]; // intensity, radius, threshold
+  halColor: [number, number, number]; // linear multiplier
+  bloomEnabled: boolean;
+  bloomParams: [number, number, number, number]; // intensity, radius, hiBias, detailRetain
+  // Fade
+  fadeEnabled: boolean;
+  fadeParams: [number, number, number]; // blackLiftPx, spanScale, satMult
+  fadeShadowTint: [number, number, number, number]; // r, g, b, str
+  fadeHighlightTint: [number, number, number, number]; // r, g, b, str
+  // Grain
+  grainEnabled: boolean;
+  grainParams: [number, number, number, number]; // intensityAmp, stepScale, roughAmt, colorRatio
+  grainHiBiasAndSeed: [number, number]; // hiBias, normalizedSeed
+}
+
+/**
+ * Returns true when Film Lab can execute 100% on the WebGL2 GPU pipeline
+ * without CPU getImageData/putImageData roundtrips (Film Stocks, Vignette,
+ * Light Leak, Halation, Bloom, Fade, and Grain). Procedural Scratches & Dust
+ * fall back cleanly to the CPU pass when enabled.
+ */
+export function canRunFilmLabOnGpu(rawConfig?: FilmLabConfig | null): boolean {
+  if (!rawConfig || isFilmLabNeutral(rawConfig)) return true;
+  const cfg = normalizeFilmLabConfig(rawConfig);
+  const { scratches, dust } = cfg.effects;
+  const doScratches = scratches.enabled && scratches.density > 0 && scratches.opacity > 0;
+  const doDust = dust.enabled && dust.count > 0 && dust.opacity > 0;
+  return !doScratches && !doDust;
+}
+
+export function prepareFilmLabGpuUniforms(rawConfig?: FilmLabConfig | null): FilmLabGpuUniforms {
+  const config = normalizeFilmLabConfig(rawConfig);
+  const effects = config.effects;
+  const neutral = isFilmLabNeutral(config);
+
+  const preset =
+    !neutral && config.presetId
+      ? BUILTIN_FILM_PRESETS.find((p) => p.id === config.presetId)
+      : undefined;
+  const sim = interpolateFilmSimulation(preset, neutral ? 0 : config.presetIntensity);
+
+  const curveLutRgba = new Uint8Array(256 * 4);
+  for (let i = 0; i < 256; i++) {
+    const idx = i * 4;
+    curveLutRgba[idx] = sim.rLut[i];
+    curveLutRgba[idx + 1] = sim.gLut[i];
+    curveLutRgba[idx + 2] = sim.bLut[i];
+    curveLutRgba[idx + 3] = sim.rgbLut[i];
+  }
+
+  const contrastFactor =
+    sim.contrastBoost >= 0
+      ? 1 + sim.contrastBoost * 1.1
+      : 1 / (1 - sim.contrastBoost * 1.1);
+  const satFactor = clamp(1 + sim.saturation, 0, 2);
+
+  const vigEnabled = !neutral && effects.vignette.enabled && effects.vignette.intensity > 0;
+  const leakEnabled = !neutral && effects.lightLeak.enabled && effects.lightLeak.intensity > 0;
+  const leakRgb: [number, number, number] =
+    effects.lightLeak.colorPreset === 'red'
+      ? [255, 62, 38]
+      : effects.lightLeak.colorPreset === 'orange'
+        ? [255, 134, 42]
+        : effects.lightLeak.colorPreset === 'yellow'
+          ? [255, 214, 72]
+          : parseHexRgb(effects.lightLeak.customColor);
+  const leakAngRad = (effects.lightLeak.angle * Math.PI) / 180;
+
+  const halEnabled = !neutral && effects.halation.enabled && effects.halation.intensity > 0;
+  const halColorRaw = parseHexRgb(effects.halation.color);
+  const bloomEnabled = !neutral && effects.bloom.enabled && effects.bloom.intensity > 0;
+
+  const fadeEnabled =
+    !neutral &&
+    effects.fade.enabled &&
+    (effects.fade.blackLift > 0 ||
+      effects.fade.highlightRollOff > 0 ||
+      effects.fade.saturationAttenuation > 0 ||
+      effects.fade.shadowTintStrength > 0 ||
+      effects.fade.highlightTintStrength > 0);
+  const blackLiftPx = (effects.fade.blackLift / 100) * 52;
+  const whiteCeilPx = 255 - (effects.fade.highlightRollOff / 100) * 48;
+  const spanScale = Math.max(0.25, (whiteCeilPx - blackLiftPx) / 255);
+  const fadeSatMult = 1 - clamp(effects.fade.saturationAttenuation / 100, 0, 0.85);
+  const fShRgb = parseHexRgb(effects.fade.shadowTintColor);
+  const fHiRgb = parseHexRgb(effects.fade.highlightTintColor);
+
+  const grainEnabled = !neutral && effects.grain.enabled && effects.grain.intensity > 0;
+  const grainSizeMult =
+    effects.grain.size === 'fine' ? 1.15 : effects.grain.size === 'medium' ? 2.1 : 3.5;
+
+  return {
+    active: !neutral,
+    simActive: sim.active,
+    curveLutRgba,
+    matrix: sim.matrix,
+    warmthShift: sim.warmth * 26,
+    tintShift: sim.tint * 20,
+    contrastFactor,
+    satFactor,
+    monoMix: sim.monoMix,
+    monoWeights: sim.monoWeights,
+    shadowTint: sim.shadowTint,
+    highlightTint: sim.highlightTint,
+    blackLift: sim.blackLift,
+    vigEnabled,
+    vigParams: [
+      clamp(effects.vignette.intensity / 100, 0, 1),
+      clamp(effects.vignette.range / 100, 0.1, 1),
+      clamp(effects.vignette.feather / 100, 0.05, 1),
+      clamp(effects.vignette.roundness / 100, -1, 1),
+    ],
+    vigCenter: [effects.vignette.cx, effects.vignette.cy],
+    leakEnabled,
+    leakParams: [
+      effects.lightLeak.x,
+      effects.lightLeak.y,
+      0.15 + (effects.lightLeak.size / 100) * 0.95,
+      clamp(effects.lightLeak.feather / 100, 0.1, 1),
+    ],
+    leakAngleAndInt: [
+      Math.cos(-leakAngRad),
+      Math.sin(-leakAngRad),
+      clamp(effects.lightLeak.intensity / 100, 0, 1) * 0.92,
+    ],
+    leakColor: leakRgb,
+    halEnabled,
+    halParams: [
+      clamp(effects.halation.intensity / 100, 0, 1) * 0.95,
+      clamp(effects.halation.radius / 100, 0, 1),
+      Math.pow(clamp(effects.halation.threshold / 100, 0.3, 0.98), 2.2),
+    ],
+    halColor: [
+      (halColorRaw[0] / 255) * 1.15,
+      (halColorRaw[1] / 255) * 0.55,
+      (halColorRaw[2] / 255) * 0.25,
+    ],
+    bloomEnabled,
+    bloomParams: [
+      clamp(effects.bloom.intensity / 100, 0, 1) * 0.62,
+      clamp(effects.bloom.radius / 100, 0, 1),
+      clamp(effects.bloom.highlightRatio / 100, 0, 1),
+      clamp(effects.bloom.detailRetention / 100, 0, 1),
+    ],
+    fadeEnabled,
+    fadeParams: [blackLiftPx, spanScale, fadeSatMult],
+    fadeShadowTint: [
+      fShRgb[0],
+      fShRgb[1],
+      fShRgb[2],
+      clamp(effects.fade.shadowTintStrength / 100, 0, 1) * 0.45,
+    ],
+    fadeHighlightTint: [
+      fHiRgb[0],
+      fHiRgb[1],
+      fHiRgb[2],
+      clamp(effects.fade.highlightTintStrength / 100, 0, 1) * 0.45,
+    ],
+    grainEnabled,
+    grainParams: [
+      (effects.grain.intensity / 100) * 34,
+      grainSizeMult,
+      clamp(effects.grain.roughness / 100, 0, 1),
+      clamp(effects.grain.colorAmount / 100, 0, 1) * 0.75,
+    ],
+    grainHiBiasAndSeed: [
+      clamp(effects.grain.highlightWeight / 100, 0, 1),
+      ((config.seed % 9997) + 1) / 9997,
+    ],
+  };
+}
+
 /**
  * Applies the complete non-destructive Film Lab pipeline onto `rgba` (in-place)
  * in strict order:

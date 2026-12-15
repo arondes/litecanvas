@@ -140,9 +140,12 @@ export type RawDecodeEngine =
   | 'embedded-preview'
   | 'web';
 
+export type RawPipelineStage = 'embedded-preview' | 'working-proxy' | 'full';
+
 export interface RawExifParameters {
   rawFormat?: string; // e.g. 'NEF', 'ARW', 'CR2', 'CR3', 'DNG', 'RAF'
   decodeEngine?: RawDecodeEngine;
+  rawStage?: RawPipelineStage;
   decodeWarning?: string;
   sensorWidth?: number;
   sensorHeight?: number;
@@ -401,6 +404,8 @@ export interface AssetRecord {
   src: string;
   naturalWidth: number;
   naturalHeight: number;
+  rawStage?: RawPipelineStage;
+  sourceFilePath?: string;
   exif?: ExifMetadata;
 }
 

@@ -5,6 +5,21 @@ export type DesktopRawDecodeEngine =
   | 'dcraw'
   | 'embedded-preview';
 
+export type DesktopRawStage = 'embedded-preview' | 'working-proxy' | 'full';
+
+export interface DesktopGpuInfoSnapshot {
+  hardwareAcceleration: boolean;
+  featureStatus: Record<string, string>;
+  gpuDevices: Array<{
+    vendorId?: number;
+    deviceId?: number;
+    active?: boolean;
+    driverVendor?: string;
+    driverVersion?: string;
+  }>;
+  updatedAt: number;
+}
+
 export interface LiteCanvasDesktopBridge {
   isElectron: boolean;
   platform?: string;
@@ -30,7 +45,18 @@ export interface LiteCanvasDesktopBridge {
     multiple?: boolean;
     filterMode?: 'all' | 'raw' | 'image';
   }) => Promise<string[] | null>;
-  readImageFileFromPath?: (filePath: string) => Promise<{
+  extractRawPreview?: (filePath: string) => Promise<{
+    dataUrl: string;
+    width: number;
+    height: number;
+    rawStage?: DesktopRawStage;
+    exif?: any;
+    warning?: string;
+  } | null>;
+  readImageFileFromPath?: (
+    filePath: string,
+    options?: { halfSize?: boolean }
+  ) => Promise<{
     kind?: 'rgba' | 'jpeg';
     rgba?: Uint8Array;
     dataUrl: string;
@@ -38,19 +64,25 @@ export interface LiteCanvasDesktopBridge {
     height: number;
     name: string;
     decodeEngine?: DesktopRawDecodeEngine;
+    rawStage?: DesktopRawStage;
     warning?: string;
     exif: any;
   } | null>;
-  decodeRaw?: (filePath: string) => Promise<{
+  decodeRaw?: (
+    filePath: string,
+    options?: { halfSize?: boolean }
+  ) => Promise<{
     kind?: 'rgba' | 'jpeg';
     rgba?: Uint8Array;
     dataUrl: string;
     width: number;
     height: number;
     decodeEngine?: DesktopRawDecodeEngine;
+    rawStage?: DesktopRawStage;
     warning?: string;
     exif: any;
   } | null>;
+  getGpuInfo?: () => Promise<DesktopGpuInfoSnapshot | null>;
 }
 
 declare global {
@@ -60,3 +92,4 @@ declare global {
 }
 
 export {};
+

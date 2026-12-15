@@ -1,8 +1,13 @@
-import type { ExifMetadata, RawDecodeEngine } from '../types/editor';
+import type { ExifMetadata, RawDecodeEngine, RawPipelineStage } from '../types/editor';
 import { decodeRawInBrowserWorker } from './rawDecoder';
 import { getRegisteredRawBitmap, isRawBitmapUri, registerRawRgbaAsBitmap } from './rawBitmapCache';
 
 const RAW_EXTENSIONS = ['.nef', '.arw', '.cr2', '.cr3', '.raf', '.dng', '.orf', '.rw2', '.pef'];
+
+export function isRawFileName(fileName: string): boolean {
+  const lowerName = fileName.toLowerCase();
+  return RAW_EXTENSIONS.some((ext) => lowerName.endsWith(ext));
+}
 
 function readAscii(view: DataView, offset: number, length: number): string {
   let out = '';
@@ -597,11 +602,131 @@ export async function resolveDataUrlDimensions(
   });
 }
 
+export async function loadFastEmbeddedRawPreview(
+  file: File & { path?: string }
+): Promise<{
+  dataUrl: string;
+  width: number;
+  height: number;
+  sensorWidth?: number;
+  sensorHeight?: number;
+  name: string;
+  filePath?: string;
+  decodeEngine: 'embedded-preview';
+  rawStage: 'embedded-preview';
+  exif: ExifMetadata;
+} | null> {
+  if (!isRawFileName(file.name)) return null;
+  const desktop = typeof window !== 'undefined' ? window.litecanvasDesktop : undefined;
+  const candidatePath =
+    (desktop?.getFilePath && desktop.getFilePath(file)) || file.path || undefined;
+  let realPath: string | undefined;
+
+  if (desktop?.authorizeDroppedFile) {
+    try {
+      const authorized = await desktop.authorizeDroppedFile(file);
+      if (authorized) realPath = authorized;
+    } catch {
+      realPath = undefined;
+    }
+  } else if (candidatePath) {
+    realPath = candidatePath;
+  }
+
+  const extUpper = (file.name.split('.').pop() || 'RAW').toUpperCase();
+  const headerBuf = await file.slice(0, Math.min(file.size, 2 * 1024 * 1024)).arrayBuffer();
+  const parsedExif = parseExifFromBuffer(headerBuf);
+  const sensorW = parsedExif.exif.rawParams?.sensorWidth;
+  const sensorH = parsedExif.exif.rawParams?.sensorHeight;
+
+  if (desktop?.extractRawPreview && realPath) {
+    try {
+      const preview = await desktop.extractRawPreview(realPath);
+      if (preview && preview.dataUrl && preview.width > 0 && preview.height > 0) {
+        return {
+          dataUrl: preview.dataUrl,
+          width: preview.width,
+          height: preview.height,
+          ...(sensorW && sensorH ? { sensorWidth: sensorW, sensorHeight: sensorH } : {}),
+          name: file.name,
+          filePath: realPath,
+          decodeEngine: 'embedded-preview',
+          rawStage: 'embedded-preview',
+          exif: {
+            fileName: file.name,
+            fileFormat: `RAW (${extUpper})`,
+            fileSizeBytes: file.size,
+            width: sensorW || preview.width,
+            height: sensorH || preview.height,
+            bitDepth: parsedExif.exif.bitDepth ?? 14,
+            colorProfile: 'sRGB IEC61966-2.1',
+            ...parsedExif.exif,
+            rawParams: {
+              rawFormat: extUpper,
+              decodeEngine: 'embedded-preview',
+              rawStage: 'embedded-preview',
+              effectiveWidth: preview.width,
+              effectiveHeight: preview.height,
+              ...(parsedExif.exif.rawParams || {}),
+            },
+          },
+        };
+      }
+    } catch {
+      // Fall through to browser header preview scanner
+    }
+  }
+
+  // Scan initial 24MB (or full file if smaller) for largest embedded JPEG without running WASM
+  const scanSize = Math.min(file.size, 24 * 1024 * 1024);
+  const scanBuf =
+    scanSize <= headerBuf.byteLength
+      ? headerBuf
+      : await file.slice(0, scanSize).arrayBuffer();
+  const largest = findLargestEmbeddedJpeg(scanBuf);
+  if (!largest || largest.width < 320 || largest.height < 240) {
+    return null;
+  }
+
+  const previewUrl = URL.createObjectURL(largest.blob);
+  return {
+    dataUrl: previewUrl,
+    width: largest.width,
+    height: largest.height,
+    ...(sensorW && sensorH ? { sensorWidth: sensorW, sensorHeight: sensorH } : {}),
+    name: file.name,
+    filePath: realPath,
+    decodeEngine: 'embedded-preview',
+    rawStage: 'embedded-preview',
+    exif: {
+      fileName: file.name,
+      fileFormat: `RAW (${extUpper})`,
+      fileSizeBytes: file.size,
+      width: sensorW || largest.width,
+      height: sensorH || largest.height,
+      bitDepth: parsedExif.exif.bitDepth ?? 14,
+      colorProfile: 'sRGB IEC61966-2.1',
+      ...parsedExif.exif,
+      rawParams: {
+        rawFormat: extUpper,
+        decodeEngine: 'embedded-preview',
+        rawStage: 'embedded-preview',
+        effectiveWidth: largest.width,
+        effectiveHeight: largest.height,
+        ...(parsedExif.exif.rawParams || {}),
+      },
+    },
+  };
+}
+
 /**
  * Loads JPEG / PNG / WebP / BMP / TIFF / RAW files, extracts EXIF & embedded previews,
  * and auto-corrects EXIF orientation.
  */
-export async function loadLocalImageFile(file: File & { path?: string }): Promise<{
+export async function loadLocalImageFile(
+  file: File & { path?: string },
+  options?: { rawHalfSize?: boolean | 'auto' }
+): Promise<{
   dataUrl: string;
   imageBitmap?: ImageBitmap;
   width: number;
@@ -609,6 +734,7 @@ export async function loadLocalImageFile(file: File & { path?: string }): Promis
   name: string;
   filePath?: string;
   decodeEngine?: RawDecodeEngine;
+  rawStage?: RawPipelineStage;
   warning?: string;
   exif: ExifMetadata;
 }> {
@@ -634,13 +760,21 @@ export async function loadLocalImageFile(file: File & { path?: string }): Promis
 
   if (isRaw && desktop?.decodeRaw && realPath) {
     try {
-      const decoded = await desktop.decodeRaw(realPath);
+      const decoded = await desktop.decodeRaw(
+        realPath,
+        typeof options?.rawHalfSize === 'boolean'
+          ? { halfSize: options.rawHalfSize }
+          : undefined
+      );
       if (decoded) {
         const extUpper = (file.name.split('.').pop() || 'RAW').toUpperCase();
         const formatLabel = `RAW (${extUpper})`;
         const headerSlice = await file.slice(0, Math.min(file.size, 2 * 1024 * 1024)).arrayBuffer();
         const parsedExif = parseExifFromBuffer(headerSlice);
         const engine: RawDecodeEngine = decoded.decodeEngine ?? 'libraw-native';
+        const stage: RawPipelineStage =
+          decoded.rawStage ??
+          (engine === 'embedded-preview' ? 'embedded-preview' : 'full');
         let finalSrc = decoded.dataUrl || '';
         let imageBitmap: ImageBitmap | undefined;
         if (decoded.rgba && decoded.width > 0 && decoded.height > 0) {
@@ -655,6 +789,7 @@ export async function loadLocalImageFile(file: File & { path?: string }): Promis
         const mergedRawParams = {
           rawFormat: extUpper,
           decodeEngine: engine,
+          rawStage: stage,
           ...(decoded.warning ? { decodeWarning: decoded.warning } : {}),
           effectiveWidth: decoded.width,
           effectiveHeight: decoded.height,
@@ -670,6 +805,7 @@ export async function loadLocalImageFile(file: File & { path?: string }): Promis
           name: file.name,
           filePath: realPath,
           decodeEngine: engine,
+          rawStage: stage,
           warning: decoded.warning,
           exif: {
             fileName: file.name,
@@ -696,12 +832,15 @@ export async function loadLocalImageFile(file: File & { path?: string }): Promis
   let librawWasmError: string | undefined;
   if (isRaw) {
     try {
-      const workerResult = await decodeRawInBrowserWorker(file);
+      const workerResult = await decodeRawInBrowserWorker(file, {
+        halfSize: options?.rawHalfSize ?? 'auto',
+      });
       const headerSlice = await file.slice(0, Math.min(file.size, 2 * 1024 * 1024)).arrayBuffer();
       const parsedExif = parseExifFromBuffer(headerSlice);
       const mergedRawParams = {
         rawFormat: extUpper,
         decodeEngine: workerResult.decodeEngine,
+        rawStage: workerResult.rawStage,
         ...(workerResult.warning ? { decodeWarning: workerResult.warning } : {}),
         effectiveWidth: workerResult.width,
         effectiveHeight: workerResult.height,
@@ -717,6 +856,7 @@ export async function loadLocalImageFile(file: File & { path?: string }): Promis
         name: file.name,
         filePath: realPath,
         decodeEngine: workerResult.decodeEngine,
+        rawStage: workerResult.rawStage,
         warning: workerResult.warning,
         exif: {
           fileName: file.name,

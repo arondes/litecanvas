@@ -36,9 +36,26 @@ contextBridge.exposeInMainWorld('litecanvasDesktop', {
   pickDirectory: () => ipcRenderer.invoke('desktop:pickDirectory'),
   pickFilesDialog: (options) =>
     ipcRenderer.invoke('desktop:pickFilesDialog', options),
-  readImageFileFromPath: async (filePath) => {
-    const res = await ipcRenderer.invoke('desktop:readImageFileFromPath', filePath);
+  extractRawPreview: async (filePath) => {
+    const res = await ipcRenderer.invoke('desktop:extractRawPreview', filePath);
     if (!res) return null;
+    const dataUrl = res.bytes ? bytesToBlobUrl(res.bytes, res.mime) : res.dataUrl;
+    return {
+      ...res,
+      dataUrl,
+      bytes: undefined,
+    };
+  },
+  readImageFileFromPath: async (filePath, options) => {
+    const res = await ipcRenderer.invoke('desktop:readImageFileFromPath', filePath, options);
+    if (!res) return null;
+    if (res.kind === 'rgba' && res.rgba) {
+      return {
+        ...res,
+        rgba: res.rgba instanceof Uint8Array ? res.rgba : new Uint8Array(res.rgba),
+        dataUrl: '',
+      };
+    }
     const dataUrl = res.bytes ? bytesToBlobUrl(res.bytes, res.mime) : res.dataUrl;
     return {
       ...res,
@@ -61,9 +78,16 @@ contextBridge.exposeInMainWorld('litecanvasDesktop', {
     ipcRenderer.on('desktop:openLcpFile', listener);
     return () => ipcRenderer.removeListener('desktop:openLcpFile', listener);
   },
-  decodeRaw: async (filePath) => {
-    const res = await ipcRenderer.invoke('desktop:decodeRaw', filePath);
+  decodeRaw: async (filePath, options) => {
+    const res = await ipcRenderer.invoke('desktop:decodeRaw', filePath, options);
     if (!res) return null;
+    if (res.kind === 'rgba' && res.rgba) {
+      return {
+        ...res,
+        rgba: res.rgba instanceof Uint8Array ? res.rgba : new Uint8Array(res.rgba),
+        dataUrl: '',
+      };
+    }
     const dataUrl = res.bytes ? bytesToBlobUrl(res.bytes, res.mime) : res.dataUrl;
     return {
       ...res,
@@ -71,4 +95,6 @@ contextBridge.exposeInMainWorld('litecanvasDesktop', {
       bytes: undefined,
     };
   },
+  getGpuInfo: () => ipcRenderer.invoke('desktop:getGpuInfo'),
 });
+
