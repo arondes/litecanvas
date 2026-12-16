@@ -1,15 +1,16 @@
-# LiteCanvas `v1.1.2`
+# LiteCanvas `v1.1.3`
 
 轻量级、非破坏性、纯本地运行的摄影后期与图像编辑工作台（Web + Electron 桌面端）。
 
 ## 核心特性
 
-- **非破坏性编辑管线与异步性能**：
-  - 覆盖基础光影、RGB/分通道曲线、8 色域 HSL、点颜色（Point Color）取样、三向色彩分级（Color Grading）、纹理/去雾（Dehaze）、局部蒙版（线性/径向/画笔添加与擦除）、局部修图与透视几何校正。
-  - 核心像素处理运行于独立 Web Worker 并配合字节预算 LRU 缓存、交互降采样预览、增量自动暂存与并发可控缩略图队列。
-- **RAW 显影支持（LibRaw 0.22.1）**：
-  - Web 端与 Electron 桌面端均在独立 Worker 线程运行 **LibRaw 0.22.1**（`libraw-wasm-nothread`）进行全传感器解码，覆盖 `NEF / ARW / CR2 / CR3 / RAF / DNG / ORF / RW2 / PEF`；当遇到不支持或超出内存预算的文件时自动回退至内嵌全分辨率预览并在「信息」面板明确标注解码引擎与原因。
-- **Film Lab 胶片实验室**：30+ 年代胶片响应仿真，支持颗粒、Halation、Bloom（与基础调色联动）、褪色、漏光、暗角、划痕灰尘与自定义配方导出。
+- **WebGL2 GPU 加速管线与 60MP+ 高性能交互**：
+  - 覆盖基础光影、RGB/分通道曲线、8 色域 HSL、点颜色（Point Color）取样、三向色彩分级（Color Grading）、纹理/清晰度/去雾（Dehaze）、局部蒙版（线性/径向/画笔添加与擦除）、局部修图与透视几何校正。
+  - `WebGL2ColorEngine` 承担核心逐像素调色、多 Pass 锐化/清晰度及 Film Lab 胶片 Shader 计算；放大到 `100% / 200% / 400%` 检查细节时启用可视视口 **ROI 局部裁剪计算**，配合 Web Worker、字节预算 LRU 缓存、交互降采样预览与增量自动暂存保持高像素流畅体验。
+- **多级 RAW 显影引擎（零 PNG 编码直传 `ImageBitmap`）**：
+  - 支持 `NEF / ARW / CR2 / CR3 / RAF / DNG / ORF / RW2 / PEF`。Web 端在独立 Web Worker 运行 **LibRaw 0.22.1**（`libraw-wasm-nothread`）；Electron 桌面端优先调用原生 C++ Node-API（`litecanvas_libraw.node`）与多线程 `dcraw_emu`（OpenMP + SIMD），依次回退内置 `dcraw` 与内嵌全分辨率预览。
+  - RAW 解码产出的 RGBA 直接通过 `createImageBitmap`（`litecanvas-bitmap://`）注册并上传 GPU 纹理，跳过中间 PNG 编解码开销，并在「信息」面板标注解码引擎、显影阶段与 GPU 渲染状态。
+- **Film Lab 胶片实验室**：30+ 年代胶片响应仿真，支持颗粒、Halation、Bloom（与基础调色联动）、褪色、漏光、暗角、划痕灰尘与自定义配方导出（主流组合由 WebGL2 GPU 实时加速）。
 - **Stack Studio 多帧堆栈**：传统计算机视觉对齐融合（景深合成、HDR 去重影曝光融合、多帧中值/Sigma Clip 降噪、星轨最大值/滤色叠加）。
 - **选片、对比、批量同步与专业导出**：
   - 支持按住 `` ` `` 临时看原图、顶部悬浮对比 HUD、多图对比选片（并排/A-B/闪烁/细节网格）、联系表网格与 PDF 导出、双联画/三联画/白边作品集排版、EXIF 摄影统计与胶片栏一键批量同步调色。
@@ -40,6 +41,7 @@ npm run build
 
 ```bash
 npm run electron:setup
+npm run electron:native   # 可选：若本机已安装 LibRaw C++ SDK，编译原生多线程 Node-API 插件
 npm run electron:dev
 npm run electron:pack
 npm run electron:build

@@ -1709,7 +1709,7 @@ export const ShortcutsModal: React.FC<{ onClose: () => void }> = ({
   onClose,
 }) => {
   return (
-    <ModalShell title="LiteCanvas v1.1.2 · 快捷键与操作指南" onClose={onClose}>
+    <ModalShell title="LiteCanvas v1.1.3 · 快捷键与操作指南" onClose={onClose}>
       <div className="p-5 space-y-3">
         <div className="divide-y divide-white/[0.06] max-h-[65vh] overflow-y-auto studio-scroll">
           {SHORTCUT_LIST.map((item) => (
@@ -1726,7 +1726,7 @@ export const ShortcutsModal: React.FC<{ onClose: () => void }> = ({
         </div>
         <div className="pt-2 flex items-center justify-between gap-3">
           <span className="text-[11px] text-[#8E96A4]">
-            当前版本 v1.1.2 · 纯本地非破坏性工作台
+            当前版本 v1.1.3 · 纯本地非破坏性工作台
           </span>
           <button
             type="button"

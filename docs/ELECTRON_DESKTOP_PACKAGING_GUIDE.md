@@ -7,20 +7,22 @@
 
 ## 一、已完成的代码与工程改造清单
 
-1. **`electron/main.cjs` & `electron/preload.cjs`**
-   - 启用 `contextIsolation: true`、`nodeIntegration: false`、`sandbox: true`，隐藏默认系统菜单栏。
+1. **`electron/main.cjs`、`electron/preload.cjs` & `electron/rawWorker.cjs`**
+   - 启用 `contextIsolation: true`、`nodeIntegration: false`、`sandbox: true`，隐藏默认系统菜单栏，并提供 GPU 硬件加速状态查询通道（`desktop:getGpuInfo`）。
    - 自动区分开发态（`http://localhost:3000`）与打包态（`dist/index.html`）。
-   - 提供安全 IPC 通道：`desktop:pickDirectory`（原生文件夹选择器）、`desktop:writeFile`（批量导出写盘）、`desktop:saveFileDialog`（单图与 `.lcp` 原生保存框）。
+   - 提供安全 IPC 通道：`desktop:pickDirectory`（原生文件夹选择器）、`desktop:writeFile`（批量导出写盘）、`desktop:saveFileDialog`（单图与 `.lcp` 原生保存框）、`desktop:decodeRawFile`（后台线程分级原生 RAW 显影）。
    - 支持单实例锁与 Windows 文件关联双击 `.lcp` 工程直接打开。
-2. **`vite.config.ts` & `tsconfig.json`**
+2. **`electron/native/` & `electron/bin/`**
+   - `electron/native/`（`litecanvas_libraw.cc`、`binding.gyp`、`build-native.mjs`）提供可选原生 C++ Node-API 多线程 LibRaw 插件编译入口；`electron/bin/` 内置 `dcraw` 原生可执行文件，并支持自动探测 `dcraw_emu`（OpenMP + SIMD）。
+3. **`vite.config.ts` & `tsconfig.json`**
    - 已配置 `base: './'`，确保打包进 Electron `file://` 后所有 JS/CSS 与 `dist/src/assets/images/` 静态资源正常加载。
    - 已在 `tsconfig.json` 中排除 `release` 与 `electron` 目录，保证类型检查纯净。
-3. **`src/utils/storage.ts`**
+4. **`src/utils/storage.ts`**
    - 已将内置示例照片路径统一为相对路径 `./src/assets/images/...`。
-4. **`src/types/desktop.d.ts`、`src/components/Modals.tsx`、`src/App.tsx`**
+5. **`src/types/desktop.d.ts`、`src/components/Modals.tsx`、`src/App.tsx`**
    - 已接入 `window.litecanvasDesktop` 桌面桥接：在 Electron 中自动切换为原生导出目录选择、原生保存文件框与 `.lcp` 文件关联打开；在普通浏览器中自动保持原有下载与 File System Access API 兼容。
-5. **`package.json`**
-   - 已配置 `"main": "electron/main.cjs"`、`"electron:dev"` / `"electron:pack"` / `"electron:build"` 脚本以及 `electron-builder` 的 Windows `nsis`（安装包）与 `portable`（绿色单文件 `.exe`）+ `.lcp` 文件关联配置。
+6. **`package.json`**
+   - 已配置 `"main": "electron/main.cjs"`、`"electron:native"` / `"electron:dev"` / `"electron:pack"` / `"electron:build"` 脚本、`asarUnpack`（`electron/bin/**/*` 与 `electron/native/**/*.node`）以及 `electron-builder` 的 Windows `nsis`（安装包）与 `portable`（绿色单文件 `.exe`）+ `.lcp` 文件关联配置。
 
 ---
 
@@ -43,28 +45,35 @@ npm run electron:setup
 > $env:ELECTRON_BUILDER_BINARIES_MIRROR="https://npmmirror.com/mirrors/electron-builder-binaries/"
 > ```
 
-### 2. 本地启动 Electron 桌面窗口联调（可选）
+### 2. 可选：编译原生 C++ LibRaw Node-API 插件（提升 60MP+ RAW 解码速度）
+若构建机已安装 LibRaw C++ 开发包（或设置环境变量 `LIBRAW_ROOT` 指向 SDK 目录），可执行：
+
+```powershell
+npm run electron:native
+```
+
+若未检测到本机 LibRaw SDK，脚本会自动安全跳过；桌面端运行时仍会按 `litecanvas_libraw.node` → 多线程 `dcraw_emu`（OpenMP + SIMD）→ 内置 `dcraw` → 内嵌全分辨率预览的顺序自动调度加速。
+
+### 3. 本地启动 Electron 桌面窗口联调（可选）
 ```powershell
 npm run electron:dev
 ```
 该命令会自动启动 Vite 3000 端口服务并弹出独立的 LiteCanvas 桌面窗口。
 
-### 3. 一键打包生成 Windows `.exe`
+### 4. 一键打包生成 Windows `.exe`
 ```powershell
 npm run electron:build
 ```
 （如果只想快速测试免安装目录版而跳过安装程序压缩，也可运行 `npm run electron:pack`。）
 
 打包完成后，输出产物位于项目根目录下的 **`release/`** 文件夹：
-- `LiteCanvas Setup 1.1.2.exe` — Windows 安装程序（支持选择安装路径、创建桌面快捷方式、自动关联 `.lcp` 工程文件）
-- `LiteCanvas 1.1.2.exe` — 免安装绿色便携单文件 `.exe`（直接双击即可运行）
+- `LiteCanvas Setup 1.1.3.exe` — Windows 安装程序（支持选择安装路径、创建桌面快捷方式、自动关联 `.lcp` 工程文件）
+- `LiteCanvas 1.1.3.exe` — 免安装绿色便携单文件 `.exe`（直接双击即可运行）
 
 ---
 
-## 三、后续建议补充的 Electron 专项文档规划
+## 三、后续可选的桌面工程增强方向
 
-当前代码已完成 **阶段 A（纯前端 Vite + Electron 桌面化打包）**。若后续进入长期迭代，建议按需继续补充以下 3 份专项文档：
-
-1. **《Electron 桌面端 IPC 安全与本地持久化规范》**：使用 Electron 主进程本地目录 + SQLite WAL（`%LOCALAPPDATA%\LiteCanvas\`）替换现有浏览器 IndexedDB 自动暂存，增加批量导出覆盖确认与失败重试报告。
-2. **《Electron + C++20 N-API 原生图像引擎桥接规范》**：将《核心数据模型与图像处理引擎技术设计说明书（V1.2）》中**零 Qt 依赖**的纯 C++20 `core/` + `image/` + `modules/` 封装为 Node-API（`.node`）插件或后台 Worker 进程接入 Electron，解决 45MP RAW（LibRaw）、LittleCMS2 色彩管理与 OpenCV 堆栈高性能计算。
-3. **《Electron 发布工程规范》**：覆盖 `build/icon.ico` 多分辨率图标、Windows 代码签名、崩溃报告（CrashReporter）与 `electron-updater` 自动更新流程。
+1. **本地持久化扩展**：在现有多文档 IndexedDB 自动暂存之外，可在 Electron 主进程接入独立本地工作区索引目录（`%LOCALAPPDATA%\LiteCanvas\`）与更大体量原图文件句柄缓存。
+2. **预构建原生 RAW 二进制分发**：在 Windows / macOS CI 中预编译并签名 `litecanvas_libraw.<platform>-<arch>.node` 与多线程 `dcraw_emu`（OpenMP），直接随安装包解包至 `app.asar.unpacked/electron/`。
+3. **发布工程规范**：补充多分辨率 `build/icon.ico` 应用图标、Windows Authenticode 代码签名、崩溃报告收集与 `electron-updater` 自动更新通道。

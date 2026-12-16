@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.1.3 (2026-12-16)
+
+### GPU 加速与 60MP+ 大图性能优化
+- **WebGL2 GPU 调色与胶片加速管线**：新增独立 `WebGL2ColorEngine`（多 Pass Shader 与 GPU 纹理缓存），在硬件支持时将基础光影、RGB/分通道曲线 LUT、8 色域 HSL、点颜色（Point Color）、三向色彩分级、纹理/清晰度/去雾、局部蒙版（含画笔纹理）、锐化以及 Film Lab 胶片质感（颗粒/暗角/漏光/Halation/Bloom/褪色）整体保留在 GPU 管线内运算，并在右侧「信息」面板实时展示当前 WebGL2 硬件渲染器与显存占用诊断。
+- **高像素局部视口 ROI 按需渲染**：当用户将 60MP+ 照片放大到 `100%` / `200%` / `400%` 检查细节时，自动裁剪并仅计算当前可视视口区域，避免对视野外的全传感器像素重复计算；全分辨率导出则支持大尺寸分块瓦片渲染。
+- **零中间 PNG 编码的 RAW 像素直传**：Web 端与桌面端 RAW Worker 解出的 RGBA 像素直接经由 `createImageBitmap` 与 `litecanvas-bitmap://` 内存索引注册后上传 GPU 纹理，省去“RGBA → 编码 PNG → 解码 PNG”的全部往返开销。
+- **桌面端原生多核 RAW 显影分级链**：`electron/rawWorker.cjs` 新增四级自动降级 RAW 解码调度（原生 C++ Node-API `litecanvas_libraw.node` → OpenMP + SIMD 多线程 `dcraw_emu` → 内置 `dcraw` → 内嵌全分辨率预览），并新增 `npm run electron:native` 本地插件编译脚本。
+
+### 文档同步与仓库清理
+- **版本号与文档同步**：将 `package.json`、帮助弹窗、`README.md`、`docs/HELP_MANUAL.md` 与 `docs/ELECTRON_DESKTOP_PACKAGING_GUIDE.md` 同步升级至 `v1.1.3`，补充 WebGL2 GPU、ROI 视口渲染与桌面原生 RAW 插件说明。
+- **工程文件清理**：移除遗留临时附件目录 `public/assets/aistudio/` 与早期已废弃的 `docs/CORE_DATA_MODEL_AND_ENGINE_SPEC.md` 草案文档，保持仓库目录整洁。
+
 ## 1.1.2 (2026-12-14)
 
 ### 功能补全
