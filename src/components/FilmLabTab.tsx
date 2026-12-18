@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Copy,
   Crosshair,
+  Dices,
   Download,
   Eye,
   Film,
@@ -32,6 +33,7 @@ import {
 import type {
   CompareMode,
   FilmCategoryFilter,
+  FilmFrameStyle,
   FilmGrainSize,
   FilmLabConfig,
   FilmLightLeakColorPreset,
@@ -74,7 +76,8 @@ type EffectAccordionKey =
   | 'dust'
   | 'fade'
   | 'halation'
-  | 'bloom';
+  | 'bloom'
+  | 'frame';
 
 const CATEGORY_TABS: Array<{ id: FilmCategoryFilter; label: string }> = [
   { id: 'all', label: '全部' },
@@ -108,6 +111,20 @@ const SCRATCH_ORIENTATIONS: Array<{
   { id: 'vertical', label: '垂直' },
   { id: 'horizontal', label: '水平' },
   { id: 'diagonal', label: '对角线' },
+];
+
+const FRAME_STYLES: Array<{
+  id: FilmFrameStyle;
+  label: string;
+}> = [
+  { id: 'none', label: '无边框' },
+  { id: 'instant_white', label: '拍立得白框' },
+  { id: 'instant_black', label: '拍立得黑框' },
+  { id: 'film_sprocket_135', label: '135胶卷齿孔' },
+  { id: 'vintage_worn', label: '复古撕边磨损' },
+  { id: 'cinema_wide', label: '2.39:1电影遮幅' },
+  { id: 'clean_minimal', label: '画廊极简白边' },
+  { id: 'rounded_warm', label: '复古圆角发黄' },
 ];
 
 interface SliderRowProps {
@@ -324,6 +341,132 @@ export const FilmLabTab: React.FC<FilmLabTabProps> = ({
     onUpdateFilmLab(next, `重新生成纹理 (#${nextSeed})`, 'film_effect');
   };
 
+  const handleRandomizeFrame = () => {
+    const activeStyles = FRAME_STYLES.filter((s) => s.id !== 'none');
+    const chosen = activeStyles[Math.floor(Math.random() * activeStyles.length)];
+    const nextSeed = Math.floor(1000 + Math.random() * 89999);
+    const nextWidth = Math.floor(20 + Math.random() * 38);
+    const nextAging = Math.floor(15 + Math.random() * 72);
+    updateEffects(
+      (ef) => ({
+        ...ef,
+        frame: {
+          enabled: true,
+          style: chosen.id,
+          width: nextWidth,
+          opacity: 100,
+          aging: nextAging,
+          color: undefined,
+          seed: nextSeed,
+        },
+      }),
+      `随机相框: ${chosen.label}`
+    );
+  };
+
+  const handleRandomizeScratchesAndAging = () => {
+    const orientations: FilmScratchOrientation[] = ['vertical', 'horizontal', 'diagonal'];
+    const orientation = orientations[Math.floor(Math.random() * orientations.length)];
+    const nextSeed = Math.floor(10000 + Math.random() * 89999);
+    const next = cloneFilmLabConfig(config);
+    next.enabled = true;
+    next.seed = nextSeed;
+    next.effects.scratches = {
+      enabled: true,
+      orientation,
+      density: Math.floor(20 + Math.random() * 55),
+      length: Math.floor(30 + Math.random() * 55),
+      width: Math.floor(15 + Math.random() * 45),
+      opacity: Math.floor(35 + Math.random() * 45),
+      agingTraces: true,
+      agingIntensity: Math.floor(28 + Math.random() * 58),
+    };
+    onUpdateFilmLab(next, '随机划痕与做旧痕迹', 'film_effect');
+  };
+
+  const handleRandomizeFilmLook = () => {
+    const preset =
+      BUILTIN_FILM_PRESETS[Math.floor(Math.random() * BUILTIN_FILM_PRESETS.length)];
+    const activeStyles = FRAME_STYLES.filter((s) => s.id !== 'none');
+    const chosenFrame = activeStyles[Math.floor(Math.random() * activeStyles.length)];
+    const orientations: FilmScratchOrientation[] = ['vertical', 'horizontal', 'diagonal'];
+    const orientation = orientations[Math.floor(Math.random() * orientations.length)];
+    const nextSeed = Math.floor(10000 + Math.random() * 89999);
+    const nextFrameSeed = Math.floor(1000 + Math.random() * 89999);
+
+    const next = createDefaultFilmLabConfig(nextSeed);
+    next.enabled = true;
+    next.presetId = preset.id;
+    next.presetIntensity = Math.floor(75 + Math.random() * 25);
+
+    // Grain
+    next.effects.grain = {
+      ...next.effects.grain,
+      enabled: true,
+      intensity: Math.floor(20 + Math.random() * 35),
+      size: Math.random() > 0.5 ? 'medium' : 'fine',
+    };
+
+    // Random vignette or light leak
+    if (Math.random() > 0.35) {
+      next.effects.vignette = {
+        ...next.effects.vignette,
+        enabled: true,
+        intensity: Math.floor(18 + Math.random() * 30),
+      };
+    }
+    if (Math.random() > 0.55) {
+      const leakColors: FilmLightLeakColorPreset[] = ['red', 'orange', 'yellow'];
+      next.effects.lightLeak = {
+        ...next.effects.lightLeak,
+        enabled: true,
+        intensity: Math.floor(18 + Math.random() * 30),
+        colorPreset: leakColors[Math.floor(Math.random() * leakColors.length)],
+        x: Math.random() > 0.5 ? 0.08 : 0.92,
+        y: Math.random() > 0.5 ? 0.12 : 0.88,
+      };
+    }
+
+    // Random scratches & aging traces
+    const enableScratches = Math.random() > 0.25;
+    next.effects.scratches = {
+      enabled: enableScratches,
+      orientation,
+      density: Math.floor(18 + Math.random() * 45),
+      length: Math.floor(28 + Math.random() * 52),
+      width: Math.floor(15 + Math.random() * 35),
+      opacity: Math.floor(30 + Math.random() * 40),
+      agingTraces: true,
+      agingIntensity: Math.floor(25 + Math.random() * 55),
+    };
+
+    // Random dust
+    if (Math.random() > 0.35) {
+      next.effects.dust = {
+        ...next.effects.dust,
+        enabled: true,
+        count: Math.floor(15 + Math.random() * 40),
+        opacity: Math.floor(25 + Math.random() * 40),
+      };
+    }
+
+    // Random frame
+    next.effects.frame = {
+      enabled: true,
+      style: chosenFrame.id,
+      width: Math.floor(20 + Math.random() * 34),
+      opacity: 100,
+      aging: Math.floor(20 + Math.random() * 68),
+      seed: nextFrameSeed,
+    };
+
+    onUpdateFilmLab(
+      next,
+      `随机胶片灵感: ${preset.name} + ${chosenFrame.label}`,
+      'film_recipe'
+    );
+  };
+
   const handleApplyRecipe = (recipe: FilmRecipe) => {
     onUpdateFilmLab(
       cloneFilmLabConfig(recipe.config),
@@ -486,6 +629,42 @@ export const FilmLabTab: React.FC<FilmLabTabProps> = ({
           enabled ? '开启胶片灰尘' : '关闭胶片灰尘'
         ),
     },
+    {
+      key: 'frame',
+      title: '相框与齿孔边框',
+      subtitle: '拍立得、135齿孔、做旧撕边与宽银幕遮幅',
+      enabled: Boolean(
+        config.effects.frame?.enabled && config.effects.frame.style !== 'none'
+      ),
+      summary:
+        config.effects.frame?.enabled && config.effects.frame.style !== 'none'
+          ? FRAME_STYLES.find((s) => s.id === config.effects.frame?.style)?.label ?? '开'
+          : '关',
+      onToggle: (enabled) =>
+        updateEffects(
+          (ef) => {
+            const current = ef.frame ?? {
+              enabled: false,
+              style: 'instant_white' as FilmFrameStyle,
+              width: 30,
+              opacity: 100,
+              aging: 35,
+            };
+            return {
+              ...ef,
+              frame: {
+                ...current,
+                enabled,
+                style:
+                  enabled && current.style === 'none'
+                    ? 'instant_white'
+                    : current.style,
+              },
+            };
+          },
+          enabled ? '开启胶片相框' : '关闭胶片相框'
+        ),
+    },
   ];
 
   return (
@@ -556,7 +735,16 @@ export const FilmLabTab: React.FC<FilmLabTabProps> = ({
               className="px-1.5 py-0.5 rounded bg-[#23262F] hover:bg-[#2E323D] text-[#D0D5DD] flex items-center gap-1 whitespace-nowrap"
             >
               <Shuffle className="w-2.5 h-2.5" />
-              <span>重新生成纹理</span>
+              <span>换纹理</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleRandomizeFilmLook}
+              title="一键随机组合胶片模拟预设、相框边框、做旧痕迹与划痕颗粒"
+              className="px-1.5 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/30 flex items-center gap-1 whitespace-nowrap"
+            >
+              <Dices className="w-2.5 h-2.5" />
+              <span>随机胶片</span>
             </button>
           </div>
 
@@ -583,7 +771,7 @@ export const FilmLabTab: React.FC<FilmLabTabProps> = ({
               <button
                 type="button"
                 onClick={handleResetAllFilmLab}
-                title="清空胶片模拟预设并重置全部 8 项质感参数"
+                title="清空胶片模拟预设并重置全部 9 项质感参数"
                 className="px-1.5 py-0.5 rounded bg-[#23262F] hover:bg-red-500/20 text-[#C8CDD6] hover:text-red-200 flex items-center gap-0.5 whitespace-nowrap"
               >
                 <RotateCcw className="w-2.5 h-2.5" />
@@ -927,7 +1115,7 @@ export const FilmLabTab: React.FC<FilmLabTabProps> = ({
                       胶片质感控制
                     </h3>
                     <p className="text-[10px] text-[#8E96A4]">
-                      8 项独立质感效果，可单独启用并自由组合
+                      9 项独立质感效果，可单独启用并自由组合
                     </p>
                   </div>
                 </div>
@@ -1843,38 +2031,47 @@ export const FilmLabTab: React.FC<FilmLabTabProps> = ({
 
                           {item.key === 'scratches' && (
                             <>
-                              <div className="space-y-1">
+                              <div className="flex items-center justify-between gap-2 pb-1">
                                 <span className="text-[11px] text-[#B5BBC6]">
                                   划痕方向
                                 </span>
-                                <div className="grid grid-cols-3 gap-1">
-                                  {SCRATCH_ORIENTATIONS.map((so) => (
-                                    <button
-                                      key={so.id}
-                                      type="button"
-                                      onClick={() =>
-                                        updateEffects(
-                                          (ef) => ({
-                                            ...ef,
-                                            scratches: {
-                                              ...ef.scratches,
-                                              enabled: true,
-                                              orientation: so.id,
-                                            },
-                                          }),
-                                          `切换划痕方向: ${so.label}`
-                                        )
-                                      }
-                                      className={`py-1 rounded text-[11px] ${
-                                        config.effects.scratches.orientation === so.id
-                                          ? 'bg-amber-500 text-black font-semibold'
-                                          : 'bg-[#252934] text-[#B5BBC6] hover:text-white'
-                                      }`}
-                                    >
-                                      {so.label}
-                                    </button>
-                                  ))}
-                                </div>
+                                <button
+                                  type="button"
+                                  onClick={handleRandomizeScratchesAndAging}
+                                  className="px-2 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 text-[10px] flex items-center gap-1"
+                                  title="随机生成划痕方向、密度以及化学水渍与做旧折痕"
+                                >
+                                  <Dices className="w-3 h-3" />
+                                  <span>随机划痕与做旧</span>
+                                </button>
+                              </div>
+                              <div className="grid grid-cols-3 gap-1">
+                                {SCRATCH_ORIENTATIONS.map((so) => (
+                                  <button
+                                    key={so.id}
+                                    type="button"
+                                    onClick={() =>
+                                      updateEffects(
+                                        (ef) => ({
+                                          ...ef,
+                                          scratches: {
+                                            ...ef.scratches,
+                                            enabled: true,
+                                            orientation: so.id,
+                                          },
+                                        }),
+                                        `切换划痕方向: ${so.label}`
+                                      )
+                                    }
+                                    className={`py-1 rounded text-[11px] ${
+                                      config.effects.scratches.orientation === so.id
+                                        ? 'bg-amber-500 text-black font-semibold'
+                                        : 'bg-[#252934] text-[#B5BBC6] hover:text-white'
+                                    }`}
+                                  >
+                                    {so.label}
+                                  </button>
+                                ))}
                               </div>
                               <SliderRow
                                 id="film-scratch-density"
@@ -1955,6 +2152,58 @@ export const FilmLabTab: React.FC<FilmLabTabProps> = ({
                                   onCommitTransaction('调整划痕不透明度', 'film_effect')
                                 }
                               />
+                              <div className="pt-1.5 border-t border-white/[0.06] space-y-2">
+                                <label className="flex items-center justify-between gap-2 text-[11px] text-[#D0D5DD] cursor-pointer">
+                                  <span>做旧水渍、折痕与磨损痕迹</span>
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(config.effects.scratches.agingTraces)}
+                                    onChange={(e) =>
+                                      updateEffects(
+                                        (ef) => ({
+                                          ...ef,
+                                          scratches: {
+                                            ...ef.scratches,
+                                            enabled: true,
+                                            agingTraces: e.target.checked,
+                                            agingIntensity:
+                                              ef.scratches.agingIntensity ?? 45,
+                                          },
+                                        }),
+                                        e.target.checked ? '开启随机做旧痕迹' : '关闭随机做旧痕迹'
+                                      )
+                                    }
+                                    className="accent-amber-500 cursor-pointer"
+                                  />
+                                </label>
+                                {config.effects.scratches.agingTraces && (
+                                  <SliderRow
+                                    id="film-scratch-aging-intensity"
+                                    label="做旧痕迹强度"
+                                    unit="%"
+                                    value={config.effects.scratches.agingIntensity ?? 45}
+                                    min={5}
+                                    max={100}
+                                    onDragStart={() =>
+                                      onBeginTransaction('film_effect', '调整做旧痕迹强度')
+                                    }
+                                    onChange={(v) =>
+                                      updateEffects((ef) => ({
+                                        ...ef,
+                                        scratches: {
+                                          ...ef.scratches,
+                                          enabled: true,
+                                          agingTraces: true,
+                                          agingIntensity: v,
+                                        },
+                                      }))
+                                    }
+                                    onDragEnd={() =>
+                                      onCommitTransaction('调整做旧痕迹强度', 'film_effect')
+                                    }
+                                  />
+                                )}
+                              </div>
                             </>
                           )}
 
@@ -2039,6 +2288,229 @@ export const FilmLabTab: React.FC<FilmLabTabProps> = ({
                                   onCommitTransaction('调整灰尘分布密度', 'film_effect')
                                 }
                               />
+                            </>
+                          )}
+
+                          {item.key === 'frame' && (
+                            <>
+                              <div className="flex items-center justify-between gap-2 pb-1">
+                                <span className="text-[11px] text-[#B5BBC6]">
+                                  边框样式
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={handleRandomizeFrame}
+                                  className="px-2 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 text-[10px] flex items-center gap-1"
+                                  title="随机选取相框风格、边框宽度、发黄老化程度与撕边纹理"
+                                >
+                                  <Dices className="w-3 h-3" />
+                                  <span>随机相框</span>
+                                </button>
+                              </div>
+                              <div className="grid grid-cols-2 gap-1">
+                                {FRAME_STYLES.map((fs) => {
+                                  const isSelected =
+                                    (config.effects.frame?.style ?? 'none') === fs.id;
+                                  return (
+                                    <button
+                                      key={fs.id}
+                                      type="button"
+                                      onClick={() =>
+                                        updateEffects(
+                                          (ef) => {
+                                            const prev = ef.frame ?? {
+                                              enabled: false,
+                                              style: 'none' as FilmFrameStyle,
+                                              width: 30,
+                                              opacity: 100,
+                                              aging: 35,
+                                            };
+                                            return {
+                                              ...ef,
+                                              frame: {
+                                                ...prev,
+                                                enabled: fs.id !== 'none',
+                                                style: fs.id,
+                                              },
+                                            };
+                                          },
+                                          `切换相框样式: ${fs.label}`
+                                        )
+                                      }
+                                      className={`py-1.5 px-2 rounded text-[11px] text-left truncate ${
+                                        isSelected
+                                          ? 'bg-amber-500 text-black font-semibold'
+                                          : 'bg-[#252934] text-[#B5BBC6] hover:text-white'
+                                      }`}
+                                    >
+                                      {fs.label}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                              <SliderRow
+                                id="film-frame-width"
+                                label="边框宽度"
+                                unit="%"
+                                value={config.effects.frame?.width ?? 30}
+                                min={5}
+                                max={100}
+                                onDragStart={() =>
+                                  onBeginTransaction('film_effect', '调整相框宽度')
+                                }
+                                onChange={(v) =>
+                                  updateEffects((ef) => {
+                                    const prev = ef.frame ?? {
+                                      enabled: true,
+                                      style: 'instant_white' as FilmFrameStyle,
+                                      width: 30,
+                                      opacity: 100,
+                                      aging: 35,
+                                    };
+                                    return {
+                                      ...ef,
+                                      frame: {
+                                        ...prev,
+                                        enabled: prev.style !== 'none',
+                                        style:
+                                          prev.style === 'none'
+                                            ? 'instant_white'
+                                            : prev.style,
+                                        width: v,
+                                      },
+                                    };
+                                  })
+                                }
+                                onDragEnd={() =>
+                                  onCommitTransaction('调整相框宽度', 'film_effect')
+                                }
+                              />
+                              <SliderRow
+                                id="film-frame-aging"
+                                label="相框做旧发黄"
+                                unit="%"
+                                value={config.effects.frame?.aging ?? 35}
+                                min={0}
+                                max={100}
+                                onDragStart={() =>
+                                  onBeginTransaction('film_effect', '调整相框做旧程度')
+                                }
+                                onChange={(v) =>
+                                  updateEffects((ef) => {
+                                    const prev = ef.frame ?? {
+                                      enabled: true,
+                                      style: 'instant_white' as FilmFrameStyle,
+                                      width: 30,
+                                      opacity: 100,
+                                      aging: 35,
+                                    };
+                                    return {
+                                      ...ef,
+                                      frame: {
+                                        ...prev,
+                                        enabled: prev.style !== 'none',
+                                        style:
+                                          prev.style === 'none'
+                                            ? 'instant_white'
+                                            : prev.style,
+                                        aging: v,
+                                      },
+                                    };
+                                  })
+                                }
+                                onDragEnd={() =>
+                                  onCommitTransaction('调整相框做旧程度', 'film_effect')
+                                }
+                              />
+                              <SliderRow
+                                id="film-frame-opacity"
+                                label="相框不透明度"
+                                unit="%"
+                                value={config.effects.frame?.opacity ?? 100}
+                                min={0}
+                                max={100}
+                                onDragStart={() =>
+                                  onBeginTransaction('film_effect', '调整相框不透明度')
+                                }
+                                onChange={(v) =>
+                                  updateEffects((ef) => {
+                                    const prev = ef.frame ?? {
+                                      enabled: true,
+                                      style: 'instant_white' as FilmFrameStyle,
+                                      width: 30,
+                                      opacity: 100,
+                                      aging: 35,
+                                    };
+                                    return {
+                                      ...ef,
+                                      frame: {
+                                        ...prev,
+                                        enabled: prev.style !== 'none',
+                                        style:
+                                          prev.style === 'none'
+                                            ? 'instant_white'
+                                            : prev.style,
+                                        opacity: v,
+                                      },
+                                    };
+                                  })
+                                }
+                                onDragEnd={() =>
+                                  onCommitTransaction('调整相框不透明度', 'film_effect')
+                                }
+                              />
+                              <div className="flex items-center justify-between gap-2 text-[11px] pt-0.5">
+                                <span className="text-[#B5BBC6]">自定义底色</span>
+                                <div className="flex items-center gap-1.5">
+                                  <input
+                                    type="color"
+                                    aria-label="自定义相框底色"
+                                    value={config.effects.frame?.color || '#F7F5EE'}
+                                    onChange={(e) =>
+                                      updateEffects(
+                                        (ef) => {
+                                          const prev = ef.frame ?? {
+                                            enabled: true,
+                                            style: 'instant_white' as FilmFrameStyle,
+                                            width: 30,
+                                            opacity: 100,
+                                            aging: 35,
+                                          };
+                                          return {
+                                            ...ef,
+                                            frame: {
+                                              ...prev,
+                                              enabled: prev.style !== 'none',
+                                              color: e.target.value,
+                                            },
+                                          };
+                                        },
+                                        '调整相框颜色'
+                                      )
+                                    }
+                                    className="w-6 h-5 rounded cursor-pointer bg-transparent border border-white/20"
+                                  />
+                                  {config.effects.frame?.color && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        updateEffects(
+                                          (ef) => ({
+                                            ...ef,
+                                            frame: ef.frame
+                                              ? { ...ef.frame, color: undefined }
+                                              : undefined,
+                                          }),
+                                          '恢复相框默认底色'
+                                        )
+                                      }
+                                      className="px-1.5 py-0.5 rounded bg-[#252934] hover:bg-[#2F3442] text-[10px] text-[#B5BBC6]"
+                                    >
+                                      默认
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
                             </>
                           )}
                         </div>

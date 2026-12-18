@@ -67,8 +67,8 @@ npm run electron:build
 （如果只想快速测试免安装目录版而跳过安装程序压缩，也可运行 `npm run electron:pack`。）
 
 打包完成后，输出产物位于项目根目录下的 **`release/`** 文件夹：
-- `LiteCanvas Setup 1.1.3.exe` — Windows 安装程序（支持选择安装路径、创建桌面快捷方式、自动关联 `.lcp` 工程文件）
-- `LiteCanvas 1.1.3.exe` — 免安装绿色便携单文件 `.exe`（直接双击即可运行）
+- `LiteCanvas Setup 1.1.4.exe` — Windows 安装程序（支持选择安装路径、创建桌面快捷方式、自动关联 `.lcp` 工程文件）
+- `LiteCanvas 1.1.4.exe` — 免安装绿色便携单文件 `.exe`（直接双击即可运行）
 
 ---
 

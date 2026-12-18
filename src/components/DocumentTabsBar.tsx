@@ -31,18 +31,47 @@ export const DocumentTabsBar: React.FC<DocumentTabsBarProps> = ({
   onOpenNewPhoto,
 }) => {
   const activeIndex = tabs.findIndex((t) => t.id === activeTabId);
+  const tabRefs = React.useRef<Record<string, HTMLButtonElement | null>>({});
+
+  const handleTabListKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (tabs.length <= 1) return;
+    let nextIdx: number | null = null;
+    if (e.key === 'ArrowRight') {
+      nextIdx = (Math.max(0, activeIndex) + 1) % tabs.length;
+    } else if (e.key === 'ArrowLeft') {
+      nextIdx = (Math.max(0, activeIndex) - 1 + tabs.length) % tabs.length;
+    } else if (e.key === 'Home') {
+      nextIdx = 0;
+    } else if (e.key === 'End') {
+      nextIdx = tabs.length - 1;
+    }
+    if (nextIdx !== null) {
+      e.preventDefault();
+      const targetTab = tabs[nextIdx];
+      if (targetTab) {
+        onSelectTab(targetTab.id);
+        tabRefs.current[targetTab.id]?.focus();
+      }
+    }
+  };
 
   return (
     <div
-      aria-label="已打开照片标签页"
+      aria-label="文档标签栏"
       className="h-8 bg-[#13151A] border-b border-white/[0.08] px-2 flex items-center justify-between gap-2 select-none shrink-0 z-20"
     >
-      <div className="flex items-center gap-1 min-w-0 flex-1 overflow-x-auto studio-scroll">
+      <div
+        role="tablist"
+        aria-label="已打开照片标签页"
+        onKeyDown={handleTabListKeyDown}
+        className="flex items-center gap-1 min-w-0 flex-1 overflow-x-auto studio-scroll"
+      >
         {tabs.map((tab) => {
           const active = tab.id === activeTabId;
           return (
             <div
               key={tab.id}
+              role="presentation"
               className={`group flex items-center rounded-md border text-xs transition-colors shrink-0 max-w-[200px] ${
                 active
                   ? 'bg-[#222630] border-white/[0.14] text-white'
@@ -50,12 +79,16 @@ export const DocumentTabsBar: React.FC<DocumentTabsBarProps> = ({
               }`}
             >
               <button
+                ref={(el) => {
+                  tabRefs.current[tab.id] = el;
+                }}
                 type="button"
                 role="tab"
                 aria-selected={active}
+                tabIndex={active ? 0 : -1}
                 onClick={() => onSelectTab(tab.id)}
                 title={`${tab.title} (${tab.width}×${tab.height})${tab.isDirty ? ' · 未保存修改' : ''}`}
-                className="flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 min-w-0 text-left whitespace-nowrap"
+                className="flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 min-w-0 text-left whitespace-nowrap focus:outline-none focus-visible:ring-1 focus-visible:ring-blue-400 rounded-l-md"
               >
                 {tab.isDirty && (
                   <span
@@ -75,18 +108,19 @@ export const DocumentTabsBar: React.FC<DocumentTabsBarProps> = ({
                 )}
               </button>
 
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onCloseTab(tab.id);
-                  }}
-                  aria-label={`关闭 ${tab.title}`}
-                  title={`关闭 ${tab.title}`}
-                  className="p-1 mr-0.5 rounded text-[#7D8594] hover:text-white hover:bg-white/10 transition-colors shrink-0"
-                >
-                  <X className="w-3 h-3" />
-                </button>
+              <button
+                type="button"
+                tabIndex={active ? 0 : -1}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onCloseTab(tab.id);
+                }}
+                aria-label={`关闭 ${tab.title}`}
+                title={`关闭 ${tab.title}`}
+                className="p-1 mr-0.5 rounded text-[#7D8594] hover:text-white hover:bg-white/10 transition-colors shrink-0"
+              >
+                <X className="w-3 h-3" />
+              </button>
             </div>
           );
         })}

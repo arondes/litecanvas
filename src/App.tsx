@@ -13,6 +13,7 @@ import {
   ExportModal,
   ExportModalOptions,
   NewCanvasModal,
+  NonPortableLcpConfirmModal,
   OpenAssetModal,
   ResizeModal,
   ShortcutsModal,
@@ -40,6 +41,9 @@ const ContactSheetModal = lazy(() =>
 const PhotoLayoutModal = lazy(() =>
   import('./components/PhotoLayoutModal').then((m) => ({ default: m.PhotoLayoutModal }))
 );
+const LibraryBrowserModal = lazy(() =>
+  import('./components/LibraryBrowserModal').then((m) => ({ default: m.LibraryBrowserModal }))
+);
 import type { PhotoStatRecord } from './engine/photoStats';
 import {
   BUILTIN_FILTER_PRESETS,
@@ -51,11 +55,12 @@ import {
   DEFAULT_ADJUSTMENTS,
   DEFAULT_CURVES,
   DEFAULT_HSL,
-  HistogramData,
+  DEFAULT_RAW_DEVELOP,
   parseProjectBundleFromLcp,
   serializeProjectToLcp,
   serializeWorkspaceToLcp,
 } from './engine/adjustments';
+import { publishHistogramData } from './utils/histogramStore';
 import { autoAdjustEngine } from './engine/autoEnhance';
 import {
   clearAssetRenderCache,
@@ -70,6 +75,7 @@ import {
   formatBatchExportFilename,
   getExtensionForFormat,
   loadLastExportSettings,
+  sanitizeExportFilenameStem,
   saveLastExportSettings,
 } from './engine/exportPresets';
 import {
@@ -85,6 +91,9 @@ import {
 import {
   HistoryManager,
   HistorySnapshotView,
+  hydrateSnapshots,
+  isDocDirtyAtState,
+  serializeSnapshots,
   toEditState,
 } from './engine/historyManager';
 import {
@@ -114,12 +123,26 @@ import {
 } from './engine/projectOps';
 import {
   isRawFileName,
-  loadFastEmbeddedRawPreview,
   loadLocalImageFile,
   resolveDataUrlDimensions,
 } from './utils/exif';
+import { RawOpenProgressModal } from './components/RawOpenProgressModal';
 import {
+  advanceSmoothRawProgress,
+  clampRawProgressPercent,
+  type RawOpenProgressState,
+} from './utils/rawOpenProgress';
+import {
+  decodeLcpPackageBytes,
+  encodeZipLcpContainer,
+  extFromMimeType,
+  externalizeProjectAssetsForZip,
+  rehydrateLcpAssetUris,
+} from './engine/lcpContainer';
+import {
+  bitmapToLosslessPngBytes,
   getRegisteredRawBitmap,
+  getRegisteredRawThumbnail,
   isRawBitmapUri,
   registerRawRgbaAsBitmap,
   releaseOrphanRawBitmaps,
@@ -138,6 +161,7 @@ import {
 import {
   AutosaveBundle,
   clearPhotoCatalog,
+  clearRecentFiles,
   clearSessionActiveFlag,
   collectNonPortableAssetNames,
   createSmallThumbnailDataUrl,
@@ -156,9 +180,11 @@ import {
   saveCustomPresets,
   saveMaxHistorySetting,
   triggerFileDownload,
+  updatePhotoCatalogMetadata,
   upsertPhotoCatalogEntries,
   wasPreviousSessionUnclean,
 } from './utils/storage';
+import { shouldIgnoreGlobalShortcut } from './utils/shortcuts';
 import type {
   Adjustments,
   AutoEnhanceAction,
@@ -168,6 +194,7 @@ import type {
   ColorGradingConfig,
   ColorLabel,
   ColorSamplePoint,
+  ColorSpaceProfile,
   CompareMode,
   CopiedEditParams,
   CropAspectRatio,
@@ -196,6 +223,7 @@ import type {
   PhotoRating,
   PointColorSwatch,
   ProjectState,
+  RawDevelopConfig,
   RawPipelineStage,
   RecentFileEntry,
   RetouchSettings,
@@ -210,11 +238,59 @@ import type {
   ToolType,
 } from './types/editor';
 
+const INITIAL_FIT_ZOOM_SENTINEL = 0.45;
+const WORKSPACE_LAYOUT_STORAGE_KEY = 'litecanvas_workspace_layout_v1';
+
+interface WorkspaceLayoutPref {
+  showToolbar: boolean;
+  showInspector: boolean;
+  showFilmstrip: boolean;
+  inspectorWidth: number;
+}
+
+function loadWorkspaceLayoutPref(): WorkspaceLayoutPref {
+  const defaults: WorkspaceLayoutPref = {
+    showToolbar: true,
+    showInspector: true,
+    showFilmstrip: true,
+    inspectorWidth: 324,
+  };
+  try {
+    if (typeof localStorage === 'undefined') return defaults;
+    const raw = localStorage.getItem(WORKSPACE_LAYOUT_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<WorkspaceLayoutPref>;
+    return {
+      showToolbar: typeof parsed.showToolbar === 'boolean' ? parsed.showToolbar : true,
+      showInspector: typeof parsed.showInspector === 'boolean' ? parsed.showInspector : true,
+      showFilmstrip: typeof parsed.showFilmstrip === 'boolean' ? parsed.showFilmstrip : true,
+      inspectorWidth:
+        typeof parsed.inspectorWidth === 'number' && Number.isFinite(parsed.inspectorWidth)
+          ? Math.max(280, Math.min(440, Math.round(parsed.inspectorWidth)))
+          : 324,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+function saveWorkspaceLayoutPref(pref: WorkspaceLayoutPref): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(WORKSPACE_LAYOUT_STORAGE_KEY, JSON.stringify(pref));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
 interface WorkspaceDoc {
   id: string;
   state: ProjectState;
   historyManager: HistoryManager;
   historyRevision: number;
+  savedHistoryId: number | null;
+  snapshotRevision: number;
+  savedSnapshotRevision: number;
   snapshots: EditSnapshot[];
   selectedLayerId: string | null;
   selectedMaskId: string | null;
@@ -240,52 +316,25 @@ function createInitialDocs(): WorkspaceDoc[] {
       maxHistory: maxHist,
       selectedLayerId: layerId,
     });
+    const baseHistId = hm.currentEntry?.historyId ?? null;
     return {
       id: createId('doc'),
       state,
       historyManager: hm,
       historyRevision: 0,
+      savedHistoryId: baseHistId,
+      snapshotRevision: 0,
+      savedSnapshotRevision: 0,
       snapshots: [],
       selectedLayerId: layerId,
       selectedMaskId: null,
       isDirty: false,
-      zoom: 0.45,
+      zoom: INITIAL_FIT_ZOOM_SENTINEL,
       pan: { x: 0, y: 0 },
       thumbnailSrc: sample.src,
       preAutoBackup: {},
     };
   });
-}
-
-function hydrateSnapshots(
-  serialized: SerializedEditSnapshot[] | undefined,
-  assets: ProjectState['assets']
-): EditSnapshot[] {
-  if (!serialized || serialized.length === 0) return [];
-  return serialized.map((s) => ({
-    id: s.id,
-    name: s.name,
-    createdAt: s.createdAt,
-    summary: s.summary,
-    state: {
-      project: s.project,
-      layers: s.layers,
-      assets,
-      selectedLayerId: s.selectedLayerId,
-    },
-  }));
-}
-
-function serializeSnapshots(snapshots: EditSnapshot[]): SerializedEditSnapshot[] {
-  return snapshots.map((s) => ({
-    id: s.id,
-    name: s.name,
-    createdAt: s.createdAt,
-    summary: s.summary,
-    project: s.state.project,
-    layers: s.state.layers,
-    selectedLayerId: s.state.selectedLayerId,
-  }));
 }
 
 function summarizeSnapshot(state: ProjectState): string {
@@ -350,16 +399,28 @@ export default function App() {
   const [inspectorTab, setInspectorTab] = useState<InspectorTabId>('adjust');
   const [activeFilmHandleMode, setActiveFilmHandleMode] =
     useState<FilmCanvasHandleMode>(null);
+  const initialLayout = useMemo(() => loadWorkspaceLayoutPref(), []);
   const [guideType, setGuideType] = useState<GuideOverlayType>('off');
   const [showHighlightWarning, setShowHighlightWarning] = useState<boolean>(false);
   const [showShadowWarning, setShowShadowWarning] = useState<boolean>(false);
-  const [showFilmstrip, setShowFilmstrip] = useState<boolean>(true);
+  const [showToolbar, setShowToolbar] = useState<boolean>(initialLayout.showToolbar);
+  const [showInspector, setShowInspector] = useState<boolean>(initialLayout.showInspector);
+  const [inspectorWidth, setInspectorWidth] = useState<number>(initialLayout.inspectorWidth);
+  const [showFilmstrip, setShowFilmstrip] = useState<boolean>(initialLayout.showFilmstrip);
+  const [activeColorSpace, setActiveColorSpace] = useState<ColorSpaceProfile>(
+    () => loadLastExportSettings()?.colorSpace ?? 'sRGB'
+  );
   const [compareMode, setCompareMode] = useState<CompareMode>('off');
   const [showOriginalPeek, setShowOriginalPeek] = useState<boolean>(false);
   const [splitPosition, setSplitPosition] = useState<number>(0.5);
+  const preZenLayoutRef = useRef<{
+    showToolbar: boolean;
+    showInspector: boolean;
+    showFilmstrip: boolean;
+  } | null>(null);
+  const isZenMode = !showToolbar && !showInspector && !showFilmstrip;
 
   // Photography, Picker, Masks, Retouch state
-  const [histogram, setHistogram] = useState<HistogramData | null>(null);
   const [colorSample, setColorSample] = useState<ColorSamplePoint | null>(null);
   const [showMaskOverlay, setShowMaskOverlay] = useState<boolean>(false);
   const [maskBrushMode, setMaskBrushMode] = useState<'add' | 'subtract'>('add');
@@ -441,12 +502,19 @@ export default function App() {
     | 'stats'
     | 'contact-sheet'
     | 'layout-studio'
+    | 'library-browser'
     | 'help'
   >(null);
   const [pendingRecovery, setPendingRecovery] = useState<AutosaveBundle | null>(null);
   const [pendingCloseConfirm, setPendingCloseConfirm] = useState<{
-    mode: 'single' | 'batch-reject';
+    mode: 'single' | 'batch-reject' | 'app-quit';
     docIds: string[];
+  } | null>(null);
+  const bypassBeforeUnloadRef = useRef(false);
+  const [pendingNonPortableLcpSave, setPendingNonPortableLcpSave] = useState<{
+    kind: 'single' | 'workspace';
+    docId?: string;
+    assetNames: string[];
   } | null>(null);
   const [selectedFilmstripIds, setSelectedFilmstripIds] = useState<string[]>([]);
   const [stackStudioState, setStackStudioState] = useState<{
@@ -465,9 +533,12 @@ export default function App() {
   );
   const [isExporting, setIsExporting] = useState(false);
   const [isUpgradingRaw, setIsUpgradingRaw] = useState(false);
+  const [rawOpenProgress, setRawOpenProgress] = useState<RawOpenProgressState | null>(null);
+  const rawOpenAbortRef = useRef<AbortController | null>(null);
   const [batchExportProgress, setBatchExportProgress] =
     useState<BatchExportProgressState | null>(null);
   const batchCancelRef = useRef(false);
+  const exportAbortControllerRef = useRef<AbortController | null>(null);
   const [toast, setToast] = useState<{ text: string; tone: 'info' | 'error' } | null>(
     null
   );
@@ -602,11 +673,14 @@ export default function App() {
         state: finalState,
         historyManager: restoredMgr,
         historyRevision: 0,
+        savedHistoryId: null,
+        snapshotRevision: 0,
+        savedSnapshotRevision: 0,
         snapshots: hydrateSnapshots(b.snapshots, finalState.assets),
         selectedLayerId: finalSel,
         selectedMaskId: b.selectedMaskId ?? null,
         isDirty: Boolean(b.isDirty ?? true),
-        zoom: 0.5,
+        zoom: INITIAL_FIT_ZOOM_SENTINEL,
         pan: { x: 0, y: 0 },
         thumbnailSrc: thumb,
         preAutoBackup: {},
@@ -676,10 +750,28 @@ export default function App() {
     markSessionActive(anyDirty);
   }, [docs, pendingRecovery]);
 
+  // Persist workspace panel layout preferences
+  useEffect(() => {
+    saveWorkspaceLayoutPref({
+      showToolbar,
+      showInspector,
+      showFilmstrip,
+      inspectorWidth,
+    });
+  }, [showToolbar, showInspector, showFilmstrip, inspectorWidth]);
+
+  // Dynamic window & document title with unsaved dot indicator
+  useEffect(() => {
+    const dirtyMark = activeDoc.isDirty ? '● ' : '';
+    const nextTitle = `${dirtyMark}${projectState.project.name} — LiteCanvas`;
+    document.title = nextTitle;
+    window.litecanvasDesktop?.setWindowTitle?.(nextTitle);
+  }, [activeDoc.isDirty, projectState.project.name]);
+
   // Warn before closing browser/Electron window with unsaved changes
   useEffect(() => {
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (docsRef.current.some((d) => d.isDirty)) {
+      if (!bypassBeforeUnloadRef.current && docsRef.current.some((d) => d.isDirty)) {
         e.preventDefault();
         e.returnValue = '';
       }
@@ -701,7 +793,7 @@ export default function App() {
       void saveAutosaveWorkspace(
         currentDocs.map((d) => ({
           docId: d.id,
-          revision: `${d.historyRevision}:${d.state.project.updatedAt}:${d.snapshots.length}:${d.isDirty ? 1 : 0}:${d.selectedLayerId ?? ''}:${d.selectedMaskId ?? ''}`,
+          revision: `${d.historyRevision}:${d.state.project.updatedAt}:snap${d.snapshotRevision}:${d.isDirty ? 1 : 0}:${d.selectedLayerId ?? ''}:${d.selectedMaskId ?? ''}`,
           state: d.state,
           history: d.historyManager.toSerialized(),
           snapshots: serializeSnapshots(d.snapshots),
@@ -711,10 +803,14 @@ export default function App() {
           thumbnailSrc: d.thumbnailSrc,
         })),
         activeIdx
-      );
+      ).then((res) => {
+        if (res === 'error') {
+          showToast('工作区自动暂存失败，请及时手动保存 .lcp 项目文件', 'error');
+        }
+      });
     }, 450);
     return () => clearTimeout(timer);
-  }, [docs, activeDocId, pendingRecovery]);
+  }, [docs, activeDocId, pendingRecovery, showToast]);
 
   // Preload HTMLImageElement / registered RAW ImageBitmap assets lazily
   useEffect(() => {
@@ -776,7 +872,7 @@ export default function App() {
     hctx.clearRect(0, 0, sw, sh);
     hctx.drawImage(canvas, 0, 0, sw, sh);
     const data = hctx.getImageData(0, 0, sw, sh).data;
-    setHistogram(computeHistogram(data));
+    publishHistogramData(computeHistogram(data));
   }, []);
 
   const selectLayerSafe = useCallback(
@@ -796,11 +892,17 @@ export default function App() {
       const doc = getActiveDoc();
       const sel = nextSelectedId !== undefined ? nextSelectedId : doc.selectedLayerId;
       doc.historyManager.commit(label, nextState, actionType, sel);
+      const curHistId = doc.historyManager.currentEntry?.historyId ?? null;
       updateDocById(doc.id, (d) => ({
         ...d,
         state: nextState,
         selectedLayerId: sel,
-        isDirty: true,
+        isDirty: isDocDirtyAtState(
+          d.savedHistoryId,
+          curHistId,
+          d.snapshotRevision,
+          d.savedSnapshotRevision
+        ),
         historyRevision: (d.historyRevision ?? 0) + 1,
       }));
     },
@@ -829,9 +931,15 @@ export default function App() {
         selectedLayerId: doc.selectedLayerId,
       });
       if (committed) {
+        const curHistId = doc.historyManager.currentEntry?.historyId ?? null;
         updateDocById(doc.id, (d) => ({
           ...d,
-          isDirty: true,
+          isDirty: isDocDirtyAtState(
+            d.savedHistoryId,
+            curHistId,
+            d.snapshotRevision,
+            d.savedSnapshotRevision
+          ),
           historyRevision: (d.historyRevision ?? 0) + 1,
         }));
       }
@@ -865,12 +973,18 @@ export default function App() {
               ? doc.selectedMaskId
               : img.masks[0].id;
 
+        const curHistId = doc.historyManager.currentEntry?.historyId ?? null;
         return {
           ...doc,
           state: nextState,
           selectedLayerId: nextSel,
           selectedMaskId: nextMask,
-          isDirty: doc.historyManager.currentIndex > 0,
+          isDirty: isDocDirtyAtState(
+            doc.savedHistoryId,
+            curHistId,
+            doc.snapshotRevision,
+            doc.savedSnapshotRevision
+          ),
           historyRevision: (doc.historyRevision ?? 0) + 1,
         };
       });
@@ -916,8 +1030,10 @@ export default function App() {
       toEditState(doc.state, doc.selectedLayerId),
       '当前状态基线'
     );
+    const nextHistId = doc.historyManager.currentEntry?.historyId ?? null;
     updateDocById(doc.id, (d) => ({
       ...d,
+      savedHistoryId: !d.isDirty ? nextHistId : d.savedHistoryId,
       historyRevision: (d.historyRevision ?? 0) + 1,
     }));
     showToast('已清空历史记录并保留当前编辑状态');
@@ -934,7 +1050,12 @@ export default function App() {
     const nextDoc = docsRef.current.find((d) => d.id === docId);
     if (nextDoc) {
       const el = viewportRef.current;
-      if (el && nextDoc.zoom === 0.45 && nextDoc.pan.x === 0 && nextDoc.pan.y === 0) {
+      if (
+        el &&
+        nextDoc.zoom === INITIAL_FIT_ZOOM_SENTINEL &&
+        nextDoc.pan.x === 0 &&
+        nextDoc.pan.y === 0
+      ) {
         const fitZ = calculateFitZoom(
           nextDoc.state.project.width,
           nextDoc.state.project.height,
@@ -1020,16 +1141,20 @@ export default function App() {
           maxHistory: maxHist,
           selectedLayerId: null,
         });
+        const baseHistId = hm.currentEntry?.historyId ?? null;
         const doc: WorkspaceDoc = {
           id: createId('doc'),
           state: defaultBlank,
           historyManager: hm,
           historyRevision: 0,
+          savedHistoryId: baseHistId,
+          snapshotRevision: 0,
+          savedSnapshotRevision: 0,
           snapshots: [],
           selectedLayerId: null,
           selectedMaskId: null,
           isDirty: false,
-          zoom: 0.45,
+          zoom: INITIAL_FIT_ZOOM_SENTINEL,
           pan: { x: 0, y: 0 },
           thumbnailSrc: '',
           preAutoBackup: {},
@@ -1314,11 +1439,21 @@ export default function App() {
         summary: summarizeSnapshot(doc.state),
         state: toEditState(doc.state, doc.selectedLayerId),
       };
-      updateDocById(doc.id, (d) => ({
-        ...d,
-        snapshots: [snap, ...d.snapshots],
-        isDirty: true,
-      }));
+      updateDocById(doc.id, (d) => {
+        const nextSnapRev = d.snapshotRevision + 1;
+        const curHistId = d.historyManager.currentEntry?.historyId ?? null;
+        return {
+          ...d,
+          snapshots: [snap, ...d.snapshots],
+          snapshotRevision: nextSnapRev,
+          isDirty: isDocDirtyAtState(
+            d.savedHistoryId,
+            curHistId,
+            nextSnapRev,
+            d.savedSnapshotRevision
+          ),
+        };
+      });
       showToast(`已创建快照「${name}」`);
     },
     [getActiveDoc, updateDocById, showToast]
@@ -1334,10 +1469,10 @@ export default function App() {
         project: JSON.parse(JSON.stringify(found.state.project)),
         layers: JSON.parse(JSON.stringify(found.state.layers)),
         assets: doc.state.assets,
-        ...(doc.state.stackDocument
+        ...(found.state.stackDocument
           ? {
               stackDocument: JSON.parse(
-                JSON.stringify(doc.state.stackDocument)
+                JSON.stringify(found.state.stackDocument)
               ),
             }
           : {}),
@@ -1355,22 +1490,42 @@ export default function App() {
 
   const handleRenameSnapshot = useCallback(
     (snapId: string, name: string) => {
-      updateActiveDoc((d) => ({
-        ...d,
-        snapshots: d.snapshots.map((s) => (s.id === snapId ? { ...s, name } : s)),
-        isDirty: true,
-      }));
+      updateActiveDoc((d) => {
+        const nextSnapRev = d.snapshotRevision + 1;
+        const curHistId = d.historyManager.currentEntry?.historyId ?? null;
+        return {
+          ...d,
+          snapshots: d.snapshots.map((s) => (s.id === snapId ? { ...s, name } : s)),
+          snapshotRevision: nextSnapRev,
+          isDirty: isDocDirtyAtState(
+            d.savedHistoryId,
+            curHistId,
+            nextSnapRev,
+            d.savedSnapshotRevision
+          ),
+        };
+      });
     },
     [updateActiveDoc]
   );
 
   const handleDeleteSnapshot = useCallback(
     (snapId: string) => {
-      updateActiveDoc((d) => ({
-        ...d,
-        snapshots: d.snapshots.filter((s) => s.id !== snapId),
-        isDirty: true,
-      }));
+      updateActiveDoc((d) => {
+        const nextSnapRev = d.snapshotRevision + 1;
+        const curHistId = d.historyManager.currentEntry?.historyId ?? null;
+        return {
+          ...d,
+          snapshots: d.snapshots.filter((s) => s.id !== snapId),
+          snapshotRevision: nextSnapRev,
+          isDirty: isDocDirtyAtState(
+            d.savedHistoryId,
+            curHistId,
+            nextSnapRev,
+            d.savedSnapshotRevision
+          ),
+        };
+      });
     },
     [updateActiveDoc]
   );
@@ -1793,6 +1948,19 @@ export default function App() {
     [targetImageLayer, handleUpdateLayer]
   );
 
+  const handleUpdateRawDevelop = useCallback(
+    (nextRawDevelop: RawDevelopConfig, commitLabel?: string) => {
+      if (!targetImageLayer) return;
+      handleUpdateLayer(
+        targetImageLayer.id,
+        { rawDevelop: nextRawDevelop } as Partial<ImageLayer>,
+        commitLabel,
+        'adjust_raw_develop'
+      );
+    },
+    [targetImageLayer, handleUpdateLayer]
+  );
+
   const handleUpdateGeometry = useCallback(
     (
       nextGeo: GeometryConfig,
@@ -2022,6 +2190,7 @@ export default function App() {
         retouchStrokes: [],
         filter: { presetId: null, intensity: 100 },
         filmLab: createDefaultFilmLabConfig(),
+        rawDevelop: { ...DEFAULT_RAW_DEVELOP },
       } as Partial<ImageLayer>,
       '重置当前照片全部参数',
       'reset_adjustments'
@@ -2385,16 +2554,20 @@ export default function App() {
           maxHistory: maxHist,
           selectedLayerId: layerId,
         });
+      const baseHistId = hm.currentEntry?.historyId ?? null;
       const doc: WorkspaceDoc = {
         id: createId('doc'),
         state,
         historyManager: hm,
         historyRevision: 0,
+        savedHistoryId: baseHistId,
+        snapshotRevision: 0,
+        savedSnapshotRevision: 0,
         snapshots: opts?.snapshots ?? [],
         selectedLayerId: layerId,
         selectedMaskId: null,
         isDirty: false,
-        zoom: 0.45,
+        zoom: INITIAL_FIT_ZOOM_SENTINEL,
         pan: { x: 0, y: 0 },
         thumbnailSrc,
         preAutoBackup: {},
@@ -2475,91 +2648,228 @@ export default function App() {
     }
   };
 
+  const resolveAssetForLcpZip = useCallback(
+    async (asset: import('./types/editor').AssetRecord) => {
+      if (asset.src.startsWith('blob:')) {
+        const res = await fetch(asset.src);
+        if (!res.ok) return null;
+        const blob = await res.blob();
+        if (blob.size <= 0) return null;
+        return {
+          bytes: new Uint8Array(await blob.arrayBuffer()),
+          ext: extFromMimeType(blob.type),
+        };
+      }
+      if (isRawBitmapUri(asset.src)) {
+        const bm = getRegisteredRawBitmap(asset.src);
+        if (!bm) return null;
+        const pngBytes = await bitmapToLosslessPngBytes(bm);
+        if (!pngBytes) return null;
+        return { bytes: pngBytes, ext: 'png' };
+      }
+      return null;
+    },
+    []
+  );
+
   const handleSaveLcpForDoc = useCallback(
-    async (docId: string): Promise<boolean> => {
+    async (docId: string, allowNonPortable = false): Promise<boolean> => {
       try {
         const doc = docsRef.current.find((d) => d.id === docId) ?? getActiveDoc();
-        const portableState = await ensureProjectAssetsSerializable(doc.state);
+        const capturedHistoryId = doc.historyManager.currentEntry?.historyId ?? null;
+        const capturedSnapRev = doc.snapshotRevision;
+
+        const zipAssets = new Map<string, Uint8Array>();
+        const extRes = await externalizeProjectAssetsForZip(
+          doc.state,
+          resolveAssetForLcpZip,
+          zipAssets
+        );
+        const remainingNonPortable = collectNonPortableAssetNames(extRes.state);
+        if (!allowNonPortable && remainingNonPortable.length > 0) {
+          setPendingNonPortableLcpSave({
+            kind: 'single',
+            docId: doc.id,
+            assetNames: remainingNonPortable,
+          });
+          return false;
+        }
+
         const json = serializeProjectToLcp(
-          portableState,
+          extRes.state,
           doc.historyManager.toSerialized(),
           serializeSnapshots(doc.snapshots)
         );
+        const outputBytes =
+          zipAssets.size > 0
+            ? encodeZipLcpContainer(json, zipAssets)
+            : new TextEncoder().encode(json);
         const safeName = (doc.state.project.name || 'LiteCanvas项目').replace(
           /[\\/:*?"<>|]/g,
           '_'
         );
         const desktop = typeof window !== 'undefined' ? window.litecanvasDesktop : undefined;
         if (desktop?.isElectron && desktop.saveFileDialog) {
-          const bytes = new TextEncoder().encode(json);
           const res = await desktop.saveFileDialog({
             defaultName: `${safeName}.lcp`,
             filters: [{ name: 'LiteCanvas 工程文件', extensions: ['lcp'] }],
-            data: bytes,
+            data: outputBytes,
           });
           if (res.canceled) return false;
         } else {
-          const blob = new Blob([json], { type: 'application/json' });
+          const blob = new Blob(
+            [outputBytes.buffer.slice(outputBytes.byteOffset, outputBytes.byteOffset + outputBytes.byteLength) as ArrayBuffer],
+            {
+              type: zipAssets.size > 0 ? 'application/zip' : 'application/json',
+            }
+          );
           triggerFileDownload(blob, `${safeName}.lcp`);
         }
-        updateDocById(doc.id, (d) => ({ ...d, isDirty: false }));
-        showToast(`已保存项目文件 ${safeName}.lcp`);
+
+        updateDocById(doc.id, (d) => {
+          const curHistId = d.historyManager.currentEntry?.historyId ?? null;
+          return {
+            ...d,
+            savedHistoryId: capturedHistoryId,
+            savedSnapshotRevision: capturedSnapRev,
+            isDirty: isDocDirtyAtState(
+              capturedHistoryId,
+              curHistId,
+              d.snapshotRevision,
+              capturedSnapRev
+            ),
+          };
+        });
+        showToast(
+          zipAssets.size > 0
+            ? `已保存自包含项目包 ${safeName}.lcp（含 ${zipAssets.size} 个嵌入素材）`
+            : `已保存项目文件 ${safeName}.lcp`
+        );
         return true;
       } catch {
         showToast('保存项目文件失败', 'error');
         return false;
       }
     },
-    [getActiveDoc, updateDocById, showToast]
+    [getActiveDoc, resolveAssetForLcpZip, updateDocById, showToast]
   );
 
   const handleSaveLcpProject = useCallback(async () => {
     await handleSaveLcpForDoc(activeDocIdRef.current);
   }, [handleSaveLcpForDoc]);
 
-  const handleSaveWorkspaceLcp = useCallback(async () => {
+  const handleSaveWorkspaceLcp = useCallback(async (allowNonPortable = false): Promise<boolean> => {
     try {
       const currentDocs = docsRef.current;
+      const capturedCheckpoints = new Map<
+        string,
+        { historyId: number | null; snapshotRevision: number }
+      >();
+      for (const d of currentDocs) {
+        capturedCheckpoints.set(d.id, {
+          historyId: d.historyManager.currentEntry?.historyId ?? null,
+          snapshotRevision: d.snapshotRevision,
+        });
+      }
+
       const activeIdx = Math.max(
         0,
         currentDocs.findIndex((d) => d.id === activeDocIdRef.current)
       );
+      const zipAssets = new Map<string, Uint8Array>();
+      const allNonPortable: string[] = [];
       const workspaceDocs = await Promise.all(
-        currentDocs.map(async (d) => ({
-          state: await ensureProjectAssetsSerializable(d.state),
-          history: d.historyManager.toSerialized(),
-          snapshots: serializeSnapshots(d.snapshots),
-          selectedLayerId: d.selectedLayerId,
-          selectedMaskId: d.selectedMaskId,
-        }))
+        currentDocs.map(async (d) => {
+          const extRes = await externalizeProjectAssetsForZip(
+            d.state,
+            resolveAssetForLcpZip,
+            zipAssets
+          );
+          allNonPortable.push(...collectNonPortableAssetNames(extRes.state));
+          return {
+            state: extRes.state,
+            history: d.historyManager.toSerialized(),
+            snapshots: serializeSnapshots(d.snapshots),
+            selectedLayerId: d.selectedLayerId,
+            selectedMaskId: d.selectedMaskId,
+          };
+        })
       );
+
+      if (!allowNonPortable && allNonPortable.length > 0) {
+        setPendingNonPortableLcpSave({
+          kind: 'workspace',
+          assetNames: Array.from(new Set(allNonPortable)),
+        });
+        return false;
+      }
+
       const json = serializeWorkspaceToLcp(workspaceDocs, activeIdx);
+      const outputBytes =
+        zipAssets.size > 0
+          ? encodeZipLcpContainer(json, zipAssets)
+          : new TextEncoder().encode(json);
       const fileName = 'LiteCanvas_工作区.lcp';
       const desktop = typeof window !== 'undefined' ? window.litecanvasDesktop : undefined;
       if (desktop?.isElectron && desktop.saveFileDialog) {
-        const bytes = new TextEncoder().encode(json);
         const res = await desktop.saveFileDialog({
           defaultName: fileName,
           filters: [{ name: 'LiteCanvas 工作区文件', extensions: ['lcp'] }],
-          data: bytes,
+          data: outputBytes,
         });
-        if (res.canceled) return;
+        if (res.canceled) return false;
       } else {
-        const blob = new Blob([json], { type: 'application/json' });
+        const blob = new Blob(
+          [outputBytes.buffer.slice(outputBytes.byteOffset, outputBytes.byteOffset + outputBytes.byteLength) as ArrayBuffer],
+          {
+            type: zipAssets.size > 0 ? 'application/zip' : 'application/json',
+          }
+        );
         triggerFileDownload(blob, fileName);
       }
-      const nextDocs = docsRef.current.map((d) => ({ ...d, isDirty: false }));
+
+      const nextDocs = docsRef.current.map((d) => {
+        const cp = capturedCheckpoints.get(d.id);
+        if (!cp) return d;
+        const curHistId = d.historyManager.currentEntry?.historyId ?? null;
+        return {
+          ...d,
+          savedHistoryId: cp.historyId,
+          savedSnapshotRevision: cp.snapshotRevision,
+          isDirty: isDocDirtyAtState(
+            cp.historyId,
+            curHistId,
+            d.snapshotRevision,
+            cp.snapshotRevision
+          ),
+        };
+      });
       docsRef.current = nextDocs;
       setDocs(nextDocs);
-      showToast(`已保存整个工作区 (${workspaceDocs.length} 个文档)`);
+      showToast(
+        zipAssets.size > 0
+          ? `已保存自包含工作区（${workspaceDocs.length} 个文档 · ${zipAssets.size} 个嵌入素材）`
+          : `已保存整个工作区 (${workspaceDocs.length} 个文档)`
+      );
+      return true;
     } catch {
       showToast('保存工作区文件失败', 'error');
+      return false;
     }
-  }, [showToast]);
+  }, [resolveAssetForLcpZip, showToast]);
 
   const handleConfirmSaveAndClose = useCallback(async () => {
     if (!pendingCloseConfirm) return;
     const { mode, docIds } = pendingCloseConfirm;
+    if (mode === 'app-quit') {
+      const saved = await handleSaveWorkspaceLcp();
+      if (!saved) return;
+      setPendingCloseConfirm(null);
+      clearSessionActiveFlag();
+      bypassBeforeUnloadRef.current = true;
+      void window.litecanvasDesktop?.confirmCloseWindow?.();
+      return;
+    }
     const dirtyTargets = docsRef.current.filter(
       (d) => docIds.includes(d.id) && d.isDirty
     );
@@ -2570,28 +2880,87 @@ export default function App() {
     setPendingCloseConfirm(null);
     if (mode === 'batch-reject') {
       forceCloseRejectedDocs(docIds);
-    } else if (docIds[0]) {
-      forceCloseDocTab(docIds[0]);
+    } else {
+      for (const id of docIds) {
+        forceCloseDocTab(id);
+      }
     }
-  }, [pendingCloseConfirm, handleSaveLcpForDoc, forceCloseRejectedDocs, forceCloseDocTab]);
+  }, [
+    pendingCloseConfirm,
+    handleSaveWorkspaceLcp,
+    handleSaveLcpForDoc,
+    forceCloseRejectedDocs,
+    forceCloseDocTab,
+  ]);
 
   const handleConfirmDiscardAndClose = useCallback(() => {
     if (!pendingCloseConfirm) return;
     const { mode, docIds } = pendingCloseConfirm;
     setPendingCloseConfirm(null);
+    if (mode === 'app-quit') {
+      clearSessionActiveFlag();
+      bypassBeforeUnloadRef.current = true;
+      void window.litecanvasDesktop?.confirmCloseWindow?.();
+      return;
+    }
     if (mode === 'batch-reject') {
       forceCloseRejectedDocs(docIds);
-    } else if (docIds[0]) {
-      forceCloseDocTab(docIds[0]);
+    } else {
+      for (const id of docIds) {
+        forceCloseDocTab(id);
+      }
     }
   }, [pendingCloseConfirm, forceCloseRejectedDocs, forceCloseDocTab]);
 
-  const openLcpContent = useCallback(
-    (rawText: string) => {
-      const bundle = parseProjectBundleFromLcp(rawText);
+  const handleCloseOtherTabs = useCallback(() => {
+    const currentId = activeDocIdRef.current;
+    const others = docsRef.current.filter((d) => d.id !== currentId);
+    if (others.length === 0) return;
+    const cleanIds = others.filter((d) => !d.isDirty).map((d) => d.id);
+    for (const id of cleanIds) {
+      forceCloseDocTab(id);
+    }
+    const dirtyIds = others.filter((d) => d.isDirty).map((d) => d.id);
+    if (dirtyIds.length > 0) {
+      setPendingCloseConfirm({ mode: 'single', docIds: dirtyIds });
+    }
+  }, [forceCloseDocTab]);
+
+  const rejectedDocIds = useMemo(
+    () =>
+      docs
+        .filter((d) => d.state.project.cullFlag === 'reject')
+        .map((d) => d.id),
+    [docs]
+  );
+
+  const handleCloseRejectedTabsFromMenu = useCallback(() => {
+    if (rejectedDocIds.length === 0) {
+      showToast('当前工作区没有标为淘汰的照片');
+      return;
+    }
+    handleCloseRejectedDocs(rejectedDocIds);
+  }, [rejectedDocIds, handleCloseRejectedDocs, showToast]);
+
+  const openLcpBytes = useCallback(
+    (bytes: Uint8Array) => {
+      const decodedPkg = decodeLcpPackageBytes(bytes);
+      const parsedBundle = parseProjectBundleFromLcp(decodedPkg.rawJson);
+      const bundle = rehydrateLcpAssetUris(
+        parsedBundle,
+        decodedPkg.assets,
+        (_uri, data, mime) => {
+          const copy = new Uint8Array(data.byteLength);
+          copy.set(data);
+          return URL.createObjectURL(new Blob([copy], { type: mime }));
+        }
+      );
+
       if (bundle.kind === 'workspace' && bundle.docs && bundle.docs.length > 0) {
         const maxHist = loadMaxHistorySetting(50);
+        const unresolvedNames: string[] = [];
         const loadedDocs: WorkspaceDoc[] = bundle.docs.map((entry) => {
+          unresolvedNames.push(...collectNonPortableAssetNames(entry.state));
           const firstImg = entry.state.layers.find(
             (l): l is ImageLayer => l.type === 'image'
           );
@@ -2617,16 +2986,20 @@ export default function App() {
           const thumb = firstImg
             ? entry.state.assets[firstImg.assetId]?.src ?? ''
             : '';
+          const baseHistId = mgr.currentEntry?.historyId ?? null;
           return {
             id: createId('doc'),
             state: entry.state,
             historyManager: mgr,
             historyRevision: 0,
+            savedHistoryId: baseHistId,
+            snapshotRevision: 0,
+            savedSnapshotRevision: 0,
             snapshots: hydratedSnapshots,
             selectedLayerId: selId,
             selectedMaskId: entry.selectedMaskId ?? null,
             isDirty: false,
-            zoom: 0.45,
+            zoom: INITIAL_FIT_ZOOM_SENTINEL,
             pan: { x: 0, y: 0 },
             thumbnailSrc: thumb,
             preAutoBackup: {},
@@ -2655,10 +3028,18 @@ export default function App() {
             activeLoaded.id
           );
         }, 20);
-        showToast(`已打开工作区项目（${loadedDocs.length} 个标签页）`);
+        if (unresolvedNames.length > 0) {
+          showToast(
+            `工作区已打开，但以下临时素材无法恢复像素：${Array.from(new Set(unresolvedNames)).slice(0, 3).join('、')}`,
+            'error'
+          );
+        } else {
+          showToast(`已打开工作区项目（${loadedDocs.length} 个标签页）`);
+        }
         return;
       }
 
+      const unresolvedNames = collectNonPortableAssetNames(bundle.state);
       const firstImg = bundle.state.layers.find(
         (l): l is ImageLayer => l.type === 'image'
       );
@@ -2690,7 +3071,14 @@ export default function App() {
             : {}),
         }
       );
-      showToast(`已打开项目「${bundle.state.project.name}」`);
+      if (unresolvedNames.length > 0) {
+        showToast(
+          `项目已打开，但临时大图「${unresolvedNames.slice(0, 2).join('、')}」已丢失像素，请重新导入原图`,
+          'error'
+        );
+      } else {
+        showToast(`已打开项目「${bundle.state.project.name}」`);
+      }
     },
     [fitCanvasToViewport, openStateAsNewTab, revokeOrphanBlobUrls, showToast]
   );
@@ -2701,7 +3089,13 @@ export default function App() {
     if (!desktop?.onOpenLcpFile) return;
     return desktop.onOpenLcpFile((payload) => {
       try {
-        openLcpContent(payload.content);
+        const bytes =
+          payload.bytes instanceof Uint8Array
+            ? payload.bytes
+            : payload.bytes
+              ? new Uint8Array(payload.bytes)
+              : new TextEncoder().encode(payload.content || '');
+        openLcpBytes(bytes);
       } catch (err) {
         showToast(
           err instanceof Error
@@ -2711,7 +3105,35 @@ export default function App() {
         );
       }
     });
-  }, [openLcpContent, showToast]);
+  }, [openLcpBytes, showToast]);
+
+  useEffect(() => {
+    const desktop =
+      typeof window !== 'undefined' ? window.litecanvasDesktop : undefined;
+    if (!desktop?.onOpenUnsupportedFile) return;
+    return desktop.onOpenUnsupportedFile((payload) => {
+      showToast(`不支持直接打开该文件格式：${payload.fileName}`, 'error');
+    });
+  }, [showToast]);
+
+  useEffect(() => {
+    const desktop =
+      typeof window !== 'undefined' ? window.litecanvasDesktop : undefined;
+    if (!desktop?.onRequestCloseConfirm) return;
+    return desktop.onRequestCloseConfirm(() => {
+      const dirtyDocs = docsRef.current.filter((d) => d.isDirty);
+      if (dirtyDocs.length === 0) {
+        bypassBeforeUnloadRef.current = true;
+        void desktop.confirmCloseWindow?.();
+        return;
+      }
+      void desktop.cancelCloseWindow?.();
+      setPendingCloseConfirm({
+        mode: 'app-quit',
+        docIds: dirtyDocs.map((d) => d.id),
+      });
+    });
+  }, []);
 
   const swapAssetSourceInDocs = useCallback(
     async (
@@ -2862,7 +3284,10 @@ export default function App() {
         try {
           const desktop = typeof window !== 'undefined' ? window.litecanvasDesktop : undefined;
           if (desktop?.isElectron && desktop.decodeRaw && refEntry.filePath) {
-            const decoded = await desktop.decodeRaw(refEntry.filePath, { halfSize: false });
+            const decoded = await desktop.decodeRaw(refEntry.filePath, {
+              halfSize: false,
+              autoBright: !DEFAULT_RAW_DEVELOP.neutralBaseline,
+            });
             if (decoded) {
               let finalSrc = decoded.dataUrl || '';
               let imageBitmap: ImageBitmap | undefined;
@@ -2926,123 +3351,145 @@ export default function App() {
     [swapAssetSourceInDocs]
   );
 
-  const openOrImportFile = async (file: File, asLayer: boolean) => {
+  const handleRedevelopRaw = useCallback(async () => {
+    if (!targetAsset || !targetImageLayer) return;
+    const refEntry = rawSourceRefMapRef.current.get(targetAsset.id);
+    if (!refEntry) {
+      showToast('当前图层为内置样例或缺少原始 RAW 文件句柄，实时显影参数已直接生效');
+      return;
+    }
+    const desktop = typeof window !== 'undefined' ? window.litecanvasDesktop : undefined;
+    setIsUpgradingRaw(true);
+    try {
+      if (desktop?.isElectron && desktop.decodeRaw && refEntry.filePath) {
+        const decoded = await desktop.decodeRaw(refEntry.filePath, {
+          halfSize: false,
+          autoBright: targetImageLayer.rawDevelop?.neutralBaseline === false,
+        });
+        if (decoded) {
+          let finalSrc = decoded.dataUrl || '';
+          let imageBitmap: ImageBitmap | undefined;
+          if (decoded.rgba && decoded.width > 0 && decoded.height > 0) {
+            const reg = await registerRawRgbaAsBitmap(
+              decoded.rgba,
+              decoded.width,
+              decoded.height
+            );
+            finalSrc = reg.uri;
+            imageBitmap = reg.imageBitmap;
+          }
+          const stage: RawPipelineStage = decoded.rawStage ?? 'full';
+          await swapAssetSourceInDocs(targetAsset.id, {
+            src: finalSrc,
+            imageBitmap,
+            width: decoded.width,
+            height: decoded.height,
+            rawStage: stage,
+            filePath: refEntry.filePath,
+            exif: { ...decoded.exif, width: decoded.width, height: decoded.height },
+          });
+          rawSourceRefMapRef.current.set(targetAsset.id, { ...refEntry, stage });
+          showToast(`已按当前参数重新显影「${targetAsset.name}」`);
+          return;
+        }
+      }
+      if (refEntry.file) {
+        const loaded = await loadLocalImageFile(refEntry.file, {
+          rawHalfSize: false,
+          rawDevelop: targetImageLayer.rawDevelop,
+        });
+        const stage: RawPipelineStage = loaded.rawStage ?? 'full';
+        await swapAssetSourceInDocs(targetAsset.id, {
+          src: loaded.dataUrl,
+          imageBitmap: loaded.imageBitmap,
+          width: loaded.width,
+          height: loaded.height,
+          rawStage: stage,
+          filePath: loaded.filePath,
+          exif: loaded.exif,
+        });
+        rawSourceRefMapRef.current.set(targetAsset.id, { ...refEntry, stage });
+        showToast(`已按当前 16-bit 显影设定重解码「${targetAsset.name}」`);
+      }
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'RAW 重解码失败',
+        'error'
+      );
+    } finally {
+      setIsUpgradingRaw(false);
+    }
+  }, [targetAsset, targetImageLayer, swapAssetSourceInDocs, showToast]);
+
+  const openOrImportFile = async (
+    file: File,
+    asLayer: boolean,
+    batchMeta?: { batchIndex?: number; batchTotal?: number }
+  ): Promise<boolean> => {
     if (file.name.toLowerCase().endsWith('.lcp')) {
       try {
-        const text = await file.text();
-        openLcpContent(text);
+        const buf = await file.arrayBuffer();
+        openLcpBytes(new Uint8Array(buf));
+        return true;
       } catch (err) {
         showToast(
           err instanceof Error ? err.message : '无法打开该 .lcp 项目文件',
           'error'
         );
+        return false;
       }
-      return;
     }
 
     const desktop = typeof window !== 'undefined' ? window.litecanvasDesktop : undefined;
-    if (isRawFileName(file.name)) {
-      try {
-        const fastPreview = await loadFastEmbeddedRawPreview(file);
-        if (fastPreview) {
-          const smallThumb = await createSmallThumbnailDataUrl(fastPreview.dataUrl, 160);
-          const initW = fastPreview.sensorWidth || fastPreview.width;
-          const initH = fastPreview.sensorHeight || fastPreview.height;
-          let createdAssetId = '';
-          if (asLayer) {
-            const { state } = addImageLayerToProject(projectState, {
-              name: fastPreview.name,
-              src: fastPreview.dataUrl,
-              width: initW,
-              height: initH,
-              rawStage: 'embedded-preview',
-              sourceFilePath: fastPreview.filePath,
-              exif: fastPreview.exif,
-            });
-            const keys = Object.keys(state.assets);
-            createdAssetId = keys[keys.length - 1] || '';
-            const layerId = state.layers[state.layers.length - 1]?.id;
-            commitState(state, `导入图层: ${fastPreview.name}`, layerId, 'layer_add');
-            setInspectorTab('layers');
-            setActiveTool('move');
-          } else {
-            const { state, layerId } = createProjectFromImage({
-              name: fastPreview.name,
-              src: fastPreview.dataUrl,
-              width: initW,
-              height: initH,
-              rawStage: 'embedded-preview',
-              sourceFilePath: fastPreview.filePath,
-              exif: fastPreview.exif,
-            });
-            createdAssetId = Object.keys(state.assets)[0] || '';
-            openStateAsNewTab(
-              state,
-              layerId,
-              `打开照片: ${fastPreview.name}`,
-              'open_image',
-              smallThumb || fastPreview.dataUrl
-            );
-          }
-
-          if (createdAssetId) {
-            rawSourceRefMapRef.current.set(createdAssetId, {
-              file,
-              filePath: fastPreview.filePath,
-              stage: 'embedded-preview',
-            });
-            showToast(
-              `已秒开预览「${fastPreview.name}」(${initW}×${initH})，正在后台显影传感器数据…`
-            );
-            void (async () => {
-              try {
-                const decoded = await loadLocalImageFile(file, {
-                  rawHalfSize: desktop?.isElectron ? false : 'auto',
-                });
-                const stage: RawPipelineStage = decoded.rawStage ?? 'full';
-                await swapAssetSourceInDocs(createdAssetId, {
-                  src: decoded.dataUrl,
-                  imageBitmap: decoded.imageBitmap,
-                  width: decoded.width,
-                  height: decoded.height,
-                  rawStage: stage,
-                  filePath: decoded.filePath || fastPreview.filePath,
-                  exif: decoded.exif,
-                });
-                rawSourceRefMapRef.current.set(createdAssetId, {
-                  file,
-                  filePath: decoded.filePath || fastPreview.filePath,
-                  stage,
-                });
-                setRecentFiles(
-                  recordRecentFile({
-                    id: `recent_${decoded.name}`,
-                    name: decoded.name,
-                    width: decoded.width,
-                    height: decoded.height,
-                    format: decoded.exif.fileFormat,
-                    openedAt: Date.now(),
-                    thumbnailSrc: smallThumb,
-                    ...(decoded.filePath ? { filePath: decoded.filePath } : {}),
-                    exif: decoded.exif,
-                  })
-                );
-              } catch {
-                // Keep embedded preview active if background RAW decode fails
-              }
-            })();
-          }
-          return;
-        }
-      } catch {
-        // Fall back to direct decode below
-      }
+    const isRawInput = isRawFileName(file.name);
+    const abortCtrl = isRawInput ? new AbortController() : null;
+    if (isRawInput && abortCtrl) {
+      rawOpenAbortRef.current = abortCtrl;
+      setRawOpenProgress({
+        fileName: file.name,
+        fileSizeBytes: file.size,
+        percent: 4,
+        stageLabel: '正在准备 RAW 显影任务',
+        ...(batchMeta || {}),
+      });
     }
 
     try {
       const loaded = await loadLocalImageFile(file, {
         rawHalfSize: desktop?.isElectron ? false : 'auto',
+        rawDevelop: DEFAULT_RAW_DEVELOP,
+        signal: abortCtrl?.signal,
+        onProgress: isRawInput
+          ? (p) => {
+              setRawOpenProgress((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      percent: clampRawProgressPercent(p.percent, prev.percent),
+                      stageLabel: p.stageLabel,
+                    }
+                  : null
+              );
+            }
+          : undefined,
       });
+
+      if (abortCtrl?.signal.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+
+      if (isRawInput) {
+        setRawOpenProgress((prev) =>
+          prev
+            ? {
+                ...prev,
+                percent: clampRawProgressPercent(96, prev.percent),
+                stageLabel: '正在生成画布项目与缩略图',
+              }
+            : null
+        );
+      }
+
       const smallThumb = await createSmallThumbnailDataUrl(loaded.dataUrl, 160);
       setRecentFiles(
         recordRecentFile({
@@ -3064,6 +3511,7 @@ export default function App() {
             title: loaded.name,
             sourceType: 'recent',
             scannedAt: Date.now(),
+            ...(smallThumb ? { thumbnailSrc: smallThumb } : {}),
             exif: loaded.exif,
           },
         ])
@@ -3105,13 +3553,18 @@ export default function App() {
         );
       }
 
-      const isRaw = Boolean(loaded.exif?.fileFormat?.startsWith('RAW'));
-      if (isRaw && createdAssetId && loaded.rawStage && loaded.rawStage !== 'full') {
+      const isRaw = isRawInput || Boolean(loaded.exif?.fileFormat?.startsWith('RAW'));
+      if (isRaw && createdAssetId) {
         rawSourceRefMapRef.current.set(createdAssetId, {
           file,
           filePath: loaded.filePath,
-          stage: loaded.rawStage,
+          stage: loaded.rawStage ?? 'full',
         });
+      }
+      if (isRawInput) {
+        setRawOpenProgress((prev) =>
+          prev ? { ...prev, percent: 100, stageLabel: '已完成 RAW 显影' } : null
+        );
       }
       if (
         isRaw &&
@@ -3141,215 +3594,266 @@ export default function App() {
       } else {
         showToast(`已加载「${loaded.name}」(${loaded.exif.fileFormat})`);
       }
+      return true;
     } catch (err) {
+      if (
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        (err instanceof Error && err.name === 'AbortError')
+      ) {
+        showToast(`已取消打开「${file.name}」`);
+        return false;
+      }
       showToast(
         err instanceof Error ? err.message : '无法读取该图片或 RAW 文件',
         'error'
       );
+      return false;
+    } finally {
+      if (rawOpenAbortRef.current === abortCtrl) {
+        rawOpenAbortRef.current = null;
+      }
+      if (isRawInput) {
+        setRawOpenProgress(null);
+      }
     }
   };
 
   const openDesktopAuthorizedPath = useCallback(
-    async (fp: string, asLayer: boolean) => {
+    async (
+      fp: string,
+      asLayer: boolean,
+      batchMeta?: { batchIndex?: number; batchTotal?: number }
+    ) => {
       const desktop = typeof window !== 'undefined' ? window.litecanvasDesktop : undefined;
       if (!desktop?.readImageFileFromPath) return false;
       const baseName = fp.split(/[/\\]/).pop() || fp;
+      const isRawPath = isRawFileName(fp);
+      const abortCtrl = isRawPath ? new AbortController() : null;
+      let creepTimer: ReturnType<typeof setInterval> | null = null;
 
-      // Stage A fast embedded JPEG preview for desktop RAWs before full-res native decode completes
-      if (isRawFileName(fp) && desktop.extractRawPreview) {
-        try {
-          const preview = await desktop.extractRawPreview(fp);
-          if (preview && preview.dataUrl && preview.width > 0 && preview.height > 0) {
-            const smallThumb = await createSmallThumbnailDataUrl(preview.dataUrl, 160);
-            const extUpper = (baseName.split('.').pop() || 'RAW').toUpperCase();
-            const previewExif = {
-              fileName: baseName,
-              fileFormat: `RAW (${extUpper})`,
-              width: preview.width,
-              height: preview.height,
-              bitDepth: 14,
-              colorProfile: 'sRGB IEC61966-2.1',
-              rawParams: {
-                rawFormat: extUpper,
-                decodeEngine: 'embedded-preview' as const,
-                rawStage: 'embedded-preview' as const,
-              },
-            };
-            let createdAssetId = '';
-            if (asLayer) {
-              const { state, layerId } = addImageLayerToProject(getActiveDoc().state, {
-                name: baseName,
-                src: preview.dataUrl,
-                width: preview.width,
-                height: preview.height,
-                rawStage: 'embedded-preview',
-                sourceFilePath: fp,
-                exif: previewExif,
-              });
-              const keys = Object.keys(state.assets);
-              createdAssetId = keys[keys.length - 1] || '';
-              commitState(state, `导入图层: ${baseName}`, layerId, 'layer_add');
-              setInspectorTab('layers');
-              setActiveTool('move');
-            } else {
-              const { state, layerId } = createProjectFromImage({
-                name: baseName,
-                src: preview.dataUrl,
-                width: preview.width,
-                height: preview.height,
-                rawStage: 'embedded-preview',
-                sourceFilePath: fp,
-                exif: previewExif,
-              });
-              createdAssetId = Object.keys(state.assets)[0] || '';
-              openStateAsNewTab(
-                state,
-                layerId,
-                `打开照片: ${baseName}`,
-                'open_image',
-                smallThumb || preview.dataUrl
-              );
-            }
-            if (createdAssetId) {
-              rawSourceRefMapRef.current.set(createdAssetId, {
-                filePath: fp,
-                stage: 'embedded-preview',
-              });
-              showToast(`已秒开预览「${baseName}」，后台原生多线程显影中…`);
-              void upgradeAssetToFullResolution(createdAssetId);
-            }
-            return true;
-          }
-        } catch {
-          // Fall through to full readImageFileFromPath below
+      if (isRawPath && abortCtrl) {
+        rawOpenAbortRef.current = abortCtrl;
+        setRawOpenProgress({
+          fileName: baseName,
+          percent: 12,
+          stageLabel: '正在调用桌面端原生多线程 RAW 引擎',
+          ...(batchMeta || {}),
+        });
+        creepTimer = setInterval(() => {
+          setRawOpenProgress((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  percent: advanceSmoothRawProgress(prev.percent, 78),
+                }
+              : null
+          );
+        }, 180);
+      }
+
+      try {
+        if (isRawPath) {
+          setRawOpenProgress((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  percent: clampRawProgressPercent(26, prev.percent),
+                  stageLabel: '正在解包传感器与去马赛克显影',
+                }
+              : null
+          );
+        }
+
+        const loaded = await desktop.readImageFileFromPath(
+          fp,
+          isRawPath ? { autoBright: !DEFAULT_RAW_DEVELOP.neutralBaseline } : undefined
+        );
+        if (creepTimer) {
+          clearInterval(creepTimer);
+          creepTimer = null;
+        }
+        if (abortCtrl?.signal.aborted) {
+          showToast(`已取消打开「${baseName}」`);
+          return false;
+        }
+        if (!loaded) return false;
+
+        if (isRawPath) {
+          setRawOpenProgress((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  percent: clampRawProgressPercent(84, prev.percent),
+                  stageLabel: `正在生成 GPU 位图缓冲 (${loaded.width || ''}×${loaded.height || ''})`,
+                }
+              : null
+          );
+        }
+
+        let finalSrc = loaded.dataUrl || '';
+        let registeredThumb = '';
+        if (loaded.rgba && loaded.width > 0 && loaded.height > 0) {
+          const reg = await registerRawRgbaAsBitmap(
+            loaded.rgba,
+            loaded.width,
+            loaded.height
+          );
+          finalSrc = reg.uri;
+          registeredThumb = reg.thumbnailDataUrl;
+        }
+        if (abortCtrl?.signal.aborted) {
+          showToast(`已取消打开「${baseName}」`);
+          return false;
+        }
+
+        let finalW = loaded.width;
+        let finalH = loaded.height;
+        if (finalW <= 0 || finalH <= 0) {
+          const dims = await resolveDataUrlDimensions(finalSrc);
+          finalW = dims.width;
+          finalH = dims.height;
+        }
+        const finalExif = {
+          ...loaded.exif,
+          width: finalW,
+          height: finalH,
+        };
+
+        if (isRawPath) {
+          setRawOpenProgress((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  percent: clampRawProgressPercent(95, prev.percent),
+                  stageLabel: '正在生成画布项目与缩略图',
+                }
+              : null
+          );
+        }
+
+        const smallThumb =
+          registeredThumb || (await createSmallThumbnailDataUrl(finalSrc, 160));
+
+        setRecentFiles(
+          recordRecentFile({
+            id: `recent_${loaded.name}`,
+            name: loaded.name,
+            width: finalW,
+            height: finalH,
+            format: finalExif.fileFormat,
+            openedAt: Date.now(),
+            thumbnailSrc: smallThumb,
+            filePath: fp,
+            exif: finalExif,
+          })
+        );
+        setPhotoCatalog(
+          upsertPhotoCatalogEntries([
+            {
+              id: `opened_${loaded.name}_${finalExif.fileSizeBytes || finalW}`,
+              title: loaded.name,
+              sourceType: 'recent',
+              scannedAt: Date.now(),
+              ...(smallThumb ? { thumbnailSrc: smallThumb } : {}),
+              exif: finalExif,
+            },
+          ])
+        );
+        let createdAssetId = '';
+        if (asLayer) {
+          const { state, layerId } = addImageLayerToProject(getActiveDoc().state, {
+            name: loaded.name,
+            src: finalSrc,
+            width: finalW,
+            height: finalH,
+            rawStage: loaded.rawStage,
+            sourceFilePath: fp,
+            exif: finalExif,
+          });
+          const keys = Object.keys(state.assets);
+          createdAssetId = keys[keys.length - 1] || '';
+          commitState(state, `导入图层: ${loaded.name}`, layerId, 'layer_add');
+          setInspectorTab('layers');
+          setActiveTool('move');
+        } else {
+          const { state, layerId } = createProjectFromImage({
+            name: loaded.name,
+            src: finalSrc,
+            width: finalW,
+            height: finalH,
+            rawStage: loaded.rawStage,
+            sourceFilePath: fp,
+            exif: finalExif,
+          });
+          createdAssetId = Object.keys(state.assets)[0] || '';
+          openStateAsNewTab(
+            state,
+            layerId,
+            `打开照片: ${loaded.name}`,
+            'open_image',
+            smallThumb || finalSrc
+          );
+        }
+        const isRaw = isRawPath || Boolean(finalExif?.fileFormat?.startsWith('RAW'));
+        if (isRaw && createdAssetId) {
+          rawSourceRefMapRef.current.set(createdAssetId, {
+            filePath: fp,
+            stage: loaded.rawStage ?? 'full',
+          });
+        }
+        if (
+          isRaw &&
+          (loaded.decodeEngine === 'libraw-native' ||
+            loaded.decodeEngine === 'dcraw-emu' ||
+            loaded.decodeEngine === 'libraw' ||
+            loaded.decodeEngine === 'dcraw')
+        ) {
+          const engineLabel =
+            loaded.decodeEngine === 'libraw-native'
+              ? 'LibRaw 原生多线程 C++ 引擎'
+              : loaded.decodeEngine === 'dcraw-emu'
+                ? 'dcraw_emu 多线程传感器引擎'
+                : loaded.decodeEngine === 'libraw'
+                  ? 'LibRaw 0.22.1 传感器引擎'
+                  : 'dcraw 备用引擎';
+          showToast(
+            loaded.warning
+              ? `已通过 ${engineLabel}显影「${loaded.name}」(${finalW}×${finalH})：${loaded.warning}`
+              : `已通过 ${engineLabel}全分辨率显影「${loaded.name}」(${finalW}×${finalH})`
+          );
+        } else if (isRaw) {
+          showToast(
+            `已加载「${loaded.name}」内嵌预览 (${finalW}×${finalH})${loaded.warning ? `（${loaded.warning}）` : ''}`
+          );
+        } else {
+          showToast(`已加载「${loaded.name}」(${finalExif.fileFormat})`);
+        }
+        return true;
+      } finally {
+        if (creepTimer) {
+          clearInterval(creepTimer);
+        }
+        if (rawOpenAbortRef.current === abortCtrl) {
+          rawOpenAbortRef.current = null;
+        }
+        if (isRawPath) {
+          setRawOpenProgress(null);
         }
       }
-
-      const loaded = await desktop.readImageFileFromPath(fp);
-      if (!loaded) return false;
-      let finalSrc = loaded.dataUrl || '';
-      let registeredThumb = '';
-      if (loaded.rgba && loaded.width > 0 && loaded.height > 0) {
-        const reg = await registerRawRgbaAsBitmap(
-          loaded.rgba,
-          loaded.width,
-          loaded.height
-        );
-        finalSrc = reg.uri;
-        registeredThumb = reg.thumbnailDataUrl;
-      }
-      let finalW = loaded.width;
-      let finalH = loaded.height;
-      if (finalW <= 0 || finalH <= 0) {
-        const dims = await resolveDataUrlDimensions(finalSrc);
-        finalW = dims.width;
-        finalH = dims.height;
-      }
-      const finalExif = {
-        ...loaded.exif,
-        width: finalW,
-        height: finalH,
-      };
-      const smallThumb =
-        registeredThumb || (await createSmallThumbnailDataUrl(finalSrc, 160));
-
-      setRecentFiles(
-        recordRecentFile({
-          id: `recent_${loaded.name}`,
-          name: loaded.name,
-          width: finalW,
-          height: finalH,
-          format: finalExif.fileFormat,
-          openedAt: Date.now(),
-          thumbnailSrc: smallThumb,
-          filePath: fp,
-          exif: finalExif,
-        })
-      );
-      setPhotoCatalog(
-        upsertPhotoCatalogEntries([
-          {
-            id: `opened_${loaded.name}_${finalExif.fileSizeBytes || finalW}`,
-            title: loaded.name,
-            sourceType: 'recent',
-            scannedAt: Date.now(),
-            exif: finalExif,
-          },
-        ])
-      );
-      let createdAssetId = '';
-      if (asLayer) {
-        const { state, layerId } = addImageLayerToProject(getActiveDoc().state, {
-          name: loaded.name,
-          src: finalSrc,
-          width: finalW,
-          height: finalH,
-          rawStage: loaded.rawStage,
-          sourceFilePath: fp,
-          exif: finalExif,
-        });
-        const keys = Object.keys(state.assets);
-        createdAssetId = keys[keys.length - 1] || '';
-        commitState(state, `导入图层: ${loaded.name}`, layerId, 'layer_add');
-        setInspectorTab('layers');
-        setActiveTool('move');
-      } else {
-        const { state, layerId } = createProjectFromImage({
-          name: loaded.name,
-          src: finalSrc,
-          width: finalW,
-          height: finalH,
-          rawStage: loaded.rawStage,
-          sourceFilePath: fp,
-          exif: finalExif,
-        });
-        createdAssetId = Object.keys(state.assets)[0] || '';
-        openStateAsNewTab(
-          state,
-          layerId,
-          `打开照片: ${loaded.name}`,
-          'open_image',
-          smallThumb || finalSrc
-        );
-      }
-      const isRaw = Boolean(finalExif?.fileFormat?.startsWith('RAW'));
-      if (isRaw && createdAssetId && loaded.rawStage && loaded.rawStage !== 'full') {
-        rawSourceRefMapRef.current.set(createdAssetId, {
-          filePath: fp,
-          stage: loaded.rawStage,
-        });
-      }
-      if (
-        isRaw &&
-        (loaded.decodeEngine === 'libraw-native' ||
-          loaded.decodeEngine === 'dcraw-emu' ||
-          loaded.decodeEngine === 'libraw' ||
-          loaded.decodeEngine === 'dcraw')
-      ) {
-        const engineLabel =
-          loaded.decodeEngine === 'libraw-native'
-            ? 'LibRaw 原生多线程 C++ 引擎'
-            : loaded.decodeEngine === 'dcraw-emu'
-              ? 'dcraw_emu 多线程传感器引擎'
-              : loaded.decodeEngine === 'libraw'
-                ? 'LibRaw 0.22.1 传感器引擎'
-                : 'dcraw 备用引擎';
-        showToast(
-          loaded.warning
-            ? `已通过 ${engineLabel}显影「${loaded.name}」(${finalW}×${finalH})：${loaded.warning}`
-            : `已通过 ${engineLabel}全分辨率显影「${loaded.name}」(${finalW}×${finalH})`
-        );
-      } else if (isRaw) {
-        showToast(
-          `已加载「${loaded.name}」内嵌预览 (${finalW}×${finalH})${loaded.warning ? `（${loaded.warning}）` : ''}`
-        );
-      } else {
-        showToast(`已加载「${loaded.name}」(${finalExif.fileFormat})`);
-      }
-      return true;
     },
-    [commitState, getActiveDoc, openStateAsNewTab, showToast, swapAssetSourceInDocs, upgradeAssetToFullResolution]
+    [commitState, getActiveDoc, openStateAsNewTab, showToast]
   );
+
+  useEffect(() => {
+    const desktop =
+      typeof window !== 'undefined' ? window.litecanvasDesktop : undefined;
+    if (!desktop?.onOpenMediaFile) return;
+    return desktop.onOpenMediaFile((payload) => {
+      if (payload?.filePath) {
+        void openDesktopAuthorizedPath(payload.filePath, false);
+      }
+    });
+  }, [openDesktopAuthorizedPath]);
 
   const handleOpenRecent = async (entry: RecentFileEntry) => {
     setModal(null);
@@ -3383,9 +3887,13 @@ export default function App() {
           filterMode: 'all',
         });
         if (!filePaths || filePaths.length === 0) return;
-        for (const fp of filePaths) {
-          if (fp.toLowerCase().endsWith('.lcp')) continue;
-          await openDesktopAuthorizedPath(fp, asLayer);
+        const validPaths = filePaths.filter((fp) => !fp.toLowerCase().endsWith('.lcp'));
+        for (let i = 0; i < validPaths.length; i++) {
+          const opened = await openDesktopAuthorizedPath(validPaths[i], asLayer, {
+            batchIndex: i + 1,
+            batchTotal: validPaths.length,
+          });
+          if (!opened) break;
         }
         return;
       } catch (err) {
@@ -3408,8 +3916,12 @@ export default function App() {
     const files = Array.from(e.target.files ?? []);
     e.target.value = '';
     if (files.length === 0) return;
-    for (const file of files) {
-      await openOrImportFile(file, asLayer);
+    for (let i = 0; i < files.length; i++) {
+      const opened = await openOrImportFile(files[i], asLayer, {
+        batchIndex: i + 1,
+        batchTotal: files.length,
+      });
+      if (!opened) break;
     }
   };
 
@@ -3752,6 +4264,8 @@ export default function App() {
                 opts.maxLongEdgePx
               )
             : undefined;
+          const itemAbort = new AbortController();
+          exportAbortControllerRef.current = itemAbort;
           const blob = await exportProjectToBlob(exportState, cache, allPresets, {
             format: opts.format,
             quality: opts.quality,
@@ -3764,6 +4278,7 @@ export default function App() {
             preserveExif: opts.preserveExif,
             stripGps: opts.stripGps,
             colorSpace: opts.colorSpace,
+            signal: itemAbort.signal,
           });
 
           const outName = formatBatchExportFilename(opts.filenameTemplate, {
@@ -3783,6 +4298,12 @@ export default function App() {
             exportedCount++;
           }
         } catch (err) {
+          if ((err as Error)?.name === 'AbortError' || batchCancelRef.current) {
+            setBatchExportProgress((prev) =>
+              prev ? { ...prev, cancelled: true } : prev
+            );
+            break;
+          }
           failedItems.push({
             id: doc.id,
             title: doc.state.project.name,
@@ -3819,11 +4340,20 @@ export default function App() {
         );
       }
     } finally {
+      exportAbortControllerRef.current = null;
       setIsExporting(false);
     }
   };
 
   const handleExport = async (opts: ExportModalOptions) => {
+    const inferredSizeMode =
+      opts.targetWidth && opts.targetHeight && !opts.maxLongEdgePx
+        ? 'custom'
+        : opts.maxLongEdgePx
+          ? 'long-edge'
+          : opts.scale === 2
+            ? '2x'
+            : 'original';
     saveLastExportSettings({
       format: opts.format,
       quality: opts.quality,
@@ -3835,9 +4365,13 @@ export default function App() {
       preserveExif: opts.preserveExif,
       stripGps: Boolean(opts.stripGps),
       resizeMode: opts.maxLongEdgePx || opts.targetWidth ? 'dimensions' : 'scale',
+      sizeMode: inferredSizeMode,
       maxLongEdgePx: opts.maxLongEdgePx,
+      customWidth: opts.targetWidth,
+      customHeight: opts.targetHeight,
       filenameTemplate: opts.filenameTemplate,
     });
+    setActiveColorSpace(opts.colorSpace);
 
     const ext = getExtensionForFormat(opts.format);
     if (opts.mode === 'batch') {
@@ -3845,6 +4379,10 @@ export default function App() {
       return;
     }
 
+    const cleanStem = sanitizeExportFilenameStem(opts.filename, 'LiteCanvas_导出');
+    exportAbortControllerRef.current?.abort();
+    const controller = new AbortController();
+    exportAbortControllerRef.current = controller;
     setIsExporting(true);
     try {
       const doc = getActiveDoc();
@@ -3862,10 +4400,15 @@ export default function App() {
         stripGps: opts.stripGps,
         exifSourceLayerId: opts.exifSourceLayerId,
         colorSpace: opts.colorSpace,
+        signal: controller.signal,
       });
+      if (controller.signal.aborted) {
+        showToast('已取消图片导出');
+        return;
+      }
       const written = await writeBlobToOutput(
         blob,
-        `${opts.filename}.${ext}`,
+        `${cleanStem}.${ext}`,
         opts.directoryHandle,
         false
       );
@@ -3874,14 +4417,21 @@ export default function App() {
       }
       setModal(null);
       showToast(
-        `已成功导出 ${opts.filename}.${ext} (${opts.dpi} DPI · ${opts.colorSpace})`
+        `已成功导出 ${cleanStem}.${ext} (${opts.dpi} DPI · ${opts.colorSpace})`
       );
     } catch (err) {
+      if ((err as Error)?.name === 'AbortError' || controller.signal.aborted) {
+        showToast('已取消图片导出');
+        return;
+      }
       showToast(
         err instanceof Error ? err.message : '图片导出失败，请重试',
         'error'
       );
     } finally {
+      if (exportAbortControllerRef.current === controller) {
+        exportAbortControllerRef.current = null;
+      }
       setIsExporting(false);
     }
   };
@@ -3890,10 +4440,9 @@ export default function App() {
     const doc = getActiveDoc();
     if (!doc || doc.state.layers.length === 0) return;
     const settings = loadLastExportSettings() ?? DEFAULT_EXPORT_SETTINGS;
+    setActiveColorSpace(settings.colorSpace);
     const ext = getExtensionForFormat(settings.format);
-    const safeName =
-      (doc.state.project.name || 'LiteCanvas_Export').replace(/[\\/:*?"<>|]/g, '_') ||
-      'LiteCanvas_Export';
+    const safeName = sanitizeExportFilenameStem(doc.state.project.name, 'LiteCanvas_Export');
 
     setIsExporting(true);
     try {
@@ -3910,8 +4459,8 @@ export default function App() {
         format: settings.format,
         quality: settings.quality,
         scale: scaled ? 1 : settings.scale,
-        targetWidth: scaled?.width,
-        targetHeight: scaled?.height,
+        targetWidth: scaled?.width ?? settings.customWidth,
+        targetHeight: scaled?.height ?? settings.customHeight,
         dpi: settings.dpi,
         bitDepth: settings.bitDepth,
         embedIcc: settings.embedIcc,
@@ -4078,7 +4627,9 @@ export default function App() {
             ...d,
             state: updated.state,
             selectedLayerId: updated.layerId,
-            thumbnailSrc: payload.resultAsset.src,
+            thumbnailSrc:
+              getRegisteredRawThumbnail(payload.resultAsset.src) ||
+              payload.resultAsset.src,
             isDirty: true,
             historyRevision: (d.historyRevision ?? 0) + 1,
           }));
@@ -4107,7 +4658,8 @@ export default function App() {
         created.layerId,
         `堆栈合成: ${payload.title}`,
         'stack_create',
-        payload.resultAsset.src
+        getRegisteredRawThumbnail(payload.resultAsset.src) ||
+          payload.resultAsset.src
       );
       setSelectedFilmstripIds([]);
       setInspectorTab('layers');
@@ -4122,22 +4674,86 @@ export default function App() {
     ]
   );
 
+  const handleToggleZenMode = useCallback(() => {
+    if (isZenMode) {
+      const prev = preZenLayoutRef.current ?? {
+        showToolbar: true,
+        showInspector: true,
+        showFilmstrip: true,
+      };
+      setShowToolbar(prev.showToolbar);
+      setShowInspector(prev.showInspector);
+      setShowFilmstrip(prev.showFilmstrip);
+    } else {
+      preZenLayoutRef.current = { showToolbar, showInspector, showFilmstrip };
+      setShowToolbar(false);
+      setShowInspector(false);
+      setShowFilmstrip(false);
+    }
+  }, [isZenMode, showToolbar, showInspector, showFilmstrip]);
+
+  const handleResetLayout = useCallback(() => {
+    setShowToolbar(true);
+    setShowInspector(true);
+    setShowFilmstrip(true);
+    setInspectorWidth(324);
+    preZenLayoutRef.current = null;
+    setTimeout(() => {
+      const doc = getActiveDoc();
+      fitCanvasToViewport(doc.state.project.width, doc.state.project.height, doc.id);
+    }, 30);
+  }, [fitCanvasToViewport, getActiveDoc]);
+
+  const handleToggleFullscreen = useCallback(() => {
+    const desktop = typeof window !== 'undefined' ? window.litecanvasDesktop : undefined;
+    if (desktop?.isElectron && desktop.toggleFullscreen) {
+      void desktop.toggleFullscreen();
+      return;
+    }
+    if (typeof document !== 'undefined') {
+      if (document.fullscreenElement) {
+        void document.exitFullscreen().catch(() => {});
+      } else {
+        void document.documentElement.requestFullscreen?.().catch(() => {});
+      }
+    }
+  }, []);
+
   // Global keyboard shortcuts (isolated while any modal or overlay studio is open)
   useEffect(() => {
     const isAnyOverlayOpen = Boolean(
       modal ||
         pendingRecovery ||
         pendingCloseConfirm ||
+        pendingNonPortableLcpSave ||
         stackStudioState.isOpen ||
-        compareWorkspaceState.isOpen
+        compareWorkspaceState.isOpen ||
+        rawOpenProgress
     );
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (isAnyOverlayOpen) {
         if (e.key === 'Escape') {
-          if (pendingCloseConfirm) {
+          if (pendingRecovery) {
+            // Mandatory crash-recovery choice cannot be dismissed by Escape
+            return;
+          }
+          if (pendingNonPortableLcpSave) {
+            setPendingNonPortableLcpSave(null);
+          } else if (pendingCloseConfirm) {
             setPendingCloseConfirm(null);
-          } else if (modal) {
+          } else if (modal === 'export' || modal === 'batch-export') {
+            if (isExporting) return;
+            setBatchExportIds(undefined);
+            setBatchExportProgress(null);
+            setModal(null);
+          } else if (
+            modal &&
+            modal !== 'stats' &&
+            modal !== 'library-browser' &&
+            modal !== 'contact-sheet' &&
+            modal !== 'layout-studio'
+          ) {
             setModal(null);
           }
         }
@@ -4152,15 +4768,24 @@ export default function App() {
         target.type === 'number' &&
         mod &&
         (lowerKey === 'z' || lowerKey === 'y');
-      const isTextInput =
-        !isNumberInputUndoRedo &&
-        ((target instanceof HTMLInputElement &&
-          !['range', 'checkbox', 'radio', 'color', 'button', 'submit'].includes(
-            target.type
-          )) ||
-          target instanceof HTMLTextAreaElement);
 
-      if (isTextInput) return;
+      if (
+        !isNumberInputUndoRedo &&
+        shouldIgnoreGlobalShortcut({
+          target: target
+            ? {
+                tagName: target.tagName,
+                type: target instanceof HTMLInputElement ? target.type : undefined,
+                isContentEditable: target.isContentEditable,
+              }
+            : null,
+          mod,
+          alt: e.altKey,
+          key: e.key,
+        })
+      ) {
+        return;
+      }
 
       if (e.code === 'Backquote' && !mod && !e.altKey) {
         e.preventDefault();
@@ -4170,33 +4795,40 @@ export default function App() {
         return;
       }
 
-      if (e.altKey && e.key === 'ArrowLeft') {
+      if (e.key === 'F11') {
+        e.preventDefault();
+        handleToggleFullscreen();
+      } else if ((e.key === 'F1' || (e.key === '?' && !mod && !e.altKey))) {
+        e.preventDefault();
+        setModal((prev) => (prev === 'help' ? null : 'help'));
+      } else if (e.altKey && e.key === 'ArrowLeft') {
         e.preventDefault();
         handlePrevPhoto();
       } else if (e.altKey && e.key === 'ArrowRight') {
         e.preventDefault();
         handleNextPhoto();
-      } else if (mod && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+      } else if (mod && lowerKey === 'z' && !e.shiftKey) {
         e.preventDefault();
         handleUndo();
-      } else if (
-        (mod && e.key.toLowerCase() === 'y') ||
-        (mod && e.shiftKey && e.key.toLowerCase() === 'z')
-      ) {
+      } else if ((mod && lowerKey === 'y') || (mod && e.shiftKey && lowerKey === 'z')) {
         e.preventDefault();
         handleRedo();
-      } else if (target instanceof HTMLSelectElement) {
-        return;
-      } else if (mod && e.key.toLowerCase() === 's') {
+      } else if (mod && lowerKey === 'n' && !e.shiftKey) {
         e.preventDefault();
-        handleSaveLcpProject();
-      } else if (mod && e.key.toLowerCase() === 'o') {
+        setModal('new');
+      } else if (mod && e.shiftKey && lowerKey === 's') {
+        e.preventDefault();
+        void handleSaveWorkspaceLcp();
+      } else if (mod && lowerKey === 's') {
+        e.preventDefault();
+        void handleSaveLcpProject();
+      } else if (mod && lowerKey === 'o') {
         e.preventDefault();
         setModal('open');
-      } else if (mod && e.shiftKey && e.key.toLowerCase() === 'e') {
+      } else if (mod && e.shiftKey && lowerKey === 'e') {
         e.preventDefault();
         void handleQuickReExport();
-      } else if (mod && e.key.toLowerCase() === 'e') {
+      } else if (mod && lowerKey === 'e') {
         e.preventDefault();
         setModal('export');
       } else if (mod && e.key === '0') {
@@ -4205,6 +4837,12 @@ export default function App() {
       } else if (mod && e.key === '1') {
         e.preventDefault();
         handleZoomAction('100');
+      } else if (mod && e.key === '2') {
+        e.preventDefault();
+        handleZoomAction('200');
+      } else if (mod && e.key === '3') {
+        e.preventDefault();
+        handleZoomAction('400');
       } else if (mod && (e.key === '=' || e.key === '+')) {
         e.preventDefault();
         handleZoomAction('in');
@@ -4227,39 +4865,45 @@ export default function App() {
           setCompareMode((m) => (m === 'off' ? 'toggle' : 'off'));
         }
       } else if (e.key === 'Escape') {
-        if (activeTool === 'geometry' || activeTool === 'crop') {
+        if (target && (target instanceof HTMLInputElement || target instanceof HTMLSelectElement || target instanceof HTMLTextAreaElement)) {
+          target.blur();
+        } else if (activeTool !== 'move') {
           handleSelectTool('move');
         }
       } else if (!mod && !e.altKey) {
-        const lower = e.key.toLowerCase();
-        if (lower === 'c' && e.shiftKey) {
+        if (lowerKey === 'c' && e.shiftKey) {
           e.preventDefault();
           handleOpenCompareMode(selectedFilmstripIds);
-        } else if (lower === 'g' && e.shiftKey) {
+        } else if (lowerKey === 'g' && e.shiftKey) {
           e.preventDefault();
           setModal((prev) => (prev === 'contact-sheet' ? null : 'contact-sheet'));
-        } else if (lower === 'l' && e.shiftKey) {
+        } else if (lowerKey === 'l' && e.shiftKey) {
           e.preventDefault();
           setModal((prev) => (prev === 'layout-studio' ? null : 'layout-studio'));
-        } else if (lower === 'i' && e.shiftKey) {
+        } else if (lowerKey === 'i' && e.shiftKey) {
           e.preventDefault();
           setModal((prev) => (prev === 'stats' ? null : 'stats'));
-        } else if (lower === 'v') handleSelectTool('move');
-        else if (lower === 'c') handleSelectTool('crop');
-        else if (lower === 'w') handleSelectTool('wb');
-        else if (lower === 'i') handleSelectTool('picker');
-        else if (lower === 'k') handleSelectTool('heal');
-        else if (lower === 's') handleSelectTool('clone');
-        else if (lower === 'b' && e.shiftKey) handleSelectTool('blur-brush');
-        else if (lower === 'r' && e.shiftKey) handleSelectTool('sharpen-brush');
-        else if (lower === 'r') handleSelectTool('geometry');
-        else if (lower === 'g') handleSelectTool('linear-mask');
-        else if (lower === 'j') handleSelectTool('radial-mask');
-        else if (lower === 'b') handleSelectTool('brush');
-        else if (lower === 'e') handleSelectTool('eraser');
-        else if (lower === 't') handleSelectTool('text');
-        else if (lower === 'u') handleSelectTool('shape');
-        else if (lower === 'h') handleSelectTool('hand');
+        } else if (lowerKey === 'd' && e.shiftKey) {
+          e.preventDefault();
+          setModal((prev) =>
+            prev === 'library-browser' ? null : 'library-browser'
+          );
+        } else if (lowerKey === 'v') handleSelectTool('move');
+        else if (lowerKey === 'c') handleSelectTool('crop');
+        else if (lowerKey === 'w') handleSelectTool('wb');
+        else if (lowerKey === 'i') handleSelectTool('picker');
+        else if (lowerKey === 'k') handleSelectTool('heal');
+        else if (lowerKey === 's') handleSelectTool('clone');
+        else if (lowerKey === 'b' && e.shiftKey) handleSelectTool('blur-brush');
+        else if (lowerKey === 'r' && e.shiftKey) handleSelectTool('sharpen-brush');
+        else if (lowerKey === 'r') handleSelectTool('geometry');
+        else if (lowerKey === 'g') handleSelectTool('linear-mask');
+        else if (lowerKey === 'j') handleSelectTool('radial-mask');
+        else if (lowerKey === 'b') handleSelectTool('brush');
+        else if (lowerKey === 'e') handleSelectTool('eraser');
+        else if (lowerKey === 't') handleSelectTool('text');
+        else if (lowerKey === 'u') handleSelectTool('shape');
+        else if (lowerKey === 'h') handleSelectTool('hand');
       }
     };
 
@@ -4283,8 +4927,11 @@ export default function App() {
   }, [
     activeTool,
     modal,
+    isExporting,
+    rawOpenProgress,
     pendingRecovery,
     pendingCloseConfirm,
+    pendingNonPortableLcpSave,
     stackStudioState.isOpen,
     compareWorkspaceState.isOpen,
     handlePrevPhoto,
@@ -4292,11 +4939,13 @@ export default function App() {
     handleUndo,
     handleRedo,
     handleSaveLcpProject,
+    handleSaveWorkspaceLcp,
     handleQuickReExport,
     handleZoomAction,
     handleDeleteSelectedLayer,
     handleSelectTool,
     handleOpenCompareMode,
+    handleToggleFullscreen,
     selectedFilmstripIds,
     selectedLayerId,
   ]);
@@ -4419,6 +5068,36 @@ export default function App() {
     [docs]
   );
 
+  const mergedLibraryEntries: PhotoCatalogEntry[] = useMemo(() => {
+    const byId = new Map<string, PhotoCatalogEntry>();
+    for (const d of docs) {
+      const img = d.state.layers.find((l): l is ImageLayer => l.type === 'image');
+      const asset = img ? d.state.assets[img.assetId] : undefined;
+      if (!asset?.exif) continue;
+      const thumb =
+        d.thumbnailSrc ||
+        (isRawBitmapUri(asset.src) ? getRegisteredRawThumbnail(asset.src) : asset.src);
+      byId.set(d.id, {
+        id: d.id,
+        title: d.state.project.name,
+        sourceType: 'workspace',
+        scannedAt: d.state.project.updatedAt || Date.now(),
+        folderPath: '当前工作区',
+        exif: asset.exif,
+        rating: img?.rating ?? 0,
+        cullFlag: d.state.project.cullFlag ?? 'unflagged',
+        colorLabel: d.state.project.colorLabel ?? 'none',
+        ...(thumb ? { thumbnailSrc: thumb } : {}),
+      });
+    }
+    const seenNames = new Set(Array.from(byId.values()).map((e) => e.title));
+    for (const cat of photoCatalog) {
+      if (byId.has(cat.id) || seenNames.has(cat.title)) continue;
+      byId.set(cat.id, cat);
+    }
+    return Array.from(byId.values());
+  }, [docs, photoCatalog]);
+
   return (
     <div className="h-screen w-screen flex flex-col bg-[#111215] text-[#F1F3F5] overflow-hidden">
       {/* Hidden local file inputs (supports multiple files) */}
@@ -4455,8 +5134,14 @@ export default function App() {
         showHighlightWarning={showHighlightWarning}
         showShadowWarning={showShadowWarning}
         showFilmstrip={showFilmstrip}
+        showToolbar={showToolbar}
+        showInspector={showInspector}
+        isZenMode={isZenMode}
         canSwitchPhotos={docs.length > 1}
+        hasMultipleDocs={docs.length > 1}
+        rejectedCount={rejectedDocIds.length}
         hasSelectedLayer={Boolean(selectedLayerId)}
+        hasAnyLayers={projectState.layers.length > 0}
         canAdjustImage={Boolean(targetImageLayer)}
         hasCopiedParams={Boolean(copiedParams)}
         recentFiles={recentFiles}
@@ -4467,10 +5152,14 @@ export default function App() {
         onOpenModal={() => setModal('open')}
         onOpenLcpFile={() => openLcpInputRef.current?.click()}
         onOpenRecent={handleOpenRecent}
+        onClearRecent={() => setRecentFiles(clearRecentFiles())}
         onImportImageLayer={() => setModal('import-layer')}
         onOpenStackStudio={handleOpenStackStudioFromMenu}
         onSaveProject={handleSaveLcpProject}
         onSaveWorkspace={handleSaveWorkspaceLcp}
+        onCloseCurrentTab={() => handleRequestCloseDocTab(activeDoc.id)}
+        onCloseOtherTabs={handleCloseOtherTabs}
+        onCloseRejectedTabs={handleCloseRejectedTabsFromMenu}
         onOpenExport={() => setModal('export')}
         onQuickReExport={handleQuickReExport}
         canQuickReExport={projectState.layers.length > 0}
@@ -4478,6 +5167,7 @@ export default function App() {
         onCopyParams={handleCopyParams}
         onPasteParams={handlePasteParams}
         onResetPhoto={handleResetAllAdjustments}
+        onSelectTool={handleSelectTool}
         onRotate90={handleRotate90}
         onFlip={handleFlip}
         onOpenResize={() => setModal('resize')}
@@ -4502,12 +5192,18 @@ export default function App() {
         onToggleHighlightWarning={() => setShowHighlightWarning((v) => !v)}
         onToggleShadowWarning={() => setShowShadowWarning((v) => !v)}
         onToggleFilmstrip={() => setShowFilmstrip((v) => !v)}
+        onToggleToolbar={() => setShowToolbar((v) => !v)}
+        onToggleInspector={() => setShowInspector((v) => !v)}
+        onToggleZenMode={handleToggleZenMode}
+        onResetLayout={handleResetLayout}
+        onToggleFullscreen={handleToggleFullscreen}
         onPrevPhoto={handlePrevPhoto}
         onNextPhoto={handleNextPhoto}
         onOpenCompareMode={() => handleOpenCompareMode(selectedFilmstripIds)}
         onOpenContactSheet={() => setModal('contact-sheet')}
         onOpenLayoutStudio={() => setModal('layout-studio')}
         onOpenPhotoStats={() => setModal('stats')}
+        onOpenLibraryBrowser={() => setModal('library-browser')}
         onOpenHelp={() => setModal('help')}
       />
 
@@ -4521,14 +5217,16 @@ export default function App() {
         onOpenNewPhoto={() => setModal('open')}
       />
 
-      <div className="flex-1 flex min-h-0 overflow-hidden">
-        <Toolbar
-          activeTool={activeTool}
-          onSelectTool={handleSelectTool}
-          onImportLayer={() => setModal('import-layer')}
-          onRotate90CW={() => handleRotate90(true)}
-          onFlipH={() => handleFlip('horizontal')}
-        />
+      <div className="relative flex-1 flex min-h-0 overflow-hidden">
+        {showToolbar && (
+          <Toolbar
+            activeTool={activeTool}
+            onSelectTool={handleSelectTool}
+            onImportLayer={() => setModal('import-layer')}
+            onRotate90CW={() => handleRotate90(true)}
+            onFlipH={() => handleFlip('horizontal')}
+          />
+        )}
 
         <CanvasViewport
           viewportRef={viewportRef}
@@ -4660,15 +5358,18 @@ export default function App() {
           onSaveProject={handleSaveLcpProject}
         />
 
-        <InspectorPanel
-          activeTab={inspectorTab}
-          onChangeTab={(nextTab) => {
-            setInspectorTab(nextTab);
-            if (activeTool === 'geometry') setActiveTool('move');
-            if (nextTab !== 'film') setActiveFilmHandleMode(null);
-          }}
+        {showInspector ? (
+          <InspectorPanel
+            width={inspectorWidth}
+            onResizeWidth={setInspectorWidth}
+            onCollapse={() => setShowInspector(false)}
+            activeTab={inspectorTab}
+            onChangeTab={(nextTab) => {
+              setInspectorTab(nextTab);
+              if (activeTool === 'geometry') setActiveTool('move');
+              if (nextTab !== 'film') setActiveFilmHandleMode(null);
+            }}
           activeTool={activeTool}
-          histogram={histogram}
           showHighlightWarning={showHighlightWarning}
           showShadowWarning={showShadowWarning}
           onToggleHighlightWarning={() => setShowHighlightWarning((v) => !v)}
@@ -4823,8 +5524,32 @@ export default function App() {
               });
             }
           }}
+          onUpdateRawDevelop={handleUpdateRawDevelop}
+          onRedevelopRaw={handleRedevelopRaw}
           onOpenPhotoStats={() => setModal('stats')}
         />
+        ) : (
+          <div className="absolute top-3 right-3 z-20 flex items-center gap-1.5">
+            {isZenMode && (
+              <button
+                type="button"
+                onClick={handleToggleZenMode}
+                className="px-2.5 py-1.5 rounded-lg bg-[#1A1D24]/90 border border-white/15 text-[11px] font-medium text-[#E5E7EB] hover:text-white hover:bg-[#252A34] shadow-lg backdrop-blur-sm transition-colors"
+                title="退出专注预览并恢复上次面板布局"
+              >
+                退出专注模式
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowInspector(true)}
+              className="px-2.5 py-1.5 rounded-lg bg-[#1A1D24]/90 border border-white/15 text-[11px] font-medium text-[#CBD5E1] hover:text-white hover:bg-[#252A34] shadow-lg backdrop-blur-sm transition-colors"
+              title="展开右侧参数检查器"
+            >
+              展开面板
+            </button>
+          </div>
+        )}
       </div>
 
       {showFilmstrip && (
@@ -4855,6 +5580,7 @@ export default function App() {
           onOpenContactSheet={() => setModal('contact-sheet')}
           onOpenLayoutStudio={() => setModal('layout-studio')}
           onOpenPhotoStats={() => setModal('stats')}
+          onOpenLibraryBrowser={() => setModal('library-browser')}
         />
       )}
 
@@ -4862,6 +5588,7 @@ export default function App() {
         width={projectState.project.width}
         height={projectState.project.height}
         dpi={projectState.project.dpi}
+        colorSpace={activeColorSpace}
         zoom={zoom}
         activeTool={activeTool}
         compareMode={compareMode}
@@ -4897,6 +5624,21 @@ export default function App() {
           onCancel={() => setPendingCloseConfirm(null)}
         />
       )}
+      {pendingNonPortableLcpSave && (
+        <NonPortableLcpConfirmModal
+          assetNames={pendingNonPortableLcpSave.assetNames}
+          onCancel={() => setPendingNonPortableLcpSave(null)}
+          onConfirmSaveAnyway={() => {
+            const target = pendingNonPortableLcpSave;
+            setPendingNonPortableLcpSave(null);
+            if (target.kind === 'workspace') {
+              void handleSaveWorkspaceLcp(true);
+            } else if (target.docId) {
+              void handleSaveLcpForDoc(target.docId, true);
+            }
+          }}
+        />
+      )}
       {modal === 'new' && (
         <NewCanvasModal
           onClose={() => setModal(null)}
@@ -4914,6 +5656,7 @@ export default function App() {
           }}
           onPickLocalLcp={() => openLcpInputRef.current?.click()}
           onSelectRecent={handleOpenRecent}
+          onClearRecent={() => setRecentFiles(clearRecentFiles())}
           onSelectSample={handleOpenOrAddSample}
         />
       )}
@@ -4947,11 +5690,17 @@ export default function App() {
           batchProgress={batchExportProgress}
           onCancelBatchExport={() => {
             batchCancelRef.current = true;
+            exportAbortControllerRef.current?.abort();
+          }}
+          onCancelExport={() => {
+            exportAbortControllerRef.current?.abort();
           }}
           onRetryFailedBatch={(failedIds, opts) => {
             void runBatchExportList(failedIds, opts);
           }}
           onClose={() => {
+            batchCancelRef.current = true;
+            exportAbortControllerRef.current?.abort();
             setBatchExportIds(undefined);
             setBatchExportProgress(null);
             setModal(null);
@@ -4971,6 +5720,56 @@ export default function App() {
               setPhotoCatalog(upsertPhotoCatalogEntries(entries))
             }
             onClearCatalog={() => setPhotoCatalog(clearPhotoCatalog())}
+          />
+        )}
+        {modal === 'library-browser' && (
+          <LibraryBrowserModal
+            isOpen={true}
+            onClose={() => setModal(null)}
+            catalogEntries={mergedLibraryEntries}
+            onOpenPhoto={(entry, sourceFile) => {
+              setModal(null);
+              const match = docs.find(
+                (d) =>
+                  d.id === entry.id ||
+                  d.state.project.name === entry.title ||
+                  d.state.project.name === entry.exif.fileName
+              );
+              if (match) {
+                handleSelectDocTab(match.id);
+              } else if (sourceFile) {
+                void openOrImportFile(sourceFile, false);
+              } else if (entry.dataUrl || entry.thumbnailSrc) {
+                const src = entry.dataUrl || entry.thumbnailSrc || '';
+                showToast(`正在加载照片: ${entry.title || entry.exif.fileName}`);
+                const { state, layerId } = createProjectFromImage({
+                  name: entry.title || entry.exif.fileName || 'Photo',
+                  src,
+                  width: entry.exif.width || 2000,
+                  height: entry.exif.height || 1500,
+                  exif: entry.exif,
+                });
+                openStateAsNewTab(
+                  state,
+                  layerId,
+                  entry.title || entry.exif.fileName || 'Photo',
+                  'new_canvas',
+                  src
+                );
+              }
+            }}
+            onUpdatePhotoMetadata={(id, updates) => {
+              const liveDoc = docs.find((d) => d.id === id);
+              if (liveDoc) {
+                if (updates.rating !== undefined) handleSetRating(id, updates.rating);
+                if (updates.cullFlag !== undefined) handleSetCullFlag(id, updates.cullFlag);
+                if (updates.colorLabel !== undefined) handleSetColorLabel(id, updates.colorLabel);
+              }
+              setPhotoCatalog(updatePhotoCatalogMetadata(id, updates));
+            }}
+            onAddScannedEntries={(entries) =>
+              setPhotoCatalog(upsertPhotoCatalogEntries(entries))
+            }
           />
         )}
         {modal === 'contact-sheet' && (
@@ -5037,6 +5836,16 @@ export default function App() {
           />
         )}
       </Suspense>
+
+      {/* RAW Open Concrete Progress Modal */}
+      {rawOpenProgress && (
+        <RawOpenProgressModal
+          progress={rawOpenProgress}
+          onCancel={() => {
+            rawOpenAbortRef.current?.abort();
+          }}
+        />
+      )}
 
       {/* Non-blocking Toast Feedback */}
       {toast && (

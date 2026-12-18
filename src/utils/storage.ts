@@ -185,6 +185,19 @@ export function collectNonPortableAssetNames(state: ProjectState): string[] {
   return names;
 }
 
+let latestAutosaveGeneration = 0;
+let autosaveWriteQueue: Promise<void> = Promise.resolve();
+const serializedLengthMemo = new WeakMap<object, number>();
+
+function estimateJsonByteLength(obj: unknown): number {
+  if (!obj || typeof obj !== 'object') return 0;
+  const cached = serializedLengthMemo.get(obj);
+  if (cached !== undefined) return cached;
+  const len = JSON.stringify(obj).length;
+  serializedLengthMemo.set(obj, len);
+  return len;
+}
+
 export function resetAutosaveIncrementalState(): void {
   serializedDocMemo.clear();
   lastWorkspaceSaveSignature = '';
@@ -255,8 +268,8 @@ export function compactAutosaveDocsForBudget(
   if (docs.length === 0) return docs;
   const estimateDoc = (d: AutosaveDocBundle) =>
     estimateAssetSrcBytes(d.state) +
-    (d.history ? JSON.stringify(d.history).length : 0) +
-    (d.snapshots ? JSON.stringify(d.snapshots).length : 0) +
+    (d.history ? estimateJsonByteLength(d.history) : 0) +
+    (d.snapshots ? estimateJsonByteLength(d.snapshots) : 0) +
     (d.thumbnailSrc?.length ?? 0);
 
   let total = docs.reduce((s, d) => s + estimateDoc(d), 0);
@@ -452,82 +465,108 @@ export function computeWorkspaceAutosaveSignature(
 export async function saveAutosaveWorkspace(
   docs: AutosaveDocBundle[],
   activeDocIndex = 0,
-  options?: { writer?: (payload: AutosaveBundle) => Promise<void> }
-): Promise<'saved' | 'skipped'> {
+  options?: {
+    writer?: (payload: AutosaveBundle) => Promise<void>;
+    onError?: (err: Error) => void;
+  }
+): Promise<'saved' | 'skipped' | 'error'> {
   if (docs.length === 0) return 'skipped';
-  try {
-    const safeInputIndex = Math.max(0, Math.min(activeDocIndex, docs.length - 1));
-    const workspaceSig = computeWorkspaceAutosaveSignature(docs, safeInputIndex);
-    if (workspaceSig === lastWorkspaceSaveSignature && !options?.writer) {
+  const generation = ++latestAutosaveGeneration;
+
+  const execute = async (): Promise<'saved' | 'skipped' | 'error'> => {
+    if (generation !== latestAutosaveGeneration) {
       return 'skipped';
     }
-
-    const activeDocIds = new Set<string>();
-    const serializedDocs: AutosaveDocBundle[] = await Promise.all(
-      docs.map(async (d) => {
-        const key = d.docId ?? d.state.project.id;
-        activeDocIds.add(key);
-        const rev = d.revision ?? String(d.state.project.updatedAt);
-        const cached = serializedDocMemo.get(key);
-        if (cached && cached.revision === rev) {
-          return cached.doc;
-        }
-        const safeState = await ensureProjectAssetsSerializable(d.state);
-        const nonPortableAssetNames = collectNonPortableAssetNames(safeState);
-        const safeThumb =
-          d.thumbnailSrc &&
-          !d.thumbnailSrc.startsWith('blob:') &&
-          !isRawBitmapUri(d.thumbnailSrc)
-            ? d.thumbnailSrc
-            : '';
-        const bundle: AutosaveDocBundle = {
-          ...d,
-          docId: key,
-          revision: rev,
-          state: safeState,
-          thumbnailSrc: safeThumb,
-          ...(nonPortableAssetNames.length > 0 ? { nonPortableAssetNames } : {}),
-        };
-        serializedDocMemo.set(key, { revision: rev, doc: bundle });
-        return bundle;
-      })
-    );
-
-    // Prune closed tabs from per-doc serialization cache
-    for (const cachedKey of Array.from(serializedDocMemo.keys())) {
-      if (!activeDocIds.has(cachedKey)) {
-        serializedDocMemo.delete(cachedKey);
+    try {
+      const safeInputIndex = Math.max(0, Math.min(activeDocIndex, docs.length - 1));
+      const workspaceSig = computeWorkspaceAutosaveSignature(docs, safeInputIndex);
+      if (workspaceSig === lastWorkspaceSaveSignature && !options?.writer) {
+        return 'skipped';
       }
-    }
 
-    const safeIndex = Math.max(0, Math.min(safeInputIndex, serializedDocs.length - 1));
-    const boundedDocs = compactAutosaveDocsForBudget(serializedDocs, safeIndex);
-    const boundedIdx = Math.max(0, Math.min(safeIndex, boundedDocs.length - 1));
-    const primary = boundedDocs[boundedIdx];
-    const dirtyNames = boundedDocs
-      .filter((d) => d.isDirty)
-      .map((d) => d.state.project.name);
-    const payload: AutosaveBundle = {
-      state: primary.state,
-      ...(primary.history ? { history: primary.history } : {}),
-      ...(primary.snapshots && primary.snapshots.length > 0
-        ? { snapshots: primary.snapshots }
-        : {}),
-      docs: boundedDocs,
-      activeDocIndex: boundedIdx,
-      savedAt: Date.now(),
-      projectName:
-        dirtyNames.length > 1
-          ? `${primary.state.project.name} 等 ${dirtyNames.length} 个未保存标签页`
-          : primary.state.project.name,
-    };
-    const writeFn = options?.writer ?? writeAutosavePayload;
-    await writeFn(payload);
-    lastWorkspaceSaveSignature = workspaceSig;
-    return 'saved';
-  } catch {
-    return 'skipped';
-  }
+      const activeDocIds = new Set<string>();
+      const serializedDocs: AutosaveDocBundle[] = await Promise.all(
+        docs.map(async (d) => {
+          const key = d.docId ?? d.state.project.id;
+          activeDocIds.add(key);
+          const rev = d.revision ?? String(d.state.project.updatedAt);
+          const cached = serializedDocMemo.get(key);
+          if (cached && cached.revision === rev) {
+            return cached.doc;
+          }
+          const safeState = await ensureProjectAssetsSerializable(d.state);
+          const nonPortableAssetNames = collectNonPortableAssetNames(safeState);
+          const safeThumb =
+            d.thumbnailSrc &&
+            !d.thumbnailSrc.startsWith('blob:') &&
+            !isRawBitmapUri(d.thumbnailSrc)
+              ? d.thumbnailSrc
+              : '';
+          const bundle: AutosaveDocBundle = {
+            ...d,
+            docId: key,
+            revision: rev,
+            state: safeState,
+            thumbnailSrc: safeThumb,
+            ...(nonPortableAssetNames.length > 0 ? { nonPortableAssetNames } : {}),
+          };
+          serializedDocMemo.set(key, { revision: rev, doc: bundle });
+          return bundle;
+        })
+      );
+
+      if (generation !== latestAutosaveGeneration) {
+        return 'skipped';
+      }
+
+      // Prune closed tabs from per-doc serialization cache
+      for (const cachedKey of Array.from(serializedDocMemo.keys())) {
+        if (!activeDocIds.has(cachedKey)) {
+          serializedDocMemo.delete(cachedKey);
+        }
+      }
+
+      const safeIndex = Math.max(0, Math.min(safeInputIndex, serializedDocs.length - 1));
+      const boundedDocs = compactAutosaveDocsForBudget(serializedDocs, safeIndex);
+      const boundedIdx = Math.max(0, Math.min(safeIndex, boundedDocs.length - 1));
+      const primary = boundedDocs[boundedIdx];
+      const dirtyNames = boundedDocs
+        .filter((d) => d.isDirty)
+        .map((d) => d.state.project.name);
+      const payload: AutosaveBundle = {
+        state: primary.state,
+        ...(primary.history ? { history: primary.history } : {}),
+        ...(primary.snapshots && primary.snapshots.length > 0
+          ? { snapshots: primary.snapshots }
+          : {}),
+        docs: boundedDocs,
+        activeDocIndex: boundedIdx,
+        savedAt: Date.now(),
+        projectName:
+          dirtyNames.length > 1
+            ? `${primary.state.project.name} 等 ${dirtyNames.length} 个未保存标签页`
+            : primary.state.project.name,
+      };
+      const writeFn = options?.writer ?? writeAutosavePayload;
+      await writeFn(payload);
+      if (generation === latestAutosaveGeneration) {
+        lastWorkspaceSaveSignature = workspaceSig;
+      }
+      return 'saved';
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      options?.onError?.(error);
+      return 'error';
+    }
+  };
+
+  // Single-writer queue ensures staggered autosave writes never race or overwrite newer state out-of-order
+  const queued = autosaveWriteQueue.then(execute, execute);
+  autosaveWriteQueue = queued.then(
+    () => undefined,
+    () => undefined
+  );
+  return queued;
 }
 
 function normalizeLoadedAutosave(raw: unknown): AutosaveBundle | null {
@@ -712,6 +751,15 @@ export function recordRecentFile(entry: RecentFileEntry): RecentFileEntry[] {
   }
 }
 
+export function clearRecentFiles(): RecentFileEntry[] {
+  try {
+    localStorage.removeItem(RECENT_FILES_KEY);
+  } catch {
+    // ignore storage errors
+  }
+  return [];
+}
+
 export function loadPhotoCatalog(): import('../types/editor').PhotoCatalogEntry[] {
   try {
     const raw = localStorage.getItem(PHOTO_CATALOG_KEY);
@@ -751,6 +799,37 @@ export function clearPhotoCatalog(): import('../types/editor').PhotoCatalogEntry
     // ignore storage errors
   }
   return [];
+}
+
+export function updatePhotoCatalogMetadata(
+  id: string,
+  updates: {
+    rating?: import('../types/editor').PhotoRating;
+    cullFlag?: import('../types/editor').CullFlag;
+    colorLabel?: import('../types/editor').ColorLabel;
+  }
+): import('../types/editor').PhotoCatalogEntry[] {
+  try {
+    const list = loadPhotoCatalog();
+    const next = list.map((item) => {
+      if (item.id === id) {
+        return {
+          ...item,
+          exif: {
+            ...item.exif,
+            ...(updates.rating !== undefined ? { rating: updates.rating } : {}),
+            ...(updates.cullFlag !== undefined ? { cullFlag: updates.cullFlag } : {}),
+            ...(updates.colorLabel !== undefined ? { colorLabel: updates.colorLabel } : {}),
+          },
+        };
+      }
+      return item;
+    });
+    localStorage.setItem(PHOTO_CATALOG_KEY, JSON.stringify(next));
+    return next;
+  } catch {
+    return loadPhotoCatalog();
+  }
 }
 
 export function triggerFileDownload(blob: Blob, filename: string): void {

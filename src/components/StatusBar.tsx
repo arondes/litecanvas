@@ -2,15 +2,18 @@ import React from 'react';
 import { Film, Grid3X3, Maximize2, Minus, Plus } from 'lucide-react';
 import type {
   ColorSamplePoint,
+  ColorSpaceProfile,
   CompareMode,
   GuideOverlayType,
   ToolType,
 } from '../types/editor';
+import { formatShortcut, isMacPlatform, SHORTCUT_IDS } from '../utils/shortcuts';
 
 interface StatusBarProps {
   width: number;
   height: number;
   dpi: number;
+  colorSpace?: ColorSpaceProfile;
   zoom: number;
   activeTool: ToolType;
   compareMode: CompareMode;
@@ -55,6 +58,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   width,
   height,
   dpi,
+  colorSpace = 'sRGB',
   zoom,
   activeTool,
   compareMode,
@@ -67,11 +71,12 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   onChangeGuideType,
   onToggleFilmstrip,
 }) => {
+  const isMac = isMacPlatform();
   return (
     <footer className="h-8 bg-[#17191E] border-t border-white/[0.08] px-3 flex items-center justify-between text-[11px] text-[#9BA3B0] select-none shrink-0 z-20 gap-2">
       <div className="flex items-center gap-2.5 min-w-0">
         <span className="font-mono-tabular text-[#D0D5DD] whitespace-nowrap">
-          {width} × {height} px · {dpi} DPI · sRGB
+          {width} × {height} px · {dpi} DPI · {colorSpace}
         </span>
         <span className="text-white/20" aria-hidden="true">
           |
@@ -158,7 +163,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
             type="button"
             onClick={() => onZoomAction('out')}
             aria-label="缩小"
-            title="缩小 (Ctrl+-)"
+            title={`缩小 (${formatShortcut(SHORTCUT_IDS.zoomOut, isMac)})`}
             className="p-1 rounded hover:bg-[#23262F] hover:text-white transition-colors"
           >
             <Minus className="w-3 h-3" />
@@ -170,7 +175,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
             type="button"
             onClick={() => onZoomAction('in')}
             aria-label="放大"
-            title="放大 (Ctrl++)"
+            title={`放大 (${formatShortcut(SHORTCUT_IDS.zoomIn, isMac)})`}
             className="p-1 rounded hover:bg-[#23262F] hover:text-white transition-colors"
           >
             <Plus className="w-3 h-3" />
@@ -179,7 +184,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
             type="button"
             onClick={() => onZoomAction('fit')}
             aria-label="适应窗口"
-            title="适应窗口 (Ctrl+0)"
+            title={`适应窗口 (${formatShortcut(SHORTCUT_IDS.zoomFit, isMac)})`}
             className="px-1.5 py-0.5 rounded hover:bg-[#23262F] hover:text-white transition-colors flex items-center gap-1 whitespace-nowrap"
           >
             <Maximize2 className="w-3 h-3" />
@@ -189,7 +194,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
             type="button"
             onClick={() => onZoomAction('100')}
             aria-label="100% 原始比例"
-            title="100% 局部放大 (Ctrl+1)"
+            title={`100% 局部放大 (${formatShortcut(SHORTCUT_IDS.zoom100, isMac)})`}
             className={`px-1.5 py-0.5 rounded transition-colors font-mono-tabular ${
               Math.abs(zoom - 1) < 0.02
                 ? 'bg-blue-600/25 text-blue-300'
@@ -202,7 +207,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
             type="button"
             onClick={() => onZoomAction('200')}
             aria-label="200% 局部放大"
-            title="200% 细节检查"
+            title={`200% 细节检查 (${formatShortcut(SHORTCUT_IDS.zoom200, isMac)})`}
             className={`px-1.5 py-0.5 rounded transition-colors font-mono-tabular hidden sm:inline-block ${
               Math.abs(zoom - 2) < 0.02
                 ? 'bg-blue-600/25 text-blue-300'
@@ -215,7 +220,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
             type="button"
             onClick={() => onZoomAction('400')}
             aria-label="400% 局部放大"
-            title="400% 像素级细节"
+            title={`400% 像素级细节 (${formatShortcut(SHORTCUT_IDS.zoom400, isMac)})`}
             className={`px-1.5 py-0.5 rounded transition-colors font-mono-tabular hidden sm:inline-block ${
               Math.abs(zoom - 4) < 0.02
                 ? 'bg-blue-600/25 text-blue-300'

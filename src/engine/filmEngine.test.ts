@@ -2,12 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   applyProfileToPixels,
+  BUILTIN_FILTER_PRESETS,
   composeEffectiveProfile,
   DEFAULT_ADJUSTMENTS,
   parseProjectBundleFromLcp,
   serializeProjectToLcp,
 } from './adjustments';
 import {
+  applyFilmFrameToPixels,
   applyFilmLabToPixels,
   BUILTIN_FILM_PRESETS,
   BUILTIN_FILM_RECIPES,
@@ -38,8 +40,8 @@ function makeGradientTestImage(w: number, h: number): Uint8ClampedArray {
   return buf;
 }
 
-test('BUILTIN_FILM_PRESETS includes all 11 era/type film simulation styles', () => {
-  assert.equal(BUILTIN_FILM_PRESETS.length, 11);
+test('BUILTIN_FILM_PRESETS includes all 20 era/type film simulation styles and expanded filter presets', () => {
+  assert.ok(BUILTIN_FILM_PRESETS.length >= 20);
   const names = BUILTIN_FILM_PRESETS.map((p) => p.name);
   for (const expected of [
     '经典银盐黑白',
@@ -53,9 +55,19 @@ test('BUILTIN_FILM_PRESETS includes all 11 era/type film simulation styles', () 
     '一次性相机风格',
     '经典棕褐色',
     '经典冷调黑白',
+    '柯达金 200',
+    '富士 Provia 100F',
+    '柯达 Ektar 100',
+    '富士 Superia 400',
+    '柯达电影 Vision3 250D',
+    '富士 Acros 100 黑白',
+    '宝丽来 600 即时显影',
+    '王家卫港风电影',
+    '莫奈油画暖阳',
   ]) {
     assert.ok(names.includes(expected), `Missing preset: ${expected}`);
   }
+  assert.ok(BUILTIN_FILTER_PRESETS.length >= 22);
 });
 
 test('Film Simulation 0% intensity is bit-identical to original and 10% produces subtle color shift without artifacts', () => {
@@ -407,4 +419,63 @@ test('Film Lab multi-pass Bloom box blur preserves strict bilateral symmetry wit
     );
   }
 });
+
+test('Film Frame styles and Scratches agingTraces render deterministically without out-of-bounds errors', () => {
+  const w = 120;
+  const h = 90;
+  const flat = new Uint8ClampedArray(w * h * 4);
+  for (let i = 0; i < flat.length; i += 4) {
+    flat[i] = 100;
+    flat[i + 1] = 120;
+    flat[i + 2] = 140;
+    flat[i + 3] = 255;
+  }
+
+  // Instant white polaroid border colors corner pixels light cream
+  const polOut = new Uint8ClampedArray(flat);
+  applyFilmFrameToPixels(
+    polOut,
+    w,
+    h,
+    { enabled: true, style: 'instant_white', width: 35, opacity: 100, aging: 25 },
+    101
+  );
+  assert.ok(polOut[0] > 210 && polOut[1] > 205, 'instant_white border should brighten corner pixels');
+  const centerIdx = (Math.floor(h * 0.4) * w + Math.floor(w * 0.5)) * 4;
+  assert.equal(polOut[centerIdx], 100, 'center pixel inside frame must remain untouched');
+
+  // 135 sprocket border colors top & bottom strips dark film base
+  const spOut = new Uint8ClampedArray(flat);
+  applyFilmFrameToPixels(
+    spOut,
+    w,
+    h,
+    { enabled: true, style: 'film_sprocket_135', width: 40, opacity: 100, aging: 30 },
+    202
+  );
+  assert.ok(spOut[0] < 40, '135 sprocket strip corner should be dark film base');
+
+  // Aging traces with scratches alter canvas relative to plain scratches
+  const plainCfg = createDefaultFilmLabConfig(888);
+  plainCfg.effects.scratches = {
+    enabled: true,
+    density: 30,
+    length: 50,
+    width: 30,
+    opacity: 60,
+    orientation: 'vertical',
+    agingTraces: false,
+    agingIntensity: 0,
+  };
+  const agingCfg = cloneFilmLabConfig(plainCfg);
+  agingCfg.effects.scratches.agingTraces = true;
+  agingCfg.effects.scratches.agingIntensity = 80;
+
+  const plainOut = new Uint8ClampedArray(flat);
+  const agingOut = new Uint8ClampedArray(flat);
+  applyFilmLabToPixels(plainOut, w, h, plainCfg);
+  applyFilmLabToPixels(agingOut, w, h, agingCfg);
+  assert.notDeepEqual(Array.from(plainOut), Array.from(agingOut));
+});
+
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.4 (2026-12-17)
+
+### DAM Lite 照片库与真 16-bit RAW 显影管线
+- **DAM Lite 照片库与智能收藏夹 (`Shift + D`)**：重写并完善独立照片库浏览器（`LibraryBrowserModal`），实时聚合工作区文档与本地扫描目录（自动提取内嵌缩略图与 EXIF 头），支持持久缩略图缓存、6 组实时计数智能收藏夹（全部、RAW 原片、★ 旗标精选、★★★★★ 五星大片、ISO ≥ 800 高感光、未评定）、多条件检索排序，以及卡片内直接评星、标旗、5 色标签修改并双向同步回工作区；顶部导航与底部胶片栏补充快捷入口（`Shift + D`）。
+- **真 16-bit / 线性 RAW 显影管道与专业控制面板**：
+  - Web 端 LibRaw WASM Worker 默认启用 `outputBps: 16` 解码并零拷贝传回 `Uint16Array` 传感缓冲（在 `rawBitmapCache` 内存预算协调器下按需回收），同时在「调色」面板为 RAW 图层提供 **「RAW 显影参数 (16-bit 线性)」** 折叠区（高光恢复、黑点/白点、白平衡预设、去马赛克算法选择 `AHD / DCB / DHT / Linear`、中性基线开关及传感器重解码）。
+  - WebGL2 Shader 新增 Stage 1C RAW 显影通道以保持 60fps GPU 实时交互；CPU 高精度路径 `applyProfileToPixels16` 与 `convertSrgbRgba16ColorSpace` 支持 16-bit 中间运算与单图层 RAW 直通 **真 16-bit 原生 TIFF 导出**，并在导出弹窗动态区分标示「16-bit 真原生管线（RAW 16-bit）」与「16-bit 容器（8-bit 管线扩展）」。
+- **文档同步与自动化验证**：`README.md`、`docs/HELP_MANUAL.md`、`docs/ELECTRON_DESKTOP_PACKAGING_GUIDE.md` 及快捷键帮助弹窗同步升级至 `v1.1.4`；新增 `raw16AndDam.test.ts`，全套 111 项引擎单元测试与 TypeScript / Electron / Vite 构建校验通过。
+
 ## 1.1.3 (2026-12-16)
 
 ### GPU 加速与 60MP+ 大图性能优化

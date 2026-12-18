@@ -1,5 +1,6 @@
 import {
   applyProfileToPixels,
+  applyProfileToPixels16,
   BUILTIN_FILTER_PRESETS,
   composeEffectiveProfile,
   DEFAULT_ADJUSTMENTS,
@@ -14,12 +15,17 @@ import type {
 } from '../workers/pixelProcessWorker';
 import { applyPointColorMaskOverlay } from './colorScience';
 import {
+  convertSrgbRgba16ColorSpace,
   convertSrgbRgbaColorSpace,
-  encodeRgbaToTiffBuffer,
+  encodeRgbaToTiffBufferAsync,
   injectJpegMetadata,
   injectPngMetadata,
 } from './exportBinary';
 import { resolveExportExifSource } from './exportPresets';
+import {
+  getRegisteredRaw16Buffer,
+  hasRegisteredRaw16Buffer,
+} from '../utils/rawBitmapCache';
 import {
   applyFilmLabToPixels,
   canRunFilmLabOnGpu,
@@ -30,6 +36,7 @@ import {
   applyRetouchStrokesToPixels,
   isGeometryNeutral,
 } from './geometryAndRetouch';
+import { memoryBudgetCoordinator } from './memoryBudget';
 import {
   type ByteBudgetCacheStats,
   ByteBudgetLruCache,
@@ -108,18 +115,55 @@ interface PreStageCacheEntry {
   canvas: HTMLCanvasElement;
 }
 
-// 128 MB max processed layer cache (up to 24 entries) + 96 MB source pyramid cache (up to 10 entries)
+// 128 MB processed + 64 MB original comparison + 96 MB source pyramid + 96 MB pre-stage
+const onCacheWrite = () => {
+  memoryBudgetCoordinator.enforce();
+};
+
 const processedCache = new ByteBudgetLruCache<ProcessedLayerCacheEntry>({
   maxEntries: 24,
   maxBytes: 128 * 1024 * 1024,
+  onBudgetChange: onCacheWrite,
+});
+const originalPreviewCache = new ByteBudgetLruCache<ProcessedLayerCacheEntry>({
+  maxEntries: 12,
+  maxBytes: 64 * 1024 * 1024,
+  onBudgetChange: onCacheWrite,
 });
 const previewSourceCache = new ByteBudgetLruCache<PreviewSourceCacheEntry>({
   maxEntries: 10,
   maxBytes: 96 * 1024 * 1024,
+  onBudgetChange: onCacheWrite,
 });
 const preStageCache = new ByteBudgetLruCache<PreStageCacheEntry>({
   maxEntries: 10,
   maxBytes: 96 * 1024 * 1024,
+  onBudgetChange: onCacheWrite,
+});
+
+memoryBudgetCoordinator.register({
+  id: 'processed-layers',
+  priority: 1,
+  getBytes: () => processedCache.getStats().totalBytes,
+  reclaimToBytes: (target) => processedCache.shrinkToBytes(target),
+});
+memoryBudgetCoordinator.register({
+  id: 'original-previews',
+  priority: 2,
+  getBytes: () => originalPreviewCache.getStats().totalBytes,
+  reclaimToBytes: (target) => originalPreviewCache.shrinkToBytes(target),
+});
+memoryBudgetCoordinator.register({
+  id: 'pre-stage-sources',
+  priority: 3,
+  getBytes: () => preStageCache.getStats().totalBytes,
+  reclaimToBytes: (target) => preStageCache.shrinkToBytes(target),
+});
+memoryBudgetCoordinator.register({
+  id: 'preview-sources',
+  priority: 4,
+  getBytes: () => previewSourceCache.getStats().totalBytes,
+  reclaimToBytes: (target) => previewSourceCache.shrinkToBytes(target),
 });
 
 function toCompositeOp(mode: BlendMode): GlobalCompositeOperation {
@@ -147,12 +191,14 @@ export function clearAssetRenderCache(assetIds?: string[]): void {
   webgl2Engine.clearAsset(assetIds);
   if (!assetIds || assetIds.length === 0) {
     processedCache.clear();
+    originalPreviewCache.clear();
     previewSourceCache.clear();
     preStageCache.clear();
     return;
   }
   const set = new Set(assetIds);
   processedCache.deleteMatching((_, value) => set.has(value.assetId));
+  originalPreviewCache.deleteMatching((_, value) => set.has(value.assetId));
   previewSourceCache.deleteMatching((_, value) => set.has(value.assetId));
   preStageCache.deleteMatching((_, value) => set.has(value.assetId));
 }
@@ -266,7 +312,8 @@ function buildLayerCacheKey(
         layer.retouchStrokes,
         layer.filmLab,
         layer.colorGrading,
-        layer.pointColors
+        layer.pointColors,
+        layer.rawDevelop
       );
 
   const profileHash = hashEffectiveProfile(profile);
@@ -439,7 +486,8 @@ function getProcessedImageCanvas(
         layer.retouchStrokes,
         layer.filmLab,
         layer.colorGrading,
-        layer.pointColors
+        layer.pointColors,
+        layer.rawDevelop
       );
   const hasPreStage =
     !isGeometryNeutral(preCheckProfile.geometry) || preCheckProfile.retouchStrokes.length > 0;
@@ -460,7 +508,8 @@ function getProcessedImageCanvas(
     effectiveRoi
   );
 
-  const cached = processedCache.get(cacheKey);
+  const targetCache = showOriginal ? originalPreviewCache : processedCache;
+  const cached = targetCache.get(cacheKey);
   if (cached) return cached.canvas;
 
   const { width: natW, height: natH } = getImageSourceDimensions(img);
@@ -581,10 +630,8 @@ function getProcessedImageCanvas(
         );
         const srcImgData = outCtx.getImageData(0, 0, targetW, targetH);
         const outImgData = outCtx.createImageData(targetW, targetH);
+        // applyProfileToPixels already applies non-neutral filmLab in Stage 7
         applyProfileToPixels(srcImgData.data, outImgData.data, targetW, targetH, profile);
-        if (!isFilmLabNeutral(profile.filmLab)) {
-          applyFilmLabToPixels(outImgData.data, targetW, targetH, profile.filmLab);
-        }
         outCtx.putImageData(outImgData, 0, 0);
       }
       baseCanvas = outCanvas;
@@ -596,6 +643,7 @@ function getProcessedImageCanvas(
       const outCtx = outCanvas.getContext('2d');
       if (outCtx) {
         const outImgData = outCtx.createImageData(srcBundle.width, srcBundle.height);
+        // applyProfileToPixels already applies non-neutral filmLab in Stage 7
         applyProfileToPixels(
           srcBundle.imageData.data,
           outImgData.data,
@@ -603,14 +651,6 @@ function getProcessedImageCanvas(
           srcBundle.height,
           profile
         );
-        if (!isFilmLabNeutral(profile.filmLab)) {
-          applyFilmLabToPixels(
-            outImgData.data,
-            srcBundle.width,
-            srcBundle.height,
-            profile.filmLab
-          );
-        }
         outCtx.putImageData(outImgData, 0, 0);
       }
       baseCanvas = outCanvas;
@@ -627,12 +667,20 @@ function getProcessedImageCanvas(
     );
   }
 
-  clearLayerRenderCache(layer.id);
-  processedCache.set(
-    cacheKey,
-    { key: cacheKey, layerId: layer.id, assetId: layer.assetId, canvas: baseCanvas },
-    baseCanvas.width * baseCanvas.height * 4
-  );
+  if (showOriginal) {
+    originalPreviewCache.set(
+      cacheKey,
+      { key: cacheKey, layerId: layer.id, assetId: layer.assetId, canvas: baseCanvas },
+      baseCanvas.width * baseCanvas.height * 4
+    );
+  } else {
+    clearLayerRenderCache(layer.id);
+    processedCache.set(
+      cacheKey,
+      { key: cacheKey, layerId: layer.id, assetId: layer.assetId, canvas: baseCanvas },
+      baseCanvas.width * baseCanvas.height * 4
+    );
+  }
   return baseCanvas;
 }
 
@@ -865,13 +913,31 @@ export function renderProjectToCanvas(
 let sharedPixelWorker: Worker | null = null;
 let pixelWorkerDisabled = false;
 let nextPixelJobId = 1;
+const PIXEL_WORKER_TIMEOUT_MS = 30_000;
 const pendingWorkerJobs = new Map<
   number,
   {
     resolve: (res: PixelWorkerResponse) => void;
     reject: (err: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
   }
 >();
+
+function resetPixelWorker(reason = 'Aborted'): void {
+  if (sharedPixelWorker) {
+    try {
+      sharedPixelWorker.terminate();
+    } catch {
+      // ignore
+    }
+    sharedPixelWorker = null;
+  }
+  for (const [jobId, pending] of pendingWorkerJobs.entries()) {
+    clearTimeout(pending.timer);
+    pending.reject(new DOMException(reason, 'AbortError'));
+    pendingWorkerJobs.delete(jobId);
+  }
+}
 
 function getPixelWorker(): Worker | null {
   if (pixelWorkerDisabled || typeof Worker === 'undefined') return null;
@@ -884,16 +950,13 @@ function getPixelWorker(): Worker | null {
     worker.onmessage = (ev: MessageEvent<PixelWorkerResponse>) => {
       const pending = pendingWorkerJobs.get(ev.data.jobId);
       if (!pending) return;
+      clearTimeout(pending.timer);
       pendingWorkerJobs.delete(ev.data.jobId);
       pending.resolve(ev.data);
     };
     worker.onerror = () => {
       pixelWorkerDisabled = true;
-      sharedPixelWorker = null;
-      for (const [jobId, pending] of pendingWorkerJobs.entries()) {
-        pending.reject(new Error('Worker failed'));
-        pendingWorkerJobs.delete(jobId);
-      }
+      resetPixelWorker('Worker failed');
     };
     sharedPixelWorker = worker;
     return worker;
@@ -908,8 +971,13 @@ function runWorkerPixelJob(
   height: number,
   srcData: Uint8ClampedArray,
   profile: EffectiveImageProfile,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  mode: 'profile' | 'film_lab' = 'profile'
 ): Promise<Uint8ClampedArray> {
+  // Latest-only preemption: terminate any superseded worker backlog immediately (LC-02)
+  if (pendingWorkerJobs.size > 0) {
+    resetPixelWorker('Superseded');
+  }
   const worker = getPixelWorker();
   if (!worker) {
     return Promise.reject(new Error('Worker unavailable'));
@@ -922,6 +990,7 @@ function runWorkerPixelJob(
     height,
     srcBuffer: copy.buffer,
     profile,
+    mode,
   };
 
   return new Promise<Uint8ClampedArray>((resolve, reject) => {
@@ -930,14 +999,25 @@ function runWorkerPixelJob(
       return;
     }
     const onAbort = () => {
-      if (pendingWorkerJobs.has(jobId)) {
-        pendingWorkerJobs.delete(jobId);
+      if (pendingWorkerJobs.delete(jobId)) {
+        clearTimeout(timer);
+        resetPixelWorker('Aborted');
         reject(new DOMException('Aborted', 'AbortError'));
       }
     };
+    const timer = setTimeout(() => {
+      if (pendingWorkerJobs.delete(jobId)) {
+        signal?.removeEventListener('abort', onAbort);
+        resetPixelWorker('Worker timeout');
+        reject(new Error('Pixel worker timed out'));
+      }
+    }, PIXEL_WORKER_TIMEOUT_MS);
+
     signal?.addEventListener('abort', onAbort, { once: true });
     pendingWorkerJobs.set(jobId, {
+      timer,
       resolve: (res) => {
+        clearTimeout(timer);
         signal?.removeEventListener('abort', onAbort);
         if (res.error || !res.dstBuffer) {
           reject(new Error(res.error || 'Empty worker buffer'));
@@ -946,6 +1026,7 @@ function runWorkerPixelJob(
         }
       },
       reject: (err) => {
+        clearTimeout(timer);
         signal?.removeEventListener('abort', onAbort);
         reject(err);
       },
@@ -1007,7 +1088,8 @@ export async function renderProjectToCanvasAsync(
             layer.retouchStrokes,
             layer.filmLab,
             layer.colorGrading,
-            layer.pointColors
+            layer.pointColors,
+            layer.rawDevelop
           );
       if (isProfileNeutral(preProfile)) continue;
 
@@ -1033,7 +1115,8 @@ export async function renderProjectToCanvasAsync(
         layerPointColor,
         effectiveRoi
       );
-      if (processedCache.get(cacheKey)) continue;
+      const targetCache = showOriginal ? originalPreviewCache : processedCache;
+      if (targetCache.get(cacheKey)) continue;
 
       const spanW = effectiveRoi ? effectiveRoi.width : natW;
       const spanH = effectiveRoi ? effectiveRoi.height : natH;
@@ -1046,7 +1129,83 @@ export async function renderProjectToCanvasAsync(
         targetW <= webgl2Engine.getMaxTextureSize() &&
         targetH <= webgl2Engine.getMaxTextureSize()
       ) {
-        // WebGL2 GPU renders directly inside renderProjectToCanvas without Worker buffer copies
+        const needsCpuFilmLab =
+          !canRunFilmLabOnGpu(profile.filmLab) && !isFilmLabNeutral(profile.filmLab);
+        if (!needsCpuFilmLab) {
+          // Pure WebGL2 GPU path renders directly inside renderProjectToCanvas without Worker buffer copies
+          continue;
+        }
+        try {
+          let sourceEl: CachedImageSource | HTMLCanvasElement = img;
+          let sourceKey = layer.assetId;
+          if (hasPreStage) {
+            const pre = getPreStageSourceCanvas(layer.assetId, img, maxDim, profile);
+            sourceEl = pre.canvas;
+            sourceKey = pre.sourceKey;
+          }
+          const gpuRes = webgl2Engine.render(
+            sourceEl,
+            sourceKey,
+            layer.assetId,
+            targetW,
+            targetH,
+            profile,
+            {
+              roi: effectiveRoi,
+              fullWidth: natW,
+              fullHeight: natH,
+            }
+          );
+          if (gpuRes.ok && gpuRes.canvas) {
+            const outCanvas = document.createElement('canvas');
+            outCanvas.width = targetW;
+            outCanvas.height = targetH;
+            const outCtx = outCanvas.getContext('2d', { willReadFrequently: true });
+            if (outCtx) {
+              outCtx.drawImage(gpuRes.canvas, 0, 0);
+              const imgData = outCtx.getImageData(0, 0, targetW, targetH);
+              const filmOut = await runWorkerPixelJob(
+                targetW,
+                targetH,
+                imgData.data,
+                profile,
+                signal,
+                'film_lab'
+              );
+              if (signal?.aborted) return false;
+              const finalImgData = outCtx.createImageData(targetW, targetH);
+              finalImgData.data.set(filmOut);
+              outCtx.putImageData(finalImgData, 0, 0);
+              applyNonDestructiveOverlays(
+                outCanvas,
+                fullResolution,
+                showOriginal,
+                layerOverlayMask,
+                layerPointColor
+              );
+              if (showOriginal) {
+                originalPreviewCache.set(
+                  cacheKey,
+                  { key: cacheKey, layerId: layer.id, assetId: layer.assetId, canvas: outCanvas },
+                  outCanvas.width * outCanvas.height * 4
+                );
+              } else {
+                clearLayerRenderCache(layer.id);
+                processedCache.set(
+                  cacheKey,
+                  { key: cacheKey, layerId: layer.id, assetId: layer.assetId, canvas: outCanvas },
+                  outCanvas.width * outCanvas.height * 4
+                );
+              }
+              continue;
+            }
+          }
+        } catch (err) {
+          if ((err as Error)?.name === 'AbortError' || signal?.aborted) {
+            return false;
+          }
+          // Fall through to synchronous render on single-layer fallback
+        }
         continue;
       }
 
@@ -1106,12 +1265,20 @@ export async function renderProjectToCanvasAsync(
           layerOverlayMask,
           layerPointColor
         );
-        clearLayerRenderCache(layer.id);
-        processedCache.set(
-          cacheKey,
-          { key: cacheKey, layerId: layer.id, assetId: layer.assetId, canvas: outCanvas },
-          outCanvas.width * outCanvas.height * 4
-        );
+        if (showOriginal) {
+          originalPreviewCache.set(
+            cacheKey,
+            { key: cacheKey, layerId: layer.id, assetId: layer.assetId, canvas: outCanvas },
+            outCanvas.width * outCanvas.height * 4
+          );
+        } else {
+          clearLayerRenderCache(layer.id);
+          processedCache.set(
+            cacheKey,
+            { key: cacheKey, layerId: layer.id, assetId: layer.assetId, canvas: outCanvas },
+            outCanvas.width * outCanvas.height * 4
+          );
+        }
       } catch (err) {
         if ((err as Error)?.name === 'AbortError' || signal?.aborted) {
           return false;
@@ -1171,7 +1338,8 @@ function drawSingleLayer(
             layer.retouchStrokes,
             layer.filmLab,
             layer.colorGrading,
-            layer.pointColors
+            layer.pointColors,
+            layer.rawDevelop
           );
 
       ctx.imageSmoothingEnabled = true;
@@ -1350,6 +1518,82 @@ export function renderClippingOverlay(
   octx.putImageData(imgData, 0, 0);
 }
 
+export function hasTrue16BitSourceForProject(state: ProjectState): boolean {
+  const visibleLayers = state.layers.filter((l) => l.visible);
+  if (visibleLayers.length !== 1) return false;
+  const layer = visibleLayers[0];
+  if (layer.type !== 'image') return false;
+  const asset = state.assets[layer.assetId];
+  return Boolean(asset && hasRegisteredRaw16Buffer(asset.src));
+}
+
+function resampleRgba16ForLayer(
+  src16: Uint16Array,
+  srcW: number,
+  srcH: number,
+  layer: ImageLayer,
+  projW: number,
+  projH: number,
+  outW: number,
+  outH: number,
+  bgRgb: number
+): Uint16Array {
+  const out = new Uint16Array(outW * outH * 4);
+  const { transform } = layer;
+  const layerW = Math.max(1, transform.width * transform.scaleX);
+  const layerH = Math.max(1, transform.height * transform.scaleY);
+  const left = transform.x - layerW * 0.5;
+  const top = transform.y - layerH * 0.5;
+  const bg16 = bgRgb * 257;
+
+  for (let y = 0; y < outH; y++) {
+    const py = ((y + 0.5) / outH) * projH;
+    const ny = (py - top) / layerH;
+    const syF = ny * srcH - 0.5;
+    for (let x = 0; x < outW; x++) {
+      const px = ((x + 0.5) / outW) * projW;
+      const nx = (px - left) / layerW;
+      const sxF = nx * srcW - 0.5;
+      const dIdx = (y * outW + x) * 4;
+
+      if (nx < 0 || nx > 1 || ny < 0 || ny > 1) {
+        out[dIdx] = bg16;
+        out[dIdx + 1] = bg16;
+        out[dIdx + 2] = bg16;
+        out[dIdx + 3] = bgRgb > 0 ? 65535 : 0;
+        continue;
+      }
+
+      const x0 = Math.max(0, Math.min(srcW - 1, Math.floor(sxF)));
+      const y0 = Math.max(0, Math.min(srcH - 1, Math.floor(syF)));
+      const x1 = Math.min(srcW - 1, x0 + 1);
+      const y1 = Math.min(srcH - 1, y0 + 1);
+      const fx = Math.max(0, Math.min(1, sxF - x0));
+      const fy = Math.max(0, Math.min(1, syF - y0));
+
+      const i00 = (y0 * srcW + x0) * 4;
+      const i10 = (y0 * srcW + x1) * 4;
+      const i01 = (y1 * srcW + x0) * 4;
+      const i11 = (y1 * srcW + x1) * 4;
+
+      const w00 = (1 - fx) * (1 - fy);
+      const w10 = fx * (1 - fy);
+      const w01 = (1 - fx) * fy;
+      const w11 = fx * fy;
+
+      for (let c = 0; c < 4; c++) {
+        out[dIdx + c] = Math.round(
+          src16[i00 + c] * w00 +
+            src16[i10 + c] * w10 +
+            src16[i01 + c] * w01 +
+            src16[i11 + c] * w11
+        );
+      }
+    }
+  }
+  return out;
+}
+
 /**
  * Exports full-resolution composite image into Blob (PNG, JPEG, WebP, or 8/16-bit TIFF)
  * with independent DPI metadata, optional custom pixel dimensions, gamut conversion, ICC & EXIF.
@@ -1371,9 +1615,13 @@ export async function exportProjectToBlob(
     stripGps?: boolean;
     colorSpace?: ColorSpaceProfile;
     exifSourceLayerId?: string | null;
+    signal?: AbortSignal;
     onProgress?: (progress: number) => void;
   }
 ): Promise<Blob> {
+  if (options.signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
   const exportCanvas = document.createElement('canvas');
   const outW = Math.max(
     1,
@@ -1388,6 +1636,99 @@ export async function exportProjectToBlob(
 
   const resolvedExif = resolveExportExifSource(state, options.exifSourceLayerId);
   const primaryExif = resolvedExif.exif;
+
+  // Genuine end-to-end 16-bit TIFF pipeline for single 16-bit RAW image layers
+  if (options.format === 'image/tiff' && (options.bitDepth ?? 16) === 16) {
+    const visibleLayers = state.layers.filter((l) => l.visible);
+    const singleLayer = visibleLayers.length === 1 ? visibleLayers[0] : null;
+    if (
+      singleLayer &&
+      singleLayer.type === 'image' &&
+      singleLayer.opacity >= 0.999 &&
+      singleLayer.blendMode === 'normal' &&
+      singleLayer.transform.rotation === 0 &&
+      !singleLayer.transform.flipH &&
+      !singleLayer.transform.flipV
+    ) {
+      const asset = state.assets[singleLayer.assetId];
+      const raw16 = asset ? getRegisteredRaw16Buffer(asset.src) : null;
+      if (raw16) {
+        options.onProgress?.(0.12);
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        if (options.signal?.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        const profile = composeEffectiveProfile(
+          singleLayer.adjustments,
+          singleLayer.filter,
+          presets,
+          singleLayer.curves,
+          singleLayer.hsl,
+          singleLayer.masks,
+          singleLayer.geometry,
+          singleLayer.retouchStrokes,
+          singleLayer.filmLab,
+          singleLayer.colorGrading,
+          singleLayer.pointColors,
+          singleLayer.rawDevelop
+        );
+        const exactMatch =
+          raw16.width === outW &&
+          raw16.height === outH &&
+          state.project.width === outW &&
+          state.project.height === outH &&
+          Math.abs(singleLayer.transform.x - outW / 2) < 0.5 &&
+          Math.abs(singleLayer.transform.y - outH / 2) < 0.5 &&
+          Math.abs(singleLayer.transform.width * singleLayer.transform.scaleX - outW) < 0.5 &&
+          Math.abs(singleLayer.transform.height * singleLayer.transform.scaleY - outH) < 0.5;
+        const bgRgb =
+          state.project.background === 'white'
+            ? 255
+            : state.project.background === 'black'
+              ? 18
+              : 0;
+        const workingSrc16 = exactMatch
+          ? raw16.rgba16
+          : resampleRgba16ForLayer(
+              raw16.rgba16,
+              raw16.width,
+              raw16.height,
+              singleLayer,
+              Math.max(1, state.project.width),
+              Math.max(1, state.project.height),
+              outW,
+              outH,
+              bgRgb
+            );
+        const dst16 = new Uint16Array(outW * outH * 4);
+        applyProfileToPixels16(workingSrc16, dst16, outW, outH, profile);
+        options.onProgress?.(0.68);
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        if (options.signal?.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        if (colorSpace !== 'sRGB') {
+          convertSrgbRgba16ColorSpace(dst16, colorSpace);
+        }
+        const buf = await encodeRgbaToTiffBufferAsync(new Uint8ClampedArray(0), outW, outH, {
+          dpi: exportDpi,
+          bitDepth: 16,
+          rgba16: dst16,
+          colorSpace,
+          embedIcc: options.embedIcc,
+          preserveExif: options.preserveExif,
+          stripGps: options.stripGps,
+          exif: primaryExif,
+          signal: options.signal,
+          onProgress: (tiffFrac) => {
+            options.onProgress?.(0.68 + 0.32 * tiffFrac);
+          },
+        });
+        options.onProgress?.(1);
+        return new Blob([buf], { type: 'image/tiff' });
+      }
+    }
+  }
 
   exportCanvas.width = outW;
   exportCanvas.height = outH;
@@ -1413,22 +1754,38 @@ export async function exportProjectToBlob(
     Math.max(projW, projH, outW, outH) > 2400 ||
     outW * outH > 4_000_000 ||
     Math.max(projW, projH) > maxTex;
+  const renderWeight = options.format === 'image/tiff' ? 0.72 : 0.92;
 
   if (!useTiledExport) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    if (options.signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
     const baseCanvas = document.createElement('canvas');
-    renderProjectToCanvas(baseCanvas, state, imageCache, {
+    await renderProjectToCanvasAsync(baseCanvas, state, imageCache, {
       fullResolution: true,
       showOriginal: false,
       presets,
       skipBackgroundFill: skipBg,
+      signal: options.signal,
     });
+    if (options.signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
     ectx.drawImage(baseCanvas, 0, 0, outW, outH);
-    options.onProgress?.(1);
+    baseCanvas.width = 0;
+    baseCanvas.height = 0;
+    options.onProgress?.(renderWeight);
   } else {
     const tileMaxSize = Math.min(1536, Math.max(512, maxTex - 128));
     const tiles = computeExportTileGrid(projW, projH, tileMaxSize, 32);
     const tileCanvas = document.createElement('canvas');
     for (let i = 0; i < tiles.length; i++) {
+      if (options.signal?.aborted) {
+        tileCanvas.width = 0;
+        tileCanvas.height = 0;
+        throw new DOMException('Aborted', 'AbortError');
+      }
       const tile = tiles[i];
       renderProjectToCanvas(tileCanvas, state, imageCache, {
         fullResolution: true,
@@ -1454,13 +1811,17 @@ export async function exportProjectToBlob(
         destW,
         destH
       );
-      options.onProgress?.((i + 1) / tiles.length);
+      options.onProgress?.(((i + 1) / tiles.length) * renderWeight);
       if (i + 1 < tiles.length) {
         await new Promise<void>((resolve) => setTimeout(resolve, 0));
       }
     }
     tileCanvas.width = 0;
     tileCanvas.height = 0;
+  }
+
+  if (options.signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
   }
 
   // Convert working sRGB pixels when exporting Adobe RGB (or Display P3 fallback)
@@ -1477,7 +1838,7 @@ export async function exportProjectToBlob(
     if (needsManualColorTransform) {
       convertSrgbRgbaColorSpace(imgData.data, colorSpace);
     }
-    const buf = encodeRgbaToTiffBuffer(imgData.data, outW, outH, {
+    const buf = await encodeRgbaToTiffBufferAsync(imgData.data, outW, outH, {
       dpi: exportDpi,
       bitDepth: options.bitDepth ?? 16,
       colorSpace,
@@ -1485,7 +1846,12 @@ export async function exportProjectToBlob(
       preserveExif: options.preserveExif,
       stripGps: options.stripGps,
       exif: primaryExif,
+      signal: options.signal,
+      onProgress: (tiffFrac) => {
+        options.onProgress?.(renderWeight + (1 - renderWeight) * tiffFrac);
+      },
     });
+    options.onProgress?.(1);
     return new Blob([buf], { type: 'image/tiff' });
   }
 

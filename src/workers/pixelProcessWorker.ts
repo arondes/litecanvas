@@ -2,6 +2,7 @@ import {
   applyProfileToPixels,
   type EffectiveImageProfile,
 } from '../engine/adjustments';
+import { applyFilmLabToPixels } from '../engine/filmEngine';
 
 export interface PixelWorkerRequest {
   jobId: number;
@@ -9,6 +10,7 @@ export interface PixelWorkerRequest {
   height: number;
   srcBuffer: ArrayBuffer;
   profile: EffectiveImageProfile;
+  mode?: 'profile' | 'film_lab';
 }
 
 export interface PixelWorkerResponse {
@@ -20,9 +22,21 @@ export interface PixelWorkerResponse {
 }
 
 self.onmessage = (event: MessageEvent<PixelWorkerRequest>) => {
-  const { jobId, width, height, srcBuffer, profile } = event.data;
+  const { jobId, width, height, srcBuffer, profile, mode = 'profile' } = event.data;
   try {
     const src = new Uint8ClampedArray(srcBuffer);
+    if (mode === 'film_lab') {
+      applyFilmLabToPixels(src, width, height, profile.filmLab);
+      const response: PixelWorkerResponse = {
+        jobId,
+        width,
+        height,
+        dstBuffer: src.buffer,
+      };
+      (self as unknown as Worker).postMessage(response, [src.buffer]);
+      return;
+    }
+
     const dst = new Uint8ClampedArray(src.length);
     applyProfileToPixels(src, dst, width, height, profile);
     const response: PixelWorkerResponse = {

@@ -131,6 +131,63 @@ export function convertSrgbRgbaColorSpace(
   return rgba;
 }
 
+function srgbNormToLinear(u: number): number {
+  return u <= 0.04045 ? u / 12.92 : Math.pow((u + 0.055) / 1.055, 2.4);
+}
+
+function linearToSrgbNorm(l: number): number {
+  const c = l <= 0 ? 0 : l >= 1 ? 1 : l;
+  return c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+}
+
+function linearToAdobeNorm(l: number): number {
+  const c = l <= 0 ? 0 : l >= 1 ? 1 : l;
+  return Math.pow(c, 256 / 563);
+}
+
+/**
+ * Converts 16-bit sRGB RGBA samples (0..65535) in-place to target gamut encoding
+ * without quantizing through an 8-bit intermediate buffer.
+ */
+export function convertSrgbRgba16ColorSpace(
+  rgba16: Uint16Array,
+  target: ColorSpaceProfile
+): Uint16Array {
+  if (target === 'sRGB') return rgba16;
+  const inv65535 = 1 / 65535;
+  if (target === 'Adobe RGB') {
+    for (let i = 0; i < rgba16.length; i += 4) {
+      const lr = srgbNormToLinear(rgba16[i] * inv65535);
+      const lg = srgbNormToLinear(rgba16[i + 1] * inv65535);
+      const lb = srgbNormToLinear(rgba16[i + 2] * inv65535);
+
+      const ar = 0.715158 * lr + 0.284842 * lg;
+      const ag = lg;
+      const ab = 0.041166 * lg + 0.958834 * lb;
+
+      rgba16[i] = Math.round(linearToAdobeNorm(ar) * 65535);
+      rgba16[i + 1] = Math.round(linearToAdobeNorm(ag) * 65535);
+      rgba16[i + 2] = Math.round(linearToAdobeNorm(ab) * 65535);
+    }
+    return rgba16;
+  }
+
+  for (let i = 0; i < rgba16.length; i += 4) {
+    const lr = srgbNormToLinear(rgba16[i] * inv65535);
+    const lg = srgbNormToLinear(rgba16[i + 1] * inv65535);
+    const lb = srgbNormToLinear(rgba16[i + 2] * inv65535);
+
+    const pr = 0.822462 * lr + 0.177538 * lg;
+    const pg = 0.033194 * lr + 0.966806 * lg;
+    const pb = 0.017083 * lr + 0.072397 * lg + 0.910520 * lb;
+
+    rgba16[i] = Math.round(linearToSrgbNorm(pr) * 65535);
+    rgba16[i + 1] = Math.round(linearToSrgbNorm(pg) * 65535);
+    rgba16[i + 2] = Math.round(linearToSrgbNorm(pb) * 65535);
+  }
+  return rgba16;
+}
+
 /* ---------------- Compact ICC v2 Profile Builder ---------------- */
 
 function writeS15Fixed16(view: DataView, offset: number, val: number): void {
@@ -226,7 +283,8 @@ export function buildIccProfileBytes(colorSpace: ColorSpaceProfile): Uint8Array 
 
   const descTag = buildDescTag(profileName);
   const cprtTag = buildTextTag('LiteCanvas Color Profile');
-  const wtptTag = buildXyzTag(0.95045, 1.0, 1.08905); // D65 media white point
+  // ICC v2/v4 Matrix-TRC PCS media white point is fixed at D50; primaries above are Bradford-adapted D65->D50
+  const wtptTag = buildXyzTag(0.9642, 1.0, 0.8249);
   const rXyzTag = buildXyzTag(primaries.r[0], primaries.r[1], primaries.r[2]);
   const gXyzTag = buildXyzTag(primaries.g[0], primaries.g[1], primaries.g[2]);
   const bXyzTag = buildXyzTag(primaries.b[0], primaries.b[1], primaries.b[2]);
@@ -1063,46 +1121,186 @@ export function injectJpegMetadata(
 }
 
 /**
- * Encodes RGBA pixel data into an uncompressed baseline TIFF ArrayBuffer
- * supporting 8-bit or 16-bit container output + DPI + optional ICC (tag 34675) & EXIF/GPS IFDs.
+ * Independent ICC v2 binary parser for regression verification & diagnostics.
  */
-export function encodeRgbaToTiffBuffer(
+export interface ParsedIccProfileSummary {
+  size: number;
+  versionMajor: number;
+  versionMinor: number;
+  colorSpace: string;
+  pcs: string;
+  signature: string;
+  pcsIlluminant: [number, number, number];
+  description: string;
+  whitePointXyz?: [number, number, number];
+  redXyz?: [number, number, number];
+  greenXyz?: [number, number, number];
+  blueXyz?: [number, number, number];
+  tags: string[];
+}
+
+export function parseIccProfileSummary(iccBytes: Uint8Array): ParsedIccProfileSummary {
+  if (iccBytes.length < 132) {
+    throw new Error('Invalid ICC profile: too short');
+  }
+  const dv = new DataView(iccBytes.buffer, iccBytes.byteOffset, iccBytes.byteLength);
+  const readStr = (off: number, len: number) =>
+    String.fromCharCode(...iccBytes.subarray(off, off + len)).replace(/\0+$/, '');
+  const readS15Fixed16 = (off: number) => dv.getInt32(off, false) / 65536;
+  const readXyzTag = (off: number, len: number): [number, number, number] | undefined => {
+    if (len < 20 || readStr(off, 4) !== 'XYZ ') return undefined;
+    return [
+      readS15Fixed16(off + 8),
+      readS15Fixed16(off + 12),
+      readS15Fixed16(off + 16),
+    ];
+  };
+
+  const size = dv.getUint32(0, false);
+  const verRaw = dv.getUint32(8, false);
+  const versionMajor = (verRaw >>> 24) & 0xff;
+  const versionMinor = (verRaw >>> 20) & 0x0f;
+  const colorSpace = readStr(16, 4);
+  const pcs = readStr(20, 4);
+  const signature = readStr(36, 4);
+  const pcsIlluminant: [number, number, number] = [
+    readS15Fixed16(68),
+    readS15Fixed16(72),
+    readS15Fixed16(76),
+  ];
+
+  const tagCount = dv.getUint32(128, false);
+  const tags: string[] = [];
+  let description = '';
+  let whitePointXyz: [number, number, number] | undefined;
+  let redXyz: [number, number, number] | undefined;
+  let greenXyz: [number, number, number] | undefined;
+  let blueXyz: [number, number, number] | undefined;
+
+  for (let i = 0; i < tagCount; i++) {
+    const base = 132 + i * 12;
+    if (base + 12 > iccBytes.length) break;
+    const sig = readStr(base, 4);
+    const off = dv.getUint32(base + 4, false);
+    const len = dv.getUint32(base + 8, false);
+    tags.push(sig);
+    if (off + len > iccBytes.length) continue;
+    if (sig === 'desc' && len >= 12 && readStr(off, 4) === 'desc') {
+      const asciiCount = dv.getUint32(off + 8, false);
+      description = readStr(off + 12, Math.min(asciiCount, Math.max(0, len - 12)));
+    } else if (sig === 'wtpt') {
+      whitePointXyz = readXyzTag(off, len);
+    } else if (sig === 'rXYZ') {
+      redXyz = readXyzTag(off, len);
+    } else if (sig === 'gXYZ') {
+      greenXyz = readXyzTag(off, len);
+    } else if (sig === 'bXYZ') {
+      blueXyz = readXyzTag(off, len);
+    }
+  }
+
+  return {
+    size,
+    versionMajor,
+    versionMinor,
+    colorSpace,
+    pcs,
+    signature,
+    pcsIlluminant,
+    description,
+    whitePointXyz,
+    redXyz,
+    greenXyz,
+    blueXyz,
+    tags,
+  };
+}
+
+export interface TiffEncodeOptions {
+  dpi: number;
+  bitDepth?: 8 | 16;
+  rgba16?: Uint16Array;
+  colorSpace?: ColorSpaceProfile;
+  embedIcc?: boolean;
+  preserveExif?: boolean;
+  stripGps?: boolean;
+  exif?: ExifMetadata;
+}
+
+function buildTiffHeaderAndLayout(
   rgba: Uint8ClampedArray,
   width: number,
   height: number,
-  options: {
-    dpi: number;
-    bitDepth?: 8 | 16;
-    colorSpace?: ColorSpaceProfile;
-    embedIcc?: boolean;
-    preserveExif?: boolean;
-    stripGps?: boolean;
-    exif?: ExifMetadata;
-  }
-): ArrayBuffer {
-  const bitDepth = options.bitDepth === 16 ? 16 : 8;
+  options: TiffEncodeOptions
+) {
+  const bitDepth: 8 | 16 = options.bitDepth === 16 ? 16 : 8;
   const cleanDpi = Math.max(1, Math.round(options.dpi || 72));
   const bytesPerSample = bitDepth === 16 ? 2 : 1;
-  const pixelBytes = width * height * 4 * bytesPerSample;
 
-  const bitsData = new Uint8Array(8);
+  // Pack compact 3-channel RGB when every pixel is fully opaque (LC-18);
+  // keep 4-channel RGBA + ExtraSamples=2 (Unassociated alpha) when transparency exists.
+  let hasAlpha = false;
+  const pixelCount = width * height;
+  if (options.rgba16 && options.rgba16.length >= pixelCount * 4) {
+    for (let i = 3; i < pixelCount * 4; i += 4) {
+      if (options.rgba16[i] < 65535) {
+        hasAlpha = true;
+        break;
+      }
+    }
+  } else {
+    for (let i = 3; i < pixelCount * 4; i += 4) {
+      if (rgba[i] < 255) {
+        hasAlpha = true;
+        break;
+      }
+    }
+  }
+  const samplesPerPixel: 3 | 4 = hasAlpha ? 4 : 3;
+  const rowBytes = width * samplesPerPixel * bytesPerSample;
+  const pixelBytes = height * rowBytes;
+
+  const targetStripBytes = 256 * 1024;
+  const rowsPerStrip = Math.max(1, Math.min(height, Math.floor(targetStripBytes / Math.max(1, rowBytes))));
+  const stripCount = Math.max(1, Math.ceil(height / rowsPerStrip));
+
+  const bitsData = new Uint8Array(samplesPerPixel * 2);
   const bitsDv = new DataView(bitsData.buffer);
-  for (let i = 0; i < 4; i++) bitsDv.setUint16(i * 2, bitDepth, true);
+  for (let i = 0; i < samplesPerPixel; i++) bitsDv.setUint16(i * 2, bitDepth, true);
+
+  const stripOffsetsData = stripCount > 1 ? new Uint8Array(stripCount * 4) : null;
+  const stripCountsData = stripCount > 1 ? new Uint8Array(stripCount * 4) : null;
+  const stripCountsDv = stripCountsData ? new DataView(stripCountsData.buffer) : null;
+  if (stripCountsDv) {
+    for (let s = 0; s < stripCount; s++) {
+      const stripRows = Math.min(rowsPerStrip, height - s * rowsPerStrip);
+      stripCountsDv.setUint32(s * 4, stripRows * rowBytes, true);
+    }
+  }
 
   const ifd0Tags: TiffTagEntry[] = [
     { tag: 256, type: 4, count: 1, inlineValue: width }, // ImageWidth
     { tag: 257, type: 4, count: 1, inlineValue: height }, // ImageLength
-    { tag: 258, type: 3, count: 4, data: bitsData }, // BitsPerSample
+    { tag: 258, type: 3, count: samplesPerPixel, data: bitsData }, // BitsPerSample
     { tag: 259, type: 3, count: 1, inlineValue: 1 }, // Compression = None
     { tag: 262, type: 3, count: 1, inlineValue: 2 }, // PhotometricInterpretation = RGB
-    { tag: 273, type: 4, count: 1, inlineValue: 0 }, // StripOffsets (patched below)
-    { tag: 277, type: 3, count: 1, inlineValue: 4 }, // SamplesPerPixel = 4
-    { tag: 278, type: 4, count: 1, inlineValue: height }, // RowsPerStrip
-    { tag: 279, type: 4, count: 1, inlineValue: pixelBytes }, // StripByteCounts
+    stripOffsetsData
+      ? { tag: 273, type: 4, count: stripCount, data: stripOffsetsData }
+      : { tag: 273, type: 4, count: 1, inlineValue: 0 }, // StripOffsets
+    { tag: 277, type: 3, count: 1, inlineValue: samplesPerPixel }, // SamplesPerPixel
+    { tag: 278, type: 4, count: 1, inlineValue: rowsPerStrip }, // RowsPerStrip
+    stripCountsData
+      ? { tag: 279, type: 4, count: stripCount, data: stripCountsData }
+      : { tag: 279, type: 4, count: 1, inlineValue: pixelBytes }, // StripByteCounts
     { tag: 282, type: 5, count: 1, data: rationalLe(cleanDpi, 1) }, // XResolution
     { tag: 283, type: 5, count: 1, data: rationalLe(cleanDpi, 1) }, // YResolution
     { tag: 296, type: 3, count: 1, inlineValue: 2 }, // ResolutionUnit = Inch
   ];
+
+  if (hasAlpha) {
+    // Tag 338 ExtraSamples = 2 (Unassociated alpha)
+    ifd0Tags.push({ tag: 338, type: 3, count: 1, inlineValue: 2 });
+  }
 
   let exifSubTags: TiffTagEntry[] = [];
   let gpsSubTags: TiffTagEntry[] = [];
@@ -1141,7 +1339,6 @@ export function encodeRgbaToTiffBuffer(
     ifd0Tags.find((t) => t.tag === 34853)!.inlineValue = gpsIfdOff;
   }
 
-  // Compute out-of-line data sizes first so StripOffsets points right after metadata
   const tmp0 = serializeIfdBlock(ifd0Tags, ifd0Off, dataAreaOff);
   const tmpExif =
     exifSubTags.length > 0
@@ -1152,9 +1349,18 @@ export function encodeRgbaToTiffBuffer(
       ? serializeIfdBlock(gpsSubTags, gpsIfdOff, tmpExif.nextOffset)
       : { ifdBytes: new Uint8Array(0), extraBytes: new Uint8Array(0), nextOffset: tmpExif.nextOffset };
 
-  // Align pixel data start to even boundary
   const pixelOffset = (tmpGps.nextOffset + 1) & ~1;
-  ifd0Tags.find((t) => t.tag === 273)!.inlineValue = pixelOffset;
+  if (stripOffsetsData) {
+    const offDv = new DataView(stripOffsetsData.buffer);
+    let curOff = pixelOffset;
+    for (let s = 0; s < stripCount; s++) {
+      offDv.setUint32(s * 4, curOff, true);
+      const stripRows = Math.min(rowsPerStrip, height - s * rowsPerStrip);
+      curOff += stripRows * rowBytes;
+    }
+  } else {
+    ifd0Tags.find((t) => t.tag === 273)!.inlineValue = pixelOffset;
+  }
 
   const final0 = serializeIfdBlock(ifd0Tags, ifd0Off, dataAreaOff);
 
@@ -1177,18 +1383,179 @@ export function encodeRgbaToTiffBuffer(
   extraCursor += tmpExif.extraBytes.length;
   bytes.set(tmpGps.extraBytes, extraCursor);
 
+  return {
+    buf,
+    view,
+    bytes,
+    bitDepth,
+    samplesPerPixel,
+    pixelOffset,
+    rowBytes,
+    rowsPerStrip,
+    stripCount,
+  };
+}
+
+function writeTiffPixelRows(
+  rgba: Uint8ClampedArray,
+  bytes: Uint8Array,
+  view: DataView,
+  width: number,
+  startRow: number,
+  rowCount: number,
+  bitDepth: 8 | 16,
+  samplesPerPixel: 3 | 4,
+  pixelOffset: number,
+  rowBytes: number,
+  rgba16?: Uint16Array
+): void {
+  const startPixel = startRow * width;
+  const endPixel = (startRow + rowCount) * width;
+  let outPos = pixelOffset + startRow * rowBytes;
+
   if (bitDepth === 8) {
-    bytes.set(rgba, pixelOffset);
-  } else {
-    const totalComponents = width * height * 4;
-    let outPos = pixelOffset;
-    for (let i = 0; i < totalComponents; i++) {
-      view.setUint16(outPos, rgba[i] * 257, true);
-      outPos += 2;
+    if (rgba16 && rgba16.length >= endPixel * 4) {
+      if (samplesPerPixel === 4) {
+        for (let c = startPixel * 4; c < endPixel * 4; c++) {
+          bytes[outPos++] = rgba16[c] >> 8;
+        }
+      } else {
+        for (let p = startPixel; p < endPixel; p++) {
+          const s = p * 4;
+          bytes[outPos] = rgba16[s] >> 8;
+          bytes[outPos + 1] = rgba16[s + 1] >> 8;
+          bytes[outPos + 2] = rgba16[s + 2] >> 8;
+          outPos += 3;
+        }
+      }
+      return;
     }
+    if (samplesPerPixel === 4) {
+      const byteStart = startPixel * 4;
+      const byteEnd = endPixel * 4;
+      bytes.set(rgba.subarray(byteStart, byteEnd), outPos);
+    } else {
+      for (let p = startPixel; p < endPixel; p++) {
+        const s = p * 4;
+        bytes[outPos] = rgba[s];
+        bytes[outPos + 1] = rgba[s + 1];
+        bytes[outPos + 2] = rgba[s + 2];
+        outPos += 3;
+      }
+    }
+    return;
   }
 
-  return buf;
+  if (rgba16 && rgba16.length >= endPixel * 4) {
+    if (samplesPerPixel === 4) {
+      const startComp = startPixel * 4;
+      const endComp = endPixel * 4;
+      for (let c = startComp; c < endComp; c++) {
+        view.setUint16(outPos, rgba16[c], true);
+        outPos += 2;
+      }
+    } else {
+      for (let p = startPixel; p < endPixel; p++) {
+        const s = p * 4;
+        view.setUint16(outPos, rgba16[s], true);
+        view.setUint16(outPos + 2, rgba16[s + 1], true);
+        view.setUint16(outPos + 4, rgba16[s + 2], true);
+        outPos += 6;
+      }
+    }
+    return;
+  }
+
+  if (samplesPerPixel === 4) {
+    const startComp = startPixel * 4;
+    const endComp = endPixel * 4;
+    for (let c = startComp; c < endComp; c++) {
+      view.setUint16(outPos, rgba[c] * 257, true);
+      outPos += 2;
+    }
+  } else {
+    for (let p = startPixel; p < endPixel; p++) {
+      const s = p * 4;
+      view.setUint16(outPos, rgba[s] * 257, true);
+      view.setUint16(outPos + 2, rgba[s + 1] * 257, true);
+      view.setUint16(outPos + 4, rgba[s + 2] * 257, true);
+      outPos += 6;
+    }
+  }
+}
+
+/**
+ * Encodes RGBA pixel data into an uncompressed multi-strip baseline TIFF ArrayBuffer
+ * supporting 8-bit or 16-bit container output (true 16-bit when `rgba16` is supplied),
+ * compact RGB (opaque) or RGBA + ExtraSamples=2, DPI, optional ICC (tag 34675) & EXIF/GPS IFDs.
+ */
+export function encodeRgbaToTiffBuffer(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  options: TiffEncodeOptions
+): ArrayBuffer {
+  const layout = buildTiffHeaderAndLayout(rgba, width, height, options);
+  writeTiffPixelRows(
+    rgba,
+    layout.bytes,
+    layout.view,
+    width,
+    0,
+    height,
+    layout.bitDepth,
+    layout.samplesPerPixel,
+    layout.pixelOffset,
+    layout.rowBytes,
+    options.rgba16
+  );
+  return layout.buf;
+}
+
+/**
+ * Asynchronous multi-strip TIFF encoder that yields periodically to keep UI responsive
+ * and honors AbortSignal cancellation during 45MP–60MP exports (LC-19).
+ */
+export async function encodeRgbaToTiffBufferAsync(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  options: TiffEncodeOptions & {
+    signal?: AbortSignal;
+    onProgress?: (fraction: number) => void;
+  }
+): Promise<ArrayBuffer> {
+  if (options.signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+  const layout = buildTiffHeaderAndLayout(rgba, width, height, options);
+  const { stripCount, rowsPerStrip } = layout;
+
+  for (let s = 0; s < stripCount; s++) {
+    if (options.signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    const startRow = s * rowsPerStrip;
+    const rowCount = Math.min(rowsPerStrip, height - startRow);
+    writeTiffPixelRows(
+      rgba,
+      layout.bytes,
+      layout.view,
+      width,
+      startRow,
+      rowCount,
+      layout.bitDepth,
+      layout.samplesPerPixel,
+      layout.pixelOffset,
+      layout.rowBytes,
+      options.rgba16
+    );
+    options.onProgress?.((s + 1) / stripCount);
+    if (stripCount > 1 && (s + 1) % 8 === 0 && s + 1 < stripCount) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    }
+  }
+  return layout.buf;
 }
 
 export { u16Le, u32Le };

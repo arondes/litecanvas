@@ -1,7 +1,10 @@
+import { memoryBudgetCoordinator } from '../engine/memoryBudget';
+
 export const RAW_BITMAP_URI_PREFIX = 'litecanvas-bitmap://';
 
 interface RegisteredRawBitmapEntry {
   bitmap: ImageBitmap;
+  rgba16?: Uint16Array;
   thumbnailDataUrl: string;
   width: number;
   height: number;
@@ -40,7 +43,10 @@ export function bitmapToSmallDataUrl(
   return canvas.toDataURL('image/jpeg', quality);
 }
 
-export function registerRawImageBitmap(bitmap: ImageBitmap): {
+export function registerRawImageBitmap(
+  bitmap: ImageBitmap,
+  rgba16?: Uint16Array
+): {
   uri: string;
   thumbnailDataUrl: string;
   width: number;
@@ -54,10 +60,12 @@ export function registerRawImageBitmap(bitmap: ImageBitmap): {
   const thumbnailDataUrl = bitmapToSmallDataUrl(bitmap, 160, 0.78);
   rawBitmapRegistry.set(uri, {
     bitmap,
+    ...(rgba16 ? { rgba16 } : {}),
     thumbnailDataUrl,
     width: bitmap.width,
     height: bitmap.height,
   });
+  memoryBudgetCoordinator.enforce();
   return {
     uri,
     thumbnailDataUrl,
@@ -69,6 +77,20 @@ export function registerRawImageBitmap(bitmap: ImageBitmap): {
 export function getRegisteredRawBitmap(uri: string | null | undefined): ImageBitmap | null {
   if (!uri || !isRawBitmapUri(uri)) return null;
   return rawBitmapRegistry.get(uri)?.bitmap ?? null;
+}
+
+export function getRegisteredRaw16Buffer(
+  uri: string | null | undefined
+): { rgba16: Uint16Array; width: number; height: number } | null {
+  if (!uri || !isRawBitmapUri(uri)) return null;
+  const entry = rawBitmapRegistry.get(uri);
+  if (!entry?.rgba16) return null;
+  return { rgba16: entry.rgba16, width: entry.width, height: entry.height };
+}
+
+export function hasRegisteredRaw16Buffer(uri: string | null | undefined): boolean {
+  if (!uri || !isRawBitmapUri(uri)) return false;
+  return Boolean(rawBitmapRegistry.get(uri)?.rgba16);
 }
 
 export function getRegisteredRawThumbnail(uri: string | null | undefined): string {
@@ -145,6 +167,64 @@ async function fallbackRgbaToPngBlobUrl(
   return URL.createObjectURL(blob);
 }
 
+export function estimateRawBitmapRegistryBytes(): number {
+  let total = 0;
+  for (const entry of rawBitmapRegistry.values()) {
+    total += entry.width * entry.height * 4;
+    if (entry.rgba16) {
+      total += entry.rgba16.byteLength;
+    }
+  }
+  return total;
+}
+
+memoryBudgetCoordinator.register({
+  id: 'raw-bitmaps',
+  priority: 100, // Keep live asset bitmaps until explicit close/orphan GC
+  getBytes: estimateRawBitmapRegistryBytes,
+  reclaimToBytes: (targetBytes) => {
+    let cur = estimateRawBitmapRegistryBytes();
+    if (cur <= targetBytes) return cur;
+    for (const entry of rawBitmapRegistry.values()) {
+      if (cur <= targetBytes) break;
+      if (entry.rgba16) {
+        cur -= entry.rgba16.byteLength;
+        entry.rgba16 = undefined;
+      }
+    }
+    return cur;
+  },
+});
+
+export async function bitmapToLosslessPngBytes(
+  source: ImageBitmap
+): Promise<Uint8Array | null> {
+  if (!source || !source.width || !source.height) return null;
+  if (typeof OffscreenCanvas !== 'undefined') {
+    const canvas = new OffscreenCanvas(source.width, source.height);
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.drawImage(source, 0, 0);
+      const blob = await canvas.convertToBlob({ type: 'image/png' });
+      return new Uint8Array(await blob.arrayBuffer());
+    }
+  }
+  if (typeof document !== 'undefined') {
+    const canvas = document.createElement('canvas');
+    canvas.width = source.width;
+    canvas.height = source.height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(source, 0, 0);
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob((out) => resolve(out), 'image/png')
+    );
+    if (!blob) return null;
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+  return null;
+}
+
 /**
  * Converts raw decoded RGBA pixels directly into a GPU-upload-ready ImageBitmap
  * registered under a `litecanvas-bitmap://` URI, completely bypassing intermediate
@@ -154,7 +234,8 @@ async function fallbackRgbaToPngBlobUrl(
 export async function registerRawRgbaAsBitmap(
   rgba: Uint8Array,
   width: number,
-  height: number
+  height: number,
+  rgba16?: Uint16Array
 ): Promise<{
   uri: string;
   imageBitmap?: ImageBitmap;
@@ -168,7 +249,7 @@ export async function registerRawRgbaAsBitmap(
   if (typeof createImageBitmap === 'function' && typeof ImageData === 'function') {
     const imgData = new ImageData(clamped, width, height);
     const bitmap = await createImageBitmap(imgData);
-    const reg = registerRawImageBitmap(bitmap);
+    const reg = registerRawImageBitmap(bitmap, rgba16);
     return {
       uri: reg.uri,
       imageBitmap: bitmap,

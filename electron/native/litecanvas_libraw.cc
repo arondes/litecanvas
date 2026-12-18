@@ -264,6 +264,16 @@ napi_value BuildExifObject(napi_env env, const LibRaw& raw) {
   if (!preMul.empty()) napi_set_named_property(env, rawParams, "daylightMultipliers", MakeString(env, preMul));
   if (color.black > 0) napi_set_named_property(env, rawParams, "blackLevel", MakeString(env, std::to_string(color.black)));
   if (color.maximum > 0) napi_set_named_property(env, rawParams, "whiteLevel", MakeString(env, std::to_string(color.maximum)));
+  if (color.ExifColorSpace > 0) {
+    napi_set_named_property(env, rawParams, "exifColorSpace", MakeInt32(env, color.ExifColorSpace));
+    std::string csName = "sRGB";
+    if (color.ExifColorSpace == 2) csName = "Adobe RGB";
+    else if (color.ExifColorSpace == 65535) csName = "未校准 (RAW 原生色域)";
+    napi_set_named_property(env, rawParams, "colorSpace", MakeString(env, csName));
+  }
+  if (color.profile_length > 0) {
+    napi_set_named_property(env, rawParams, "colorSpace", MakeString(env, "Embedded ICC Profile"));
+  }
 
   napi_set_named_property(env, exifObj, "rawParams", rawParams);
   return exifObj;
@@ -288,6 +298,7 @@ napi_value DecodeRawFileSync(napi_env env, napi_callback_info info) {
   filePath.resize(strLen);
 
   bool requestedHalfSize = false;
+  bool requestedAutoBright = true;
   if (argc >= 2 && argv[1] != nullptr) {
     napi_valuetype optType = napi_undefined;
     if (napi_typeof(env, argv[1], &optType) == napi_ok && optType == napi_object) {
@@ -296,6 +307,13 @@ napi_value DecodeRawFileSync(napi_env env, napi_callback_info info) {
         bool hv = false;
         if (napi_get_value_bool(env, halfVal, &hv) == napi_ok) {
           requestedHalfSize = hv;
+        }
+      }
+      napi_value abVal = nullptr;
+      if (napi_get_named_property(env, argv[1], "autoBright", &abVal) == napi_ok) {
+        bool ab = false;
+        if (napi_get_value_bool(env, abVal, &ab) == napi_ok) {
+          requestedAutoBright = ab;
         }
       }
     }
@@ -319,7 +337,7 @@ napi_value DecodeRawFileSync(napi_env env, napi_callback_info info) {
   raw.imgdata.params.output_color = 1;
   raw.imgdata.params.output_bps = 8;
   raw.imgdata.params.user_qual = 3; // AHD multi-threaded with OpenMP
-  raw.imgdata.params.no_auto_bright = 0;
+  raw.imgdata.params.no_auto_bright = requestedAutoBright ? 0 : 1;
   bool usedHalf = requestedHalfSize;
   if (requestedHalfSize) {
     raw.imgdata.params.half_size = 1;

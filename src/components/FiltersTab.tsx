@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Ban, Trash2 } from 'lucide-react';
+import { Ban, Dices, Trash2 } from 'lucide-react';
 import {
   type CachedImageSource,
   isImageSourceReady,
@@ -70,25 +70,50 @@ export const FiltersTab: React.FC<FiltersTabProps> = ({
   const activePresetId = imageLayer.filter.presetId;
   const intensity = imageLayer.filter.intensity;
 
+  const handleRandomFilter = () => {
+    const pool = filteredPresets.length > 1 ? filteredPresets : presets;
+    if (pool.length === 0) return;
+    const candidates = pool.filter((p) => p.id !== activePresetId);
+    const pickPool = candidates.length > 0 ? candidates : pool;
+    const chosen = pickPool[Math.floor(Math.random() * pickPool.length)];
+    const randomIntensity = Math.floor(75 + Math.random() * 26); // 75..100%
+    onChangeFilter(
+      {
+        presetId: chosen.id,
+        intensity: randomIntensity,
+      },
+      `随机滤镜灵感: ${chosen.name}`
+    );
+  };
+
   return (
     <div className="flex flex-col h-full">
       {/* Intensity & Clear Bar */}
       <div className="px-3.5 py-2.5 border-b border-white/[0.08] space-y-2 shrink-0">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2">
           <label htmlFor="filter-intensity" className="text-xs font-medium text-[#E4E7EC]">
             滤镜强度
           </label>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
             <span className="font-mono-tabular text-xs text-[#D0D5DD]">
               {activePresetId ? `${intensity}%` : '未应用'}
             </span>
+            <button
+              type="button"
+              onClick={handleRandomFilter}
+              title="随机尝试一款滤镜并自动匹配自然强度"
+              className="px-1.5 py-0.5 text-[11px] rounded bg-blue-500/20 hover:bg-blue-500/30 text-blue-300 border border-blue-500/30 flex items-center gap-1 whitespace-nowrap"
+            >
+              <Dices className="w-3 h-3" />
+              <span>随机滤镜</span>
+            </button>
             {activePresetId && (
               <button
                 type="button"
                 onClick={() =>
                   onChangeFilter({ presetId: null, intensity: 100 }, '清除滤镜')
                 }
-                className="px-1.5 py-0.5 text-[11px] rounded bg-[#23262F] hover:bg-[#2C303B] text-[#D0D5DD] flex items-center gap-1"
+                className="px-1.5 py-0.5 text-[11px] rounded bg-[#23262F] hover:bg-[#2C303B] text-[#D0D5DD] flex items-center gap-1 whitespace-nowrap"
               >
                 <Ban className="w-3 h-3" />
                 <span>原图</span>

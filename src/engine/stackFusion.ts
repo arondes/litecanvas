@@ -1069,3 +1069,151 @@ export function renderAlignmentOverlayPreview(
 }
 
 export type StackSampleSequenceInput = StackPixelFrame[];
+
+export interface StackTileParams {
+  mode: 'focus' | 'hdr' | 'denoise' | 'blend';
+  focusParams: FocusFusionParams;
+  hdrParams: HdrFusionParams;
+  denoiseParams: DenoiseFusionParams;
+  blendParams: PixelBlendParams;
+}
+
+export function computeSafeStackTileHeight(
+  roiWidth: number,
+  roiHeight: number,
+  frameCount: number,
+  mode: 'focus' | 'hdr' | 'denoise' | 'blend',
+  maxWorkingBytes = Math.floor(MAX_STACK_MEMORY_BYTES * 0.48)
+): number {
+  const safeW = Math.max(1, Math.round(roiWidth));
+  const safeH = Math.max(1, Math.round(roiHeight));
+  const n = Math.max(1, Math.round(frameCount));
+  const perPixel = mode === 'focus' || mode === 'hdr' ? n * 44 + 32 : n * 4 + 20;
+  const maxRows = Math.max(32, Math.floor(maxWorkingBytes / Math.max(1, safeW * perPixel)));
+  return Math.min(safeH, Math.max(64, maxRows));
+}
+
+export function assertStackOutputMemoryBudget(outW: number, outH: number): void {
+  const outBytes = Math.max(0, Math.round(outW)) * Math.max(0, Math.round(outH)) * 4;
+  if (outBytes > MAX_STACK_MEMORY_BYTES) {
+    const outMb = Math.round(outBytes / (1024 * 1024));
+    throw new RangeError(
+      `输出图像预计缓冲区约 ${outMb} MB，超过单图安全上限 512 MB。请裁剪输出区域或降低输入分辨率。`
+    );
+  }
+}
+
+export function fuseAlignedTile(
+  frames: AlignedFrameBuffer[],
+  width: number,
+  height: number,
+  referenceIndex: number,
+  params: StackTileParams
+): StackFusionOutput {
+  if (params.mode === 'focus') {
+    return fuseFocusStack(frames, width, height, params.focusParams);
+  }
+  if (params.mode === 'hdr') {
+    return fuseHdrExposure(frames, width, height, referenceIndex, params.hdrParams);
+  }
+  if (params.mode === 'denoise') {
+    return fuseDenoiseStack(frames, width, height, referenceIndex, params.denoiseParams);
+  }
+  return fusePixelBlend(frames, width, height, params.blendParams);
+}
+
+export async function fuseStackTiled(options: {
+  fullWidth: number;
+  fullHeight: number;
+  cropRect: CropRect;
+  frameCount: number;
+  referenceIndex: number;
+  params: StackTileParams;
+  fetchTileFrames?: (
+    extX: number,
+    extY: number,
+    extW: number,
+    extH: number
+  ) => Promise<AlignedFrameBuffer[]>;
+  fuseTile?: (
+    frames: AlignedFrameBuffer[],
+    width: number,
+    height: number,
+    referenceIndex: number,
+    params: StackTileParams
+  ) => Promise<StackFusionOutput>;
+  processTile?: (
+    extX: number,
+    extY: number,
+    extW: number,
+    extH: number
+  ) => Promise<StackFusionOutput>;
+  onProgress?: (fraction: number) => void;
+}): Promise<{ rgba: Uint8ClampedArray; width: number; height: number; exposureWarning?: string }> {
+  const cropX = clampVal(Math.round(options.cropRect.x), 0, Math.max(0, options.fullWidth - 1));
+  const cropY = clampVal(Math.round(options.cropRect.y), 0, Math.max(0, options.fullHeight - 1));
+  const cropW = clampVal(Math.round(options.cropRect.width), 1, options.fullWidth - cropX);
+  const cropH = clampVal(Math.round(options.cropRect.height), 1, options.fullHeight - cropY);
+
+  assertStackOutputMemoryBudget(cropW, cropH);
+
+  const runTileFuse =
+    options.fuseTile ??
+    (async (frames, w, h, refIdx, p) => fuseAlignedTile(frames, w, h, refIdx, p));
+
+  const needsHalo = options.params.mode === 'focus' || options.params.mode === 'hdr';
+  const tileBodyH = computeSafeStackTileHeight(
+    cropW,
+    cropH,
+    options.frameCount,
+    options.params.mode
+  );
+  const isSingleTile = tileBodyH >= cropH;
+  const halo = isSingleTile || !needsHalo ? 0 : 24;
+
+  const outRgba = new Uint8ClampedArray(cropW * cropH * 4);
+  let exposureWarning: string | undefined;
+
+  for (let localY = 0; localY < cropH; localY += tileBodyH) {
+    const bandH = Math.min(tileBodyH, cropH - localY);
+    const absY = cropY + localY;
+    const extX0 = Math.max(0, cropX - halo);
+    const extY0 = Math.max(0, absY - halo);
+    const extX1 = Math.min(options.fullWidth, cropX + cropW + halo);
+    const extY1 = Math.min(options.fullHeight, absY + bandH + halo);
+    const extW = extX1 - extX0;
+    const extH = extY1 - extY0;
+
+    let fusedTile: StackFusionOutput;
+    if (options.processTile) {
+      fusedTile = await options.processTile(extX0, extY0, extW, extH);
+    } else if (options.fetchTileFrames) {
+      const tileFrames = await options.fetchTileFrames(extX0, extY0, extW, extH);
+      fusedTile = await runTileFuse(
+        tileFrames,
+        extW,
+        extH,
+        options.referenceIndex,
+        options.params
+      );
+    } else {
+      throw new Error('fuseStackTiled 缺少 processTile 或 fetchTileFrames 回调');
+    }
+    if (fusedTile.exposureWarning && !exposureWarning) {
+      exposureWarning = fusedTile.exposureWarning;
+    }
+
+    const innerX = cropX - extX0;
+    const innerY = absY - extY0;
+    for (let row = 0; row < bandH; row++) {
+      const srcOffset = ((innerY + row) * extW + innerX) * 4;
+      const dstOffset = ((localY + row) * cropW) * 4;
+      outRgba.set(fusedTile.rgba.subarray(srcOffset, srcOffset + cropW * 4), dstOffset);
+    }
+
+    options.onProgress?.(Math.min(1, (localY + bandH) / Math.max(1, cropH)));
+  }
+
+  return { rgba: outRgba, width: cropW, height: cropH, exposureWarning };
+}
+

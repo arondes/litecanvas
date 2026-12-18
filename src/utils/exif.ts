@@ -1,7 +1,13 @@
-import type { ExifMetadata, RawDecodeEngine, RawPipelineStage } from '../types/editor';
-import { decodeRawInBrowserWorker } from './rawDecoder';
+import type { ExifMetadata, RawDecodeEngine, RawDevelopConfig, RawPipelineStage } from '../types/editor';
+import { DEFAULT_RAW_DEVELOP, mapDemosaicToLibRawQual } from '../engine/adjustments';
+import {
+  decodeRawInBrowserWorker,
+  MAX_RAW_FILE_BYTES,
+  type BrowserRawDecodeProgress,
+} from './rawDecoder';
 import { getRegisteredRawBitmap, isRawBitmapUri, registerRawRgbaAsBitmap } from './rawBitmapCache';
 
+export const MAX_IMAGE_FILE_BYTES = MAX_RAW_FILE_BYTES;
 const RAW_EXTENSIONS = ['.nef', '.arw', '.cr2', '.cr3', '.raf', '.dng', '.orf', '.rw2', '.pef'];
 
 export function isRawFileName(fileName: string): boolean {
@@ -405,7 +411,12 @@ export function parseExifFromBuffer(buffer: ArrayBuffer): ParsedExifResult {
   const whiteBalanceMode = wbTag === 0 ? '自动白平衡' : wbTag === 1 ? '手动白平衡' : undefined;
   const expProgTag = typeof tags[0x8822] === 'number' ? (tags[0x8822] as number) : undefined;
   const meteringTag = typeof tags[0x9207] === 'number' ? (tags[0x9207] as number) : undefined;
-  const colorSpaceTag = typeof tags[0xa001] === 'number' ? (tags[0xa001] as number) : undefined;
+  const colorSpaceTag =
+    typeof subTags[0xa001] === 'number'
+      ? (subTags[0xa001] as number)
+      : typeof tags[0xa001] === 'number'
+        ? (tags[0xa001] as number)
+        : undefined;
 
   const sensorWidth = typeof subTags[0x0100] === 'number' ? (subTags[0x0100] as number) : undefined;
   const sensorHeight = typeof subTags[0x0101] === 'number' ? (subTags[0x0101] as number) : undefined;
@@ -431,9 +442,12 @@ export function parseExifFromBuffer(buffer: ArrayBuffer): ParsedExifResult {
   if (meteringTag && METERING_MODE_LABELS[meteringTag]) {
     rawParams.meteringMode = METERING_MODE_LABELS[meteringTag];
   }
-  if (colorSpaceTag === 1) rawParams.colorSpace = 'sRGB';
+  if (colorSpaceTag === 1) rawParams.colorSpace = 'sRGB IEC61966-2.1';
   else if (colorSpaceTag === 2) rawParams.colorSpace = 'Adobe RGB';
   else if (colorSpaceTag === 0xffff) rawParams.colorSpace = '未校准 (RAW 原生色域)';
+  else if (subTags[0x8773] !== undefined || tags[0x8773] !== undefined) {
+    rawParams.colorSpace = 'Embedded ICC Profile';
+  }
 
   const hasRawParams = Object.keys(rawParams).length > 0;
 
@@ -571,6 +585,87 @@ export function findLargestEmbeddedJpeg(
   return null;
 }
 
+/**
+ * Bounded sliced embedded-JPEG scanner for large RAW files: avoids loading an entire
+ * 100–500 MB RAW file into RAM just to locate the embedded preview stream (LC-16).
+ */
+export async function findLargestEmbeddedJpegInFile(
+  file: Blob,
+  options?: { maxScanBytes?: number; maxJpegBytes?: number; chunkBytes?: number }
+): Promise<{ blob: Blob; width: number; height: number } | null> {
+  if (file.size <= 0) return null;
+  if (file.size <= 32 * 1024 * 1024) {
+    const buf = await file.arrayBuffer();
+    return findLargestEmbeddedJpeg(buf);
+  }
+
+  const maxScanBytes = Math.min(file.size, options?.maxScanBytes ?? 160 * 1024 * 1024);
+  const maxJpegBytes = options?.maxJpegBytes ?? 28 * 1024 * 1024;
+  const chunkBytes = options?.chunkBytes ?? 4 * 1024 * 1024;
+
+  let best: { start: number; end: number; width: number; height: number } | null = null;
+  let cursor = 0;
+
+  while (cursor < maxScanBytes - 4) {
+    const readEnd = Math.min(maxScanBytes, cursor + chunkBytes);
+    const chunkBuf = await file.slice(cursor, readEnd).arrayBuffer();
+    const bytes = new Uint8Array(chunkBuf);
+    let advanced = false;
+
+    for (let i = 0; i < bytes.length - 4; i++) {
+      if (bytes[i] === 0xff && bytes[i + 1] === 0xd8 && bytes[i + 2] === 0xff) {
+        const absStart = cursor + i;
+        let parsed = inspectJpegStreamAt(bytes, i);
+        if (!parsed && absStart + maxJpegBytes > cursor + bytes.length) {
+          const spanEnd = Math.min(file.size, absStart + maxJpegBytes);
+          const spanBuf = await file.slice(absStart, spanEnd).arrayBuffer();
+          const localParsed = inspectJpegStreamAt(new Uint8Array(spanBuf), 0);
+          if (localParsed) {
+            parsed = {
+              start: absStart,
+              end: absStart + localParsed.end,
+              width: localParsed.width,
+              height: localParsed.height,
+            };
+          }
+        } else if (parsed) {
+          parsed = {
+            start: cursor + parsed.start,
+            end: cursor + parsed.end,
+            width: parsed.width,
+            height: parsed.height,
+          };
+        }
+
+        if (parsed) {
+          if (!best || parsed.width * parsed.height > best.width * best.height) {
+            best = parsed;
+          }
+          if (parsed.end > cursor + bytes.length) {
+            cursor = parsed.end;
+            advanced = true;
+            break;
+          }
+          i = Math.max(i, parsed.end - cursor - 1);
+        }
+      }
+    }
+
+    if (!advanced) {
+      cursor = readEnd >= maxScanBytes ? readEnd : Math.max(cursor + 1, readEnd - 16);
+    }
+  }
+
+  if (best && best.width > 0 && best.height > 0) {
+    return {
+      blob: new Blob([file.slice(best.start, best.end)], { type: 'image/jpeg' }),
+      width: best.width,
+      height: best.height,
+    };
+  }
+  return null;
+}
+
 function blobToDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -617,6 +712,9 @@ export async function loadFastEmbeddedRawPreview(
   exif: ExifMetadata;
 } | null> {
   if (!isRawFileName(file.name)) return null;
+  if (!Number.isFinite(file.size) || file.size <= 0 || file.size > MAX_IMAGE_FILE_BYTES) {
+    return null;
+  }
   const desktop = typeof window !== 'undefined' ? window.litecanvasDesktop : undefined;
   const candidatePath =
     (desktop?.getFilePath && desktop.getFilePath(file)) || file.path || undefined;
@@ -659,8 +757,8 @@ export async function loadFastEmbeddedRawPreview(
             width: sensorW || preview.width,
             height: sensorH || preview.height,
             bitDepth: parsedExif.exif.bitDepth ?? 14,
-            colorProfile: 'sRGB IEC61966-2.1',
             ...parsedExif.exif,
+            colorProfile: parsedExif.exif.colorProfile || parsedExif.exif.rawParams?.colorSpace || 'sRGB IEC61966-2.1',
             rawParams: {
               rawFormat: extUpper,
               decodeEngine: 'embedded-preview',
@@ -705,8 +803,8 @@ export async function loadFastEmbeddedRawPreview(
       width: sensorW || largest.width,
       height: sensorH || largest.height,
       bitDepth: parsedExif.exif.bitDepth ?? 14,
-      colorProfile: 'sRGB IEC61966-2.1',
       ...parsedExif.exif,
+      colorProfile: parsedExif.exif.colorProfile || parsedExif.exif.rawParams?.colorSpace || 'sRGB IEC61966-2.1',
       rawParams: {
         rawFormat: extUpper,
         decodeEngine: 'embedded-preview',
@@ -725,7 +823,12 @@ export async function loadFastEmbeddedRawPreview(
  */
 export async function loadLocalImageFile(
   file: File & { path?: string },
-  options?: { rawHalfSize?: boolean | 'auto' }
+  options?: {
+    rawHalfSize?: boolean | 'auto';
+    rawDevelop?: RawDevelopConfig;
+    signal?: AbortSignal;
+    onProgress?: (progress: BrowserRawDecodeProgress) => void;
+  }
 ): Promise<{
   dataUrl: string;
   imageBitmap?: ImageBitmap;
@@ -738,8 +841,21 @@ export async function loadLocalImageFile(
   warning?: string;
   exif: ExifMetadata;
 }> {
+  if (options?.signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
   const lowerName = file.name.toLowerCase();
   const isRaw = RAW_EXTENSIONS.some((ext) => lowerName.endsWith(ext));
+  if (!Number.isFinite(file.size) || file.size <= 0) {
+    throw new RangeError(`文件 "${file.name}" 内容为空或大小无效`);
+  }
+  if (file.size > MAX_IMAGE_FILE_BYTES) {
+    const sizeMb = Math.round(file.size / (1024 * 1024));
+    throw new RangeError(
+      `文件 "${file.name}" 超出安全大小限制 (${sizeMb} MB > 512 MB)`
+    );
+  }
+  const dev = options?.rawDevelop ?? DEFAULT_RAW_DEVELOP;
   const desktop = typeof window !== 'undefined' ? window.litecanvasDesktop : undefined;
   const candidatePath =
     (desktop?.getFilePath && desktop.getFilePath(file)) || file.path || undefined;
@@ -760,13 +876,22 @@ export async function loadLocalImageFile(
 
   if (isRaw && desktop?.decodeRaw && realPath) {
     try {
-      const decoded = await desktop.decodeRaw(
-        realPath,
-        typeof options?.rawHalfSize === 'boolean'
-          ? { halfSize: options.rawHalfSize }
-          : undefined
-      );
+      options?.onProgress?.({
+        percent: 18,
+        stageLabel: '正在调用桌面端原生多线程 RAW 引擎',
+      });
+      const decoded = await desktop.decodeRaw(realPath, {
+        ...(typeof options?.rawHalfSize === 'boolean' ? { halfSize: options.rawHalfSize } : {}),
+        autoBright: !dev.neutralBaseline,
+      });
+      if (options?.signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
       if (decoded) {
+        options?.onProgress?.({
+          percent: 82,
+          stageLabel: `正在生成 GPU 位图缓冲 (${decoded.width}×${decoded.height})`,
+        });
         const extUpper = (file.name.split('.').pop() || 'RAW').toUpperCase();
         const formatLabel = `RAW (${extUpper})`;
         const headerSlice = await file.slice(0, Math.min(file.size, 2 * 1024 * 1024)).arrayBuffer();
@@ -813,15 +938,27 @@ export async function loadLocalImageFile(
             fileSizeBytes: file.size,
             width: decoded.width,
             height: decoded.height,
-            colorProfile: 'sRGB IEC61966-2.1',
             ...parsedExif.exif,
             ...(decoded.exif || {}),
+            colorProfile:
+              decoded.exif?.colorProfile ||
+              decoded.exif?.rawParams?.colorSpace ||
+              parsedExif.exif.colorProfile ||
+              parsedExif.exif.rawParams?.colorSpace ||
+              'sRGB IEC61966-2.1',
             bitDepth: resolvedBitDepth,
             rawParams: mergedRawParams,
           },
         };
       }
-    } catch {
+    } catch (err) {
+      if (
+        options?.signal?.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        (err instanceof Error && err.name === 'AbortError')
+      ) {
+        throw err;
+      }
       // Fall through to Web LibRaw WASM Worker below
     }
   }
@@ -834,6 +971,23 @@ export async function loadLocalImageFile(
     try {
       const workerResult = await decodeRawInBrowserWorker(file, {
         halfSize: options?.rawHalfSize ?? 'auto',
+        userQual: mapDemosaicToLibRawQual(dev.demosaic),
+        highlightMode:
+          dev.highlightRecovery > 0
+            ? Math.min(9, Math.max(1, Math.round(dev.highlightRecovery / 12)))
+            : 0,
+        useCameraWb: dev.wbPreset !== 'auto',
+        useAutoWb: dev.wbPreset === 'auto',
+        noAutoBright: dev.neutralBaseline,
+        signal: options?.signal,
+        onProgress: options?.onProgress,
+      });
+      if (options?.signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      options?.onProgress?.({
+        percent: 92,
+        stageLabel: `正在解析相机 EXIF 元数据 (${workerResult.width}×${workerResult.height})`,
       });
       const headerSlice = await file.slice(0, Math.min(file.size, 2 * 1024 * 1024)).arrayBuffer();
       const parsedExif = parseExifFromBuffer(headerSlice);
@@ -864,22 +1018,34 @@ export async function loadLocalImageFile(
           fileSizeBytes: file.size,
           width: workerResult.width,
           height: workerResult.height,
-          colorProfile: 'sRGB IEC61966-2.1',
           ...parsedExif.exif,
           ...workerResult.exif,
+          colorProfile:
+            workerResult.exif?.colorProfile ||
+            workerResult.exif?.rawParams?.colorSpace ||
+            parsedExif.exif.colorProfile ||
+            parsedExif.exif.rawParams?.colorSpace ||
+            'sRGB IEC61966-2.1',
           bitDepth: resolvedBitDepth,
           rawParams: mergedRawParams,
         },
       };
     } catch (err) {
+      if (
+        options?.signal?.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        (err instanceof Error && err.name === 'AbortError')
+      ) {
+        throw err;
+      }
       librawWasmError = err instanceof Error ? err.message : String(err);
     }
   }
 
-  const buffer = await file.arrayBuffer();
   const isTiff = lowerName.endsWith('.tif') || lowerName.endsWith('.tiff');
-
-  const parsedExif = parseExifFromBuffer(buffer);
+  const parsedExif = isRaw
+    ? parseExifFromBuffer(await file.slice(0, Math.min(file.size, 2 * 1024 * 1024)).arrayBuffer())
+    : parseExifFromBuffer(await file.arrayBuffer());
   let decodeBlob: Blob = file;
   let formatLabel = extUpper;
   let explicitWidth = 0;
@@ -887,7 +1053,7 @@ export async function loadLocalImageFile(
   let fallbackWarning: string | undefined;
 
   if (isRaw) {
-    const largest = findLargestEmbeddedJpeg(buffer);
+    const largest = await findLargestEmbeddedJpegInFile(file);
     if (!largest) {
       throw new Error(
         `LibRaw WASM 显影失败 (${librawWasmError || 'unknown'})，且该 RAW 文件 (${formatLabel}) 未包含全分辨率内嵌预览图`
@@ -952,8 +1118,8 @@ export async function loadLocalImageFile(
           width: natW,
           height: natH,
           bitDepth: parsedExif.exif.bitDepth ?? (isRaw ? 14 : 8),
-          colorProfile: 'sRGB IEC61966-2.1',
           ...parsedExif.exif,
+          colorProfile: parsedExif.exif.colorProfile || parsedExif.exif.rawParams?.colorSpace || 'sRGB IEC61966-2.1',
           ...(mergedRawParams ? { rawParams: mergedRawParams } : {}),
         },
       };
@@ -1029,8 +1195,8 @@ export async function loadLocalImageFile(
         width: canvas.width,
         height: canvas.height,
         bitDepth: parsedExif.exif.bitDepth ?? (isRaw ? 14 : 8),
-        colorProfile: 'sRGB IEC61966-2.1',
         ...parsedExif.exif,
+        colorProfile: parsedExif.exif.colorProfile || parsedExif.exif.rawParams?.colorSpace || 'sRGB IEC61966-2.1',
         ...(mergedRawParams ? { rawParams: mergedRawParams } : {}),
       },
     };
@@ -1072,8 +1238,8 @@ export async function scanImageFileExifOnly(file: File): Promise<ExifMetadata> {
     width: parsed.exif.rawParams?.sensorWidth || 0,
     height: parsed.exif.rawParams?.sensorHeight || 0,
     bitDepth: parsed.exif.bitDepth ?? (isRaw ? 14 : 8),
-    colorProfile: parsed.exif.colorProfile || 'sRGB IEC61966-2.1',
     ...parsed.exif,
+    colorProfile: parsed.exif.colorProfile || parsed.exif.rawParams?.colorSpace || 'sRGB IEC61966-2.1',
     dateTimeOriginal: parsed.exif.dateTimeOriginal || fallbackDate,
     ...(rawParams ? { rawParams } : {}),
   };

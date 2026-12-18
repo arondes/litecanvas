@@ -1187,7 +1187,7 @@ export function estimateOverlapRatio(
   return total > 0 ? inside / total : 0;
 }
 
-function scaleInverseMatrix(
+export function scaleInverseMatrix(
   mProxy: Matrix3x3Tuple['m'],
   refScale: number,
   srcScale: number
@@ -1196,6 +1196,42 @@ function scaleInverseMatrix(
   const Sref: Matrix3x3Tuple['m'] = [refScale, 0, 0, 0, refScale, 0, 0, 0, 1];
   const SsrcInv: Matrix3x3Tuple['m'] = [1 / srcScale, 0, 0, 0, 1 / srcScale, 0, 0, 0, 1];
   return multiplyMat3(SsrcInv, multiplyMat3(mProxy, Sref));
+}
+
+export function scaleInverseMatrixBetweenSizes(
+  mProxy: Matrix3x3Tuple['m'],
+  proxyRefW: number,
+  proxyRefH: number,
+  fullRefW: number,
+  fullRefH: number,
+  proxySrcW: number,
+  proxySrcH: number,
+  fullSrcW: number,
+  fullSrcH: number
+): Matrix3x3Tuple['m'] {
+  const sxRef = proxyRefW / Math.max(1, fullRefW);
+  const syRef = proxyRefH / Math.max(1, fullRefH);
+  const sxSrc = proxySrcW / Math.max(1, fullSrcW);
+  const sySrc = proxySrcH / Math.max(1, fullSrcH);
+  const Sref: Matrix3x3Tuple['m'] = [sxRef, 0, 0, 0, syRef, 0, 0, 0, 1];
+  const SsrcInv: Matrix3x3Tuple['m'] = [1 / sxSrc, 0, 0, 0, 1 / sySrc, 0, 0, 0, 1];
+  return multiplyMat3(SsrcInv, multiplyMat3(mProxy, Sref));
+}
+
+export function scaleCropRect(
+  crop: CropRect,
+  fromW: number,
+  fromH: number,
+  toW: number,
+  toH: number
+): CropRect {
+  const sx = toW / Math.max(1, fromW);
+  const sy = toH / Math.max(1, fromH);
+  const x = Math.max(0, Math.min(Math.max(0, toW - 1), Math.round(crop.x * sx)));
+  const y = Math.max(0, Math.min(Math.max(0, toH - 1), Math.round(crop.y * sy)));
+  const width = Math.max(1, Math.min(toW - x, Math.round(crop.width * sx)));
+  const height = Math.max(1, Math.min(toH - y, Math.round(crop.height * sy)));
+  return { x, y, width, height };
 }
 
 export function alignFrameToReference(
@@ -1982,18 +2018,54 @@ export function alignImageSequence(
   return { metas, warpedFrames, commonCropRect };
 }
 
-export function warpFrameToReference(
-  srcRgba: Uint8ClampedArray,
+export function computeSourceRowRangeForRefRoi(
+  invMatrix: Matrix3x3Tuple['m'],
+  roiX: number,
+  roiY: number,
+  roiW: number,
+  roiH: number,
   srcW: number,
   srcH: number,
-  refW: number,
-  refH: number,
+  pad = 3
+): { srcY: number; srcH: number } {
+  const xs = [roiX, roiX + Math.floor(roiW * 0.5), roiX + Math.max(0, roiW - 1)];
+  const ys = [roiY, roiY + Math.floor(roiH * 0.5), roiY + Math.max(0, roiH - 1)];
+  let minY = srcH - 1;
+  let maxY = 0;
+  let anyMapped = false;
+  for (const ry of ys) {
+    for (const rx of xs) {
+      const p = applyMat3Point(invMatrix, rx, ry);
+      if (Number.isFinite(p.y)) {
+        anyMapped = true;
+        if (p.y < minY) minY = p.y;
+        if (p.y > maxY) maxY = p.y;
+      }
+    }
+  }
+  if (!anyMapped) {
+    return { srcY: 0, srcH };
+  }
+  const startY = Math.max(0, Math.min(srcH - 1, Math.floor(minY) - pad));
+  const endY = Math.max(startY + 1, Math.min(srcH, Math.ceil(maxY) + pad + 1));
+  return { srcY: startY, srcH: endY - startY };
+}
+
+export function warpFrameRegionToReference(
+  srcStripRgba: Uint8ClampedArray,
+  srcW: number,
+  srcStripStartY: number,
+  srcStripH: number,
+  srcTotalH: number,
+  roiX: number,
+  roiY: number,
+  roiW: number,
+  roiH: number,
   invMatrix: Matrix3x3Tuple['m']
 ): { rgba: Uint8ClampedArray; validMask: Uint8Array } {
-  const out = new Uint8ClampedArray(refW * refH * 4);
-  const validMask = new Uint8Array(refW * refH);
+  const out = new Uint8ClampedArray(roiW * roiH * 4);
+  const validMask = new Uint8Array(roiW * roiH);
 
-  // Fast identity copy
   const isId =
     Math.abs(invMatrix[0] - 1) < 1e-6 &&
     Math.abs(invMatrix[1]) < 1e-6 &&
@@ -2002,44 +2074,73 @@ export function warpFrameToReference(
     Math.abs(invMatrix[4] - 1) < 1e-6 &&
     Math.abs(invMatrix[5]) < 1e-4 &&
     Math.abs(invMatrix[6]) < 1e-8 &&
-    Math.abs(invMatrix[7]) < 1e-8 &&
-    srcW === refW &&
-    srcH === refH;
+    Math.abs(invMatrix[7]) < 1e-8;
 
   if (isId) {
-    out.set(srcRgba);
-    validMask.fill(1);
+    for (let dy = 0; dy < roiH; dy++) {
+      const sy = roiY + dy;
+      if (sy < srcStripStartY || sy >= srcStripStartY + srcStripH || sy >= srcTotalH) continue;
+      const localY = sy - srcStripStartY;
+      const copyX0 = Math.max(0, roiX);
+      const copyX1 = Math.min(srcW, roiX + roiW);
+      if (copyX1 <= copyX0) continue;
+      const srcRowOffset = (localY * srcW + copyX0) * 4;
+      const dstRowOffset = (dy * roiW + (copyX0 - roiX)) * 4;
+      const span = copyX1 - copyX0;
+      out.set(srcStripRgba.subarray(srcRowOffset, srcRowOffset + span * 4), dstRowOffset);
+      validMask.fill(1, dy * roiW + (copyX0 - roiX), dy * roiW + (copyX1 - roiX));
+    }
     return { rgba: out, validMask };
   }
 
-  for (let y = 0; y < refH; y++) {
-    for (let x = 0; x < refW; x++) {
-      const p = applyMat3Point(invMatrix, x, y);
-      if (p.x < 0 || p.x > srcW - 1 || p.y < 0 || p.y > srcH - 1) continue;
-
+  const maxStripY = srcStripStartY + srcStripH - 1;
+  for (let dy = 0; dy < roiH; dy++) {
+    const ry = roiY + dy;
+    for (let dx = 0; dx < roiW; dx++) {
+      const rx = roiX + dx;
+      const p = applyMat3Point(invMatrix, rx, ry);
+      if (p.x < 0 || p.x > srcW - 1 || p.y < 0 || p.y > srcTotalH - 1) continue;
       const x0 = Math.floor(p.x);
-      const y0 = Math.floor(p.y);
+      const y0Abs = Math.floor(p.y);
       const x1 = Math.min(srcW - 1, x0 + 1);
-      const y1 = Math.min(srcH - 1, y0 + 1);
+      const y1Abs = Math.min(srcTotalH - 1, y0Abs + 1);
+      if (y0Abs < srcStripStartY || y1Abs > maxStripY) continue;
+
+      const y0 = y0Abs - srcStripStartY;
+      const y1 = y1Abs - srcStripStartY;
       const fx = p.x - x0;
-      const fy = p.y - y0;
+      const fy = p.y - y0Abs;
 
       const i00 = (y0 * srcW + x0) * 4;
       const i10 = (y0 * srcW + x1) * 4;
       const i01 = (y1 * srcW + x0) * 4;
       const i11 = (y1 * srcW + x1) * 4;
 
-      const dstIdx = (y * refW + x) * 4;
+      const dstIdx = (dy * roiW + dx) * 4;
       for (let c = 0; c < 4; c++) {
-        const top = srcRgba[i00 + c] * (1 - fx) + srcRgba[i10 + c] * fx;
-        const bot = srcRgba[i01 + c] * (1 - fx) + srcRgba[i11 + c] * fx;
+        const top = srcStripRgba[i00 + c] * (1 - fx) + srcStripRgba[i10 + c] * fx;
+        const bot = srcStripRgba[i01 + c] * (1 - fx) + srcStripRgba[i11 + c] * fx;
         out[dstIdx + c] = Math.round(top * (1 - fy) + bot * fy);
       }
-      validMask[y * refW + x] = 1;
+      validMask[dy * roiW + dx] = 1;
     }
   }
 
   return { rgba: out, validMask };
+}
+
+export function warpFrameToReference(
+  srcRgba: Uint8ClampedArray,
+  srcW: number,
+  srcH: number,
+  refW: number,
+  refH: number,
+  invMatrix: Matrix3x3Tuple['m']
+): { rgba: Uint8ClampedArray; validMask: Uint8Array } {
+  if (srcW === refW && srcH === refH) {
+    return warpFrameRegionToReference(srcRgba, srcW, 0, srcH, srcH, 0, 0, refW, refH, invMatrix);
+  }
+  return warpFrameRegionToReference(srcRgba, srcW, 0, srcH, srcH, 0, 0, refW, refH, invMatrix);
 }
 
 /**

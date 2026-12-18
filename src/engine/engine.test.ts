@@ -1701,6 +1701,32 @@ test('mapLibRawMetadataToExif maps camera, lens, exposure, GPS, and RAW sensor p
   assert.equal(mapped.rawParams?.blackLevel, '1008');
 });
 
+test('mapLibRawMetadataToExif accurately recognizes Adobe RGB, sRGB, uncalibrated gamut, and embedded ICC profiles', () => {
+  const mappedSrgb = mapLibRawMetadataToExif({
+    color_data: { ExifColorSpace: 1 },
+  });
+  assert.equal(mappedSrgb.colorProfile, 'sRGB IEC61966-2.1');
+  assert.equal(mappedSrgb.rawParams?.colorSpace, 'sRGB IEC61966-2.1');
+
+  const mappedAdobe = mapLibRawMetadataToExif({
+    color_data: { ExifColorSpace: 2 },
+  });
+  assert.equal(mappedAdobe.colorProfile, 'Adobe RGB');
+  assert.equal(mappedAdobe.rawParams?.colorSpace, 'Adobe RGB');
+
+  const mappedUncal = mapLibRawMetadataToExif({
+    color_data: { ExifColorSpace: 65535 },
+  });
+  assert.equal(mappedUncal.colorProfile, '未校准 (RAW 原生色域)');
+  assert.equal(mappedUncal.rawParams?.colorSpace, '未校准 (RAW 原生色域)');
+
+  const mappedIcc = mapLibRawMetadataToExif({
+    color_data: { profile_length: 1024 },
+  });
+  assert.equal(mappedIcc.colorProfile, 'Embedded ICC Profile');
+  assert.equal(mappedIcc.rawParams?.colorSpace, 'Embedded ICC Profile');
+});
+
 test('exportBinary embeds real ICC v2, EXIF/GPS, and performs sRGB -> Adobe RGB conversion', () => {
   const iccAdobe = buildIccProfileBytes('Adobe RGB');
   assert.equal(new DataView(iccAdobe.buffer).getUint32(0, false), iccAdobe.length);

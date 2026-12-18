@@ -7,6 +7,32 @@ function bytesToBlobUrl(bytes, mime) {
   return URL.createObjectURL(blob);
 }
 
+const IPC_STREAM_THRESHOLD_BYTES = 16 * 1024 * 1024;
+const IPC_STREAM_CHUNK_BYTES = 16 * 1024 * 1024;
+
+async function streamChunksAndCommit(streamId, view) {
+  try {
+    for (let offset = 0; offset < view.byteLength; offset += IPC_STREAM_CHUNK_BYTES) {
+      const end = Math.min(view.byteLength, offset + IPC_STREAM_CHUNK_BYTES);
+      const slice = view.subarray(offset, end);
+      await ipcRenderer.invoke('desktop:writeChunk', { streamId, chunk: slice });
+    }
+    return await ipcRenderer.invoke('desktop:commitWrite', { streamId });
+  } catch (err) {
+    await ipcRenderer.invoke('desktop:abortWrite', { streamId }).catch(() => {});
+    throw err;
+  }
+}
+
+function toUint8View(data) {
+  if (data instanceof Uint8Array) return data;
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (ArrayBuffer.isView(data)) {
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  }
+  return new Uint8Array(data || []);
+}
+
 contextBridge.exposeInMainWorld('litecanvasDesktop', {
   isElectron: true,
   platform: process.platform,
@@ -63,15 +89,43 @@ contextBridge.exposeInMainWorld('litecanvasDesktop', {
       bytes: undefined,
     };
   },
-  writeFile: (dirPath, fileName, data, options) =>
-    ipcRenderer.invoke('desktop:writeFile', {
+  writeFile: async (dirPath, fileName, data, options) => {
+    const view = toUint8View(data);
+    if (view.byteLength <= IPC_STREAM_THRESHOLD_BYTES) {
+      return ipcRenderer.invoke('desktop:writeFile', {
+        dirPath,
+        fileName,
+        data: view,
+        deduplicate: Boolean(options?.deduplicate),
+      });
+    }
+    const { streamId } = await ipcRenderer.invoke('desktop:beginWrite', {
       dirPath,
       fileName,
-      data,
       deduplicate: Boolean(options?.deduplicate),
-    }),
-  saveFileDialog: (options) =>
-    ipcRenderer.invoke('desktop:saveFileDialog', options),
+      totalBytes: view.byteLength,
+    });
+    return streamChunksAndCommit(streamId, view);
+  },
+  saveFileDialog: async (options) => {
+    const view = toUint8View(options?.data);
+    if (view.byteLength <= IPC_STREAM_THRESHOLD_BYTES) {
+      return ipcRenderer.invoke('desktop:saveFileDialog', {
+        ...options,
+        data: view,
+      });
+    }
+    const started = await ipcRenderer.invoke('desktop:beginSaveDialogWrite', {
+      defaultName: options?.defaultName,
+      filters: options?.filters,
+      totalBytes: view.byteLength,
+    });
+    if (!started || started.canceled || !started.streamId) {
+      return { canceled: true };
+    }
+    const committed = await streamChunksAndCommit(started.streamId, view);
+    return { canceled: false, filePath: committed.filePath };
+  },
   onOpenLcpFile: (callback) => {
     if (typeof callback !== 'function') return () => {};
     const listener = (_event, payload) => callback(payload);

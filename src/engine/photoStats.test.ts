@@ -93,8 +93,8 @@ function buildMinimalTiffWithGpsAndRaw(): ArrayBuffer {
   bytes[subIfdOff + 60] = 1;
   bytes[subIfdOff + 61] = 2;
 
-  // ExifIFD (7 entries) at offset 240
-  view.setUint16(exifIfdOff, 7, true);
+  // ExifIFD (8 entries) at offset 240
+  view.setUint16(exifIfdOff, 8, true);
   writeEntry(exifIfdOff + 2, 0x9003, 2, 20, allocAscii('2026:12:01 16:45:00'));
   writeEntry(exifIfdOff + 14, 0x8827, 3, 1, 400);
   writeEntry(exifIfdOff + 26, 0x829d, 5, 1, allocRationals([[28, 10]]));
@@ -102,6 +102,7 @@ function buildMinimalTiffWithGpsAndRaw(): ArrayBuffer {
   writeEntry(exifIfdOff + 50, 0x920a, 5, 1, allocRationals([[35, 1]]));
   writeEntry(exifIfdOff + 62, 0x9204, 10, 1, allocRationals([[-3, 10]], true));
   writeEntry(exifIfdOff + 74, 0xa434, 2, 19, allocAscii('NIKKOR Z 35mm f/1.8'));
+  writeEntry(exifIfdOff + 86, 0xa001, 3, 1, 2);
 
   // GPSIFD (6 entries) at offset 380
   view.setUint16(gpsIfdOff, 6, true);
@@ -172,6 +173,8 @@ test('parseExifFromBuffer extracts camera, lens, exposure, GPS, and RAW SubIFD p
   assert.equal(res.exif.rawParams!.bitsPerSample, 14);
   assert.equal(res.exif.rawParams!.cfaPattern, 'RGGB');
   assert.equal(res.exif.rawParams!.compression, 'Nikon NEF 压缩');
+  assert.equal(res.exif.colorProfile, 'Adobe RGB');
+  assert.equal(res.exif.rawParams!.colorSpace, 'Adobe RGB');
 });
 
 test('numeric EXIF parsers parse focal length, aperture, shutter speed, and timestamps accurately', () => {

@@ -1,5 +1,6 @@
 import {
   clamp,
+  cloneRawDevelopConfig,
   computeRotatedCanvasBounds,
   DEFAULT_ADJUSTMENTS,
   DEFAULT_CURVES,
@@ -16,31 +17,166 @@ import type {
   CropRect,
   ExifMetadata,
   HistoryEntry,
+  HslAdjustments,
   ImageLayer,
   Layer,
   LocalMask,
+  MaskBrushStroke,
   PaintLayer,
+  PaintStroke,
   ProjectState,
   RawPipelineStage,
+  RetouchStroke,
   ShapeKind,
   ShapeLayer,
   StackDocumentMetadata,
+  StackSourceFrameMeta,
   TextLayer,
+  ToneCurves,
 } from '../types/editor';
+
+export const MAX_CANVAS_DIMENSION = 16384;
 
 export function createId(prefix: string): string {
   return `${prefix}_${Math.random().toString(36).slice(2, 8)}_${Date.now().toString(36)}`;
 }
 
+export function cloneToneCurves(curves?: ToneCurves): ToneCurves {
+  const src = curves ?? DEFAULT_CURVES;
+  return {
+    rgb: src.rgb.map((pt) => ({ x: pt.x, y: pt.y })),
+    red: src.red.map((pt) => ({ x: pt.x, y: pt.y })),
+    green: src.green.map((pt) => ({ x: pt.x, y: pt.y })),
+    blue: src.blue.map((pt) => ({ x: pt.x, y: pt.y })),
+  };
+}
+
+export function cloneHslAdjustments(hsl?: HslAdjustments): HslAdjustments {
+  const src = hsl ?? DEFAULT_HSL;
+  return {
+    red: { ...src.red },
+    orange: { ...src.orange },
+    yellow: { ...src.yellow },
+    green: { ...src.green },
+    cyan: { ...src.cyan },
+    blue: { ...src.blue },
+    purple: { ...src.purple },
+    magenta: { ...src.magenta },
+  };
+}
+
+export function cloneMaskBrushStroke(stroke: MaskBrushStroke): MaskBrushStroke {
+  return {
+    ...stroke,
+    points: stroke.points.map((pt) => ({ x: pt.x, y: pt.y })),
+  };
+}
+
+export function cloneLocalMask(mask: LocalMask): LocalMask {
+  return {
+    ...mask,
+    ...(mask.linear ? { linear: { ...mask.linear } } : {}),
+    ...(mask.radial ? { radial: { ...mask.radial } } : {}),
+    ...(mask.strokes ? { strokes: mask.strokes.map(cloneMaskBrushStroke) } : {}),
+    adjustments: { ...mask.adjustments },
+  };
+}
+
+export function cloneRetouchStroke(stroke: RetouchStroke): RetouchStroke {
+  return {
+    ...stroke,
+    ...(stroke.sourceOffset ? { sourceOffset: { ...stroke.sourceOffset } } : {}),
+    points: stroke.points.map((pt) => ({ x: pt.x, y: pt.y })),
+  };
+}
+
+export function clonePaintStroke(stroke: PaintStroke): PaintStroke {
+  return {
+    ...stroke,
+    points: stroke.points.map((pt) => ({ x: pt.x, y: pt.y })),
+  };
+}
+
+export function cloneLayer(layer: Layer): Layer {
+  if (layer.type === 'image') {
+    return {
+      ...layer,
+      transform: { ...layer.transform },
+      adjustments: { ...layer.adjustments },
+      ...(layer.curves ? { curves: cloneToneCurves(layer.curves) } : {}),
+      ...(layer.hsl ? { hsl: cloneHslAdjustments(layer.hsl) } : {}),
+      ...(layer.colorGrading ? { colorGrading: cloneColorGrading(layer.colorGrading) } : {}),
+      ...(layer.pointColors ? { pointColors: clonePointColors(layer.pointColors) } : {}),
+      ...(layer.masks ? { masks: layer.masks.map(cloneLocalMask) } : {}),
+      ...(layer.geometry ? { geometry: cloneGeometry(layer.geometry) } : {}),
+      ...(layer.retouchStrokes
+        ? { retouchStrokes: layer.retouchStrokes.map(cloneRetouchStroke) }
+        : {}),
+      filter: { ...layer.filter },
+      ...(layer.filmLab ? { filmLab: cloneFilmLabConfig(layer.filmLab) } : {}),
+      ...(layer.rawDevelop ? { rawDevelop: cloneRawDevelopConfig(layer.rawDevelop) } : {}),
+    };
+  }
+  if (layer.type === 'paint') {
+    return {
+      ...layer,
+      transform: { ...layer.transform },
+      strokes: layer.strokes.map(clonePaintStroke),
+    };
+  }
+  return {
+    ...layer,
+    transform: { ...layer.transform },
+  };
+}
+
+export function cloneLayers(layers: Layer[]): Layer[] {
+  return layers.map(cloneLayer);
+}
+
+function cloneStackFrameMeta(frame: StackSourceFrameMeta): StackSourceFrameMeta {
+  return {
+    ...frame,
+    inverseMatrix: [...frame.inverseMatrix] as StackSourceFrameMeta['inverseMatrix'],
+    alignment: {
+      ...frame.alignment,
+      estimatedShiftPx: { ...frame.alignment.estimatedShiftPx },
+    },
+  };
+}
+
+export function cloneStackDocument<
+  T extends Omit<StackDocumentMetadata, 'targetLayerId' | 'resultAssetId' | 'createdAt' | 'updatedAt'>,
+>(meta: T): T {
+  return {
+    ...meta,
+    cropRect: { ...meta.cropRect },
+    sourceFrames: meta.sourceFrames.map(cloneStackFrameMeta),
+    focusParams: { ...meta.focusParams },
+    hdrParams: { ...meta.hdrParams },
+    denoiseParams: { ...meta.denoiseParams },
+    blendParams: { ...meta.blendParams },
+    sequenceAnalysis: {
+      ...meta.sequenceAnalysis,
+      warnings: [...meta.sequenceAnalysis.warnings],
+    },
+  };
+}
+
 export function cloneProjectState(state: ProjectState): ProjectState {
   return {
     project: { ...state.project },
-    layers: JSON.parse(JSON.stringify(state.layers)) as Layer[],
+    layers: cloneLayers(state.layers),
     assets: state.assets,
     ...(state.stackDocument
-      ? { stackDocument: JSON.parse(JSON.stringify(state.stackDocument)) as StackDocumentMetadata }
+      ? { stackDocument: cloneStackDocument(state.stackDocument) }
       : {}),
   };
+}
+
+function sanitizeCanvasDimension(raw: number, fallback: number): number {
+  if (!Number.isFinite(raw) || raw <= 0) return fallback;
+  return clamp(Math.round(raw), 16, MAX_CANVAS_DIMENSION);
 }
 
 export function createBlankProject(options: {
@@ -50,14 +186,20 @@ export function createBlankProject(options: {
   dpi?: number;
   background?: CanvasBackground;
 }): ProjectState {
+  const safeW = sanitizeCanvasDimension(options.width, 1920);
+  const safeH = sanitizeCanvasDimension(options.height, 1080);
+  const safeDpi =
+    typeof options.dpi === 'number' && Number.isFinite(options.dpi) && options.dpi > 0
+      ? clamp(Math.round(options.dpi), 72, 600)
+      : 72;
   return {
     project: {
       version: '1.1',
       id: createId('proj'),
       name: options.name || '未命名画布',
-      width: Math.max(16, Math.round(options.width)),
-      height: Math.max(16, Math.round(options.height)),
-      dpi: options.dpi || 72,
+      width: safeW,
+      height: safeH,
+      dpi: safeDpi,
       background: options.background || 'white',
       updatedAt: Date.now(),
     },
@@ -109,8 +251,8 @@ export function createProjectFromImage(asset: {
       flipV: false,
     },
     adjustments: { ...DEFAULT_ADJUSTMENTS },
-    curves: JSON.parse(JSON.stringify(DEFAULT_CURVES)),
-    hsl: JSON.parse(JSON.stringify(DEFAULT_HSL)),
+    curves: cloneToneCurves(DEFAULT_CURVES),
+    hsl: cloneHslAdjustments(DEFAULT_HSL),
     colorGrading: cloneColorGrading(),
     pointColors: [],
     masks: [],
@@ -196,8 +338,8 @@ export function addImageLayerToProject(
       flipV: false,
     },
     adjustments: { ...DEFAULT_ADJUSTMENTS },
-    curves: JSON.parse(JSON.stringify(DEFAULT_CURVES)),
-    hsl: JSON.parse(JSON.stringify(DEFAULT_HSL)),
+    curves: cloneToneCurves(DEFAULT_CURVES),
+    hsl: cloneHslAdjustments(DEFAULT_HSL),
     colorGrading: cloneColorGrading(),
     pointColors: [],
     masks: [],
@@ -410,11 +552,10 @@ export function createBrushMask(count: number): LocalMask {
 }
 
 export function duplicateLocalMask(mask: LocalMask): LocalMask {
-  return {
-    ...JSON.parse(JSON.stringify(mask)),
-    id: createId('mask'),
-    name: `${mask.name} 副本`,
-  };
+  const cloned = cloneLocalMask(mask);
+  cloned.id = createId('mask');
+  cloned.name = `${mask.name} 副本`;
+  return cloned;
 }
 
 export function resetLocalMaskAdjustments(mask: LocalMask): LocalMask {
@@ -427,13 +568,14 @@ export function resetLocalMaskAdjustments(mask: LocalMask): LocalMask {
 export function extractEditParams(layer: ImageLayer): CopiedEditParams {
   return {
     adjustments: { ...layer.adjustments },
-    curves: layer.curves ? JSON.parse(JSON.stringify(layer.curves)) : undefined,
-    hsl: layer.hsl ? JSON.parse(JSON.stringify(layer.hsl)) : undefined,
+    curves: layer.curves ? cloneToneCurves(layer.curves) : undefined,
+    hsl: layer.hsl ? cloneHslAdjustments(layer.hsl) : undefined,
     colorGrading: cloneColorGrading(layer.colorGrading),
     pointColors: clonePointColors(layer.pointColors),
     geometry: cloneGeometry(layer.geometry),
     filter: { ...layer.filter },
     filmLab: layer.filmLab ? cloneFilmLabConfig(layer.filmLab) : createDefaultFilmLabConfig(),
+    rawDevelop: cloneRawDevelopConfig(layer.rawDevelop),
   };
 }
 
@@ -444,12 +586,8 @@ export function applyEditParamsToLayer(
   return {
     ...layer,
     adjustments: { ...DEFAULT_ADJUSTMENTS, ...params.adjustments },
-    curves: params.curves
-      ? JSON.parse(JSON.stringify(params.curves))
-      : JSON.parse(JSON.stringify(DEFAULT_CURVES)),
-    hsl: params.hsl
-      ? JSON.parse(JSON.stringify(params.hsl))
-      : JSON.parse(JSON.stringify(DEFAULT_HSL)),
+    curves: cloneToneCurves(params.curves ?? DEFAULT_CURVES),
+    hsl: cloneHslAdjustments(params.hsl ?? DEFAULT_HSL),
     colorGrading: cloneColorGrading(params.colorGrading),
     pointColors: clonePointColors(params.pointColors),
     geometry: cloneGeometry(params.geometry),
@@ -457,6 +595,7 @@ export function applyEditParamsToLayer(
     filmLab: params.filmLab
       ? cloneFilmLabConfig(params.filmLab)
       : createDefaultFilmLabConfig(),
+    rawDevelop: cloneRawDevelopConfig(params.rawDevelop),
   };
 }
 
@@ -583,10 +722,14 @@ export function resizeProject(
   }
 ): ProjectState {
   const next = cloneProjectState(state);
-  const newW = clamp(Math.round(options.width), 16, 8192);
-  const newH = clamp(Math.round(options.height), 16, 8192);
   const oldW = next.project.width;
   const oldH = next.project.height;
+  const newW = sanitizeCanvasDimension(options.width, oldW);
+  const newH = sanitizeCanvasDimension(options.height, oldH);
+  const safeDpi =
+    Number.isFinite(options.dpi) && options.dpi > 0
+      ? clamp(Math.round(options.dpi), 72, 600)
+      : next.project.dpi;
 
   if (options.mode === 'image') {
     const sx = newW / Math.max(1, oldW);
@@ -622,7 +765,7 @@ export function resizeProject(
 
   next.project.width = newW;
   next.project.height = newH;
-  next.project.dpi = clamp(Math.round(options.dpi), 72, 600);
+  next.project.dpi = safeDpi;
   next.project.updatedAt = Date.now();
   return next;
 }
@@ -653,7 +796,7 @@ export function duplicateLayer(
   const idx = next.layers.findIndex((l) => l.id === layerId);
   if (idx === -1) return { state, layerId: null };
 
-  const copy = JSON.parse(JSON.stringify(next.layers[idx])) as Layer;
+  const copy = cloneLayer(next.layers[idx]);
   copy.id = createId('layer');
   copy.name = `${copy.name} 副本`;
   copy.transform.x += 24;
@@ -786,8 +929,8 @@ export function createStackProject(options: {
       flipV: false,
     },
     adjustments: { ...DEFAULT_ADJUSTMENTS },
-    curves: JSON.parse(JSON.stringify(DEFAULT_CURVES)),
-    hsl: JSON.parse(JSON.stringify(DEFAULT_HSL)),
+    curves: cloneToneCurves(DEFAULT_CURVES),
+    hsl: cloneHslAdjustments(DEFAULT_HSL),
     masks: [],
     geometry: cloneGeometry(),
     retouchStrokes: [],
@@ -797,7 +940,7 @@ export function createStackProject(options: {
   };
 
   const stackDocument: StackDocumentMetadata = {
-    ...JSON.parse(JSON.stringify(options.stackMetadata)),
+    ...cloneStackDocument(options.stackMetadata),
     targetLayerId: layerId,
     resultAssetId,
     createdAt: now,
@@ -908,8 +1051,8 @@ export function updateStackProject(
         flipV: false,
       },
       adjustments: { ...DEFAULT_ADJUSTMENTS },
-      curves: JSON.parse(JSON.stringify(DEFAULT_CURVES)),
-      hsl: JSON.parse(JSON.stringify(DEFAULT_HSL)),
+      curves: cloneToneCurves(DEFAULT_CURVES),
+      hsl: cloneHslAdjustments(DEFAULT_HSL),
       masks: [],
       geometry: cloneGeometry(),
       retouchStrokes: [],
@@ -927,7 +1070,7 @@ export function updateStackProject(
   next.project.updatedAt = now;
 
   next.stackDocument = {
-    ...JSON.parse(JSON.stringify(options.stackMetadata)),
+    ...cloneStackDocument(options.stackMetadata),
     targetLayerId: targetId,
     resultAssetId,
     createdAt: next.stackDocument?.createdAt ?? now,

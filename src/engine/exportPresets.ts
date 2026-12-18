@@ -22,7 +22,10 @@ export interface ExportSettingsSnapshot {
   preserveExif: boolean;
   stripGps: boolean;
   resizeMode: 'scale' | 'dimensions';
+  sizeMode?: 'original' | '2x' | 'long-edge' | 'custom';
   maxLongEdgePx?: number;
+  customWidth?: number;
+  customHeight?: number;
   filenameTemplate?: string;
 }
 
@@ -90,8 +93,8 @@ export const BUILTIN_EXPORT_PRESETS: ExportPresetItem[] = [
   },
   {
     id: 'preset_print_tiff16',
-    name: '16-bit 印刷级 TIFF',
-    description: '16-bit Adobe RGB · 300 DPI · 内嵌 ICC',
+    name: '16-bit 容器 TIFF（8-bit 扩展）',
+    description: '16-bit TIFF 容器 · Adobe RGB · 300 DPI · 内嵌 ICC',
     builtin: true,
     settings: {
       format: 'image/tiff',
@@ -337,6 +340,18 @@ export function getExtensionForFormat(format: ExportFormatOption): string {
     default:
       return 'jpg';
   }
+}
+
+export function sanitizeExportFilenameStem(
+  rawName: string,
+  fallback = 'LiteCanvas_导出'
+): string {
+  const cleaned = String(rawName ?? '')
+    .trim()
+    .replace(/\.(?:jpe?g|png|webp|bmp|tiff?)$/i, '')
+    .replace(/[\\/:*?"<>|]/g, '_')
+    .trim();
+  return cleaned || fallback;
 }
 
 export function computeScaledDimensionsForLongEdge(

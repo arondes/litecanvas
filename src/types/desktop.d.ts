@@ -36,8 +36,15 @@ export interface LiteCanvasDesktopBridge {
     data: Uint8Array;
   }) => Promise<{ canceled: boolean; filePath?: string }>;
   onOpenLcpFile?: (
-    callback: (payload: { fileName: string; content: string }) => void
+    callback: (payload: { fileName: string; content: string; bytes?: Uint8Array }) => void
   ) => () => void;
+  onOpenMediaFile?: (callback: (payload: { filePath: string }) => void) => () => void;
+  onOpenUnsupportedFile?: (callback: (payload: { fileName: string }) => void) => () => void;
+  onRequestCloseConfirm?: (callback: () => void) => () => void;
+  confirmCloseWindow?: () => Promise<boolean>;
+  cancelCloseWindow?: () => Promise<boolean>;
+  setWindowTitle?: (title: string) => Promise<boolean>;
+  toggleFullscreen?: () => Promise<boolean>;
   getFilePath?: (file: unknown) => string | null;
   authorizeDroppedFile?: (file: unknown) => Promise<string | null>;
   pickFilesDialog?: (options?: {
@@ -55,7 +62,7 @@ export interface LiteCanvasDesktopBridge {
   } | null>;
   readImageFileFromPath?: (
     filePath: string,
-    options?: { halfSize?: boolean }
+    options?: { halfSize?: boolean; autoBright?: boolean }
   ) => Promise<{
     kind?: 'rgba' | 'jpeg';
     rgba?: Uint8Array;
@@ -70,7 +77,7 @@ export interface LiteCanvasDesktopBridge {
   } | null>;
   decodeRaw?: (
     filePath: string,
-    options?: { halfSize?: boolean }
+    options?: { halfSize?: boolean; autoBright?: boolean }
   ) => Promise<{
     kind?: 'rgba' | 'jpeg';
     rgba?: Uint8Array;

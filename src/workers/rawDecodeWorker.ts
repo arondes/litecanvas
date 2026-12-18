@@ -105,12 +105,61 @@ function packToRgba(
   return rgba;
 }
 
+function packToRgba16(
+  src: Uint8Array | Uint16Array,
+  width: number,
+  height: number,
+  colors: number,
+  bits: number
+): Uint16Array {
+  const pixelCount = width * height;
+  const rgba16 = new Uint16Array(pixelCount * 4);
+  const expand8 = bits <= 8;
+
+  if (colors === 4) {
+    for (let i = 0; i < pixelCount; i++) {
+      const s = i * 4;
+      const d = i * 4;
+      rgba16[d] = expand8 ? src[s] * 257 : src[s];
+      rgba16[d + 1] = expand8 ? src[s + 1] * 257 : src[s + 1];
+      rgba16[d + 2] = expand8 ? src[s + 2] * 257 : src[s + 2];
+      rgba16[d + 3] = 65535;
+    }
+  } else if (colors === 1) {
+    for (let i = 0; i < pixelCount; i++) {
+      const v = expand8 ? src[i] * 257 : src[i];
+      const d = i * 4;
+      rgba16[d] = v;
+      rgba16[d + 1] = v;
+      rgba16[d + 2] = v;
+      rgba16[d + 3] = 65535;
+    }
+  } else {
+    for (let i = 0; i < pixelCount; i++) {
+      const s = i * 3;
+      const d = i * 4;
+      rgba16[d] = expand8 ? src[s] * 257 : src[s];
+      rgba16[d + 1] = expand8 ? src[s + 1] * 257 : src[s + 1];
+      rgba16[d + 2] = expand8 ? src[s + 2] * 257 : src[s + 2];
+      rgba16[d + 3] = 65535;
+    }
+  }
+
+  return rgba16;
+}
+
 export interface RawWorkerRequest {
   id: number;
   buffer: ArrayBuffer;
   fileName: string;
   halfSize?: boolean | 'auto';
   maxPixels?: number;
+  noAutoBright?: boolean;
+  outputBps?: 8 | 16;
+  highlightMode?: number;
+  userQual?: number;
+  useCameraWb?: boolean;
+  useAutoWb?: boolean;
 }
 
 self.onmessage = async (event: MessageEvent<RawWorkerRequest>) => {
@@ -132,6 +181,18 @@ self.onmessage = async (event: MessageEvent<RawWorkerRequest>) => {
     return;
   }
 
+  const reportProgress = (percent: number, stageLabel: string) => {
+    ctx.postMessage({
+      id,
+      ok: true,
+      kind: 'progress',
+      percent,
+      stageLabel,
+    });
+  };
+
+  reportProgress(24, '正在初始化 LibRaw 0.22.1 传感器引擎');
+
   let mod: LibRawWasmModule;
   try {
     mod = await getLibRawModule();
@@ -144,6 +205,8 @@ self.onmessage = async (event: MessageEvent<RawWorkerRequest>) => {
     return;
   }
 
+  reportProgress(34, '正在解析 RAW 容器与相机元数据');
+
   const inputBytes = new Uint8Array(buffer);
   let inst = new mod.LibRaw();
   let warning: string | undefined;
@@ -155,14 +218,16 @@ self.onmessage = async (event: MessageEvent<RawWorkerRequest>) => {
   let usedHalfSize = requestedExplicitHalf;
 
   try {
+    const requestedBps: 8 | 16 = event.data.outputBps === 8 ? 8 : 16;
     const baseSettings = {
-      useCameraWb: true,
-      useAutoWb: false,
+      useCameraWb: event.data.useCameraWb ?? true,
+      useAutoWb: event.data.useAutoWb ?? false,
       outputColor: 1,
-      outputBps: 8,
-      userQual: 3,
+      outputBps: requestedBps,
+      userQual: event.data.userQual ?? 3,
+      highlight: event.data.highlightMode ?? 2,
       halfSize: requestedExplicitHalf,
-      noAutoBright: false,
+      noAutoBright: event.data.noAutoBright ?? false,
     };
 
     inst.open(inputBytes, baseSettings);
@@ -187,6 +252,13 @@ self.onmessage = async (event: MessageEvent<RawWorkerRequest>) => {
     }
 
     const safeMeta = toSafeCloneableMeta(rawMeta);
+    const dimText = estWidth > 0 && estHeight > 0 ? ` (${estWidth}×${estHeight})` : '';
+    reportProgress(
+      46,
+      usedHalfSize
+        ? `正在执行 1/2 工作分辨率去马赛克显影${dimText}`
+        : `正在执行 ${requestedBps}-bit 传感器去马赛克与白平衡${dimText}`
+    );
 
     try {
       const processed = inst.imageData();
@@ -197,19 +269,39 @@ self.onmessage = async (event: MessageEvent<RawWorkerRequest>) => {
         throw new Error(`输出分辨率过大 (${processed.width}×${processed.height})`);
       }
 
+      const bits = processed.bits || requestedBps;
+      reportProgress(
+        78,
+        `正在打包 ${bits}-bit 传感器像素缓冲 (${processed.width}×${processed.height})`
+      );
       const rgba = packToRgba(
         processed.data,
         processed.width,
         processed.height,
         processed.colors || 3,
-        processed.bits || 8
+        bits
       );
+      const rgba16 =
+        bits > 8
+          ? packToRgba16(
+              processed.data,
+              processed.width,
+              processed.height,
+              processed.colors || 3,
+              bits
+            )
+          : undefined;
+      const transfers: Transferable[] = [rgba.buffer];
+      if (rgba16) transfers.push(rgba16.buffer);
+
       ctx.postMessage(
         {
           id,
           ok: true,
           kind: 'rgba',
           rgba,
+          ...(rgba16 ? { rgba16 } : {}),
+          bitDepth: bits,
           width: processed.width,
           height: processed.height,
           decodeEngine: 'libraw-wasm',
@@ -217,7 +309,7 @@ self.onmessage = async (event: MessageEvent<RawWorkerRequest>) => {
           warning,
           rawMeta: safeMeta,
         },
-        [rgba.buffer]
+        transfers
       );
     } catch (sensorErr) {
       const sensorMsg = sensorErr instanceof Error ? sensorErr.message : String(sensorErr);

@@ -21,6 +21,7 @@ import {
   Type,
 } from 'lucide-react';
 import type { ToolType } from '../types/editor';
+import { formatShortcut, isMacPlatform } from '../utils/shortcuts';
 
 interface ToolbarProps {
   activeTool: ToolType;
@@ -35,22 +36,23 @@ const TOOL_ITEMS: Array<{
   label: string;
   shortLabel: string;
   shortcut: string;
+  groupStart?: boolean;
   icon: React.ComponentType<{ className?: string }>;
 }> = [
   { id: 'move', label: '移动与变换', shortLabel: '移动', shortcut: 'V', icon: MousePointer2 },
   { id: 'crop', label: '裁剪与校正', shortLabel: '裁剪', shortcut: 'C', icon: Crop },
   { id: 'geometry', label: '几何与透视校正', shortLabel: '透视', shortcut: 'R', icon: Scan },
-  { id: 'wb', label: '白平衡吸管', shortLabel: '白平', shortcut: 'W', icon: Pipette },
+  { id: 'wb', label: '白平衡吸管', shortLabel: '白平', shortcut: 'W', groupStart: true, icon: Pipette },
   { id: 'picker', label: '颜色取色器', shortLabel: '取色', shortcut: 'I', icon: Crosshair },
   { id: 'heal', label: '修复画笔', shortLabel: '修复', shortcut: 'K', icon: Bandage },
   { id: 'clone', label: '仿制图章', shortLabel: '图章', shortcut: 'S', icon: Stamp },
   { id: 'blur-brush', label: '局部模糊画笔', shortLabel: '模糊', shortcut: 'Shift+B', icon: Droplets },
   { id: 'sharpen-brush', label: '局部锐化画笔', shortLabel: '锐化', shortcut: 'Shift+R', icon: Triangle },
-  { id: 'linear-mask', label: '线性渐变蒙版', shortLabel: '线性', shortcut: 'G', icon: Sliders },
+  { id: 'linear-mask', label: '线性渐变蒙版', shortLabel: '线性', shortcut: 'G', groupStart: true, icon: Sliders },
   { id: 'radial-mask', label: '径向渐变蒙版', shortLabel: '径向', shortcut: 'J', icon: CircleDot },
   { id: 'brush', label: '画笔 / 蒙版笔刷', shortLabel: '画笔', shortcut: 'B', icon: Brush },
   { id: 'eraser', label: '橡皮擦', shortLabel: '橡皮', shortcut: 'E', icon: Eraser },
-  { id: 'text', label: '文字工具', shortLabel: '文字', shortcut: 'T', icon: Type },
+  { id: 'text', label: '文字工具', shortLabel: '文字', shortcut: 'T', groupStart: true, icon: Type },
   { id: 'shape', label: '形状工具', shortLabel: '形状', shortcut: 'U', icon: Shapes },
   { id: 'hand', label: '抓手平移', shortLabel: '抓手', shortcut: 'H', icon: Hand },
 ];
@@ -62,6 +64,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onRotate90CW,
   onFlipH,
 }) => {
+  const isMac = isMacPlatform();
   return (
     <aside
       aria-label="编辑工具栏"
@@ -71,25 +74,30 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         {TOOL_ITEMS.map((item) => {
           const Icon = item.icon;
           const active = activeTool === item.id;
+          const keyLabel = formatShortcut(item.shortcut, isMac);
           return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => onSelectTool(item.id)}
-              aria-label={`${item.label} (${item.shortcut})`}
-              aria-pressed={active}
-              title={`${item.label} (${item.shortcut})`}
-              className={`w-10 h-[31px] rounded-md flex flex-col items-center justify-center gap-[2px] transition-colors shrink-0 ${
-                active
-                  ? 'bg-blue-600 text-white shadow-sm'
-                  : 'text-[#A0A8B5] hover:text-white hover:bg-[#23262F]'
-              }`}
-            >
-              <Icon className="w-3.5 h-3.5" />
-              <span className="text-[9.5px] leading-none font-medium">
-                {item.shortLabel}
-              </span>
-            </button>
+            <React.Fragment key={item.id}>
+              {item.groupStart && (
+                <div className="w-7 h-px bg-white/[0.08] my-1 shrink-0" role="separator" />
+              )}
+              <button
+                type="button"
+                onClick={() => onSelectTool(item.id)}
+                aria-label={`${item.label} (${keyLabel})`}
+                aria-pressed={active}
+                title={`${item.label} (${keyLabel})`}
+                className={`w-10 h-[31px] rounded-md flex flex-col items-center justify-center gap-[2px] transition-colors shrink-0 ${
+                  active
+                    ? 'bg-blue-600 text-white shadow-sm'
+                    : 'text-[#A0A8B5] hover:text-white hover:bg-[#23262F]'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                <span className="text-[9.5px] leading-none font-medium">
+                  {item.shortLabel}
+                </span>
+              </button>
+            </React.Fragment>
           );
         })}
       </div>

@@ -1,6 +1,7 @@
 const { app, BrowserWindow, ipcMain, dialog, Menu, session } = require('electron');
 const path = require('path');
 const fs = require('fs/promises');
+const crypto = require('crypto');
 const { Worker } = require('worker_threads');
 const { pathToFileURL } = require('url');
 
@@ -8,8 +9,11 @@ const isDev = !app.isPackaged;
 let mainWindow = null;
 let pendingLcpPath = null;
 
-const MAX_READ_BYTES = 512 * 1024 * 1024; // 512 MB for RAW / image input
-const MAX_WRITE_BYTES = 64 * 1024 * 1024; // 64 MB for export / .lcp output
+const MAX_READ_BYTES = 512 * 1024 * 1024; // 512 MB for RAW / .lcp input
+const MAX_WRITE_BYTES = 1024 * 1024 * 1024; // 1 GB max streaming export / .lcp output
+const MAX_SINGLE_IPC_WRITE_BYTES = 64 * 1024 * 1024; // Single-shot cap; larger payloads stream via chunks
+const MAX_IPC_CHUNK_BYTES = 32 * 1024 * 1024;
+const activeWriteStreams = new Map();
 
 const STANDARD_IMAGE_EXTENSIONS = new Set([
   '.jpg',
@@ -155,7 +159,12 @@ function getRawWorker() {
       }
       rawWorker = null;
     });
-    rawWorker.on('exit', () => {
+    rawWorker.on('exit', (code) => {
+      for (const [id, job] of rawWorkerPending.entries()) {
+        clearTimeout(job.timer);
+        job.reject(new Error(`桌面 RAW 解码进程异常退出 (exit ${code ?? 'unknown'})`));
+        rawWorkerPending.delete(id);
+      }
       rawWorker = null;
     });
   }
@@ -169,7 +178,12 @@ function runRawWorkerTask(payload, transferList = [], timeoutMs = 90_000) {
     const timer = setTimeout(() => {
       if (rawWorkerPending.has(id)) {
         rawWorkerPending.delete(id);
-        reject(new Error('桌面 RAW 解码任务超时'));
+        const stuckWorker = rawWorker;
+        rawWorker = null;
+        if (stuckWorker) {
+          stuckWorker.terminate().catch(() => {});
+        }
+        reject(new Error('桌面 RAW 解码任务超时，已终止并重建后台工作进程'));
       }
     }, timeoutMs);
     rawWorkerPending.set(id, { resolve, reject, timer });
@@ -192,10 +206,15 @@ async function dispatchLcpFileToRenderer(filePath) {
     const real = await authorizeExistingFilePath(filePath, PROJECT_EXTENSIONS);
     if (!real) return;
     const stat = await fs.stat(real);
-    if (stat.size > MAX_WRITE_BYTES) return;
-    const content = await fs.readFile(real, 'utf-8');
+    if (stat.size > MAX_READ_BYTES) return;
+    const buf = await fs.readFile(real);
+    const isZip = buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b;
     const fileName = path.basename(real);
-    mainWindow.webContents.send('desktop:openLcpFile', { fileName, content });
+    mainWindow.webContents.send('desktop:openLcpFile', {
+      fileName,
+      content: isZip ? '' : buf.toString('utf-8'),
+      bytes: new Uint8Array(buf),
+    });
   } catch {
     // Ignore unreadable file argument
   }
@@ -234,8 +253,30 @@ function createWindow() {
     },
   });
 
-  // Hide default OS menu bar; the app renders its own studio menu bar
-  Menu.setApplicationMenu(null);
+  // On macOS keep standard Edit accelerators so Cmd+C/V/X/Z/A work; hide bar on Windows/Linux
+  if (process.platform === 'darwin') {
+    const macMenu = Menu.buildFromTemplate([
+      {
+        label: app.name || 'LiteCanvas',
+        submenu: [{ role: 'about' }, { type: 'separator' }, { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' }, { type: 'separator' }, { role: 'quit' }],
+      },
+      {
+        label: '编辑',
+        submenu: [
+          { role: 'undo' },
+          { role: 'redo' },
+          { type: 'separator' },
+          { role: 'cut' },
+          { role: 'copy' },
+          { role: 'paste' },
+          { role: 'selectAll' },
+        ],
+      },
+    ]);
+    Menu.setApplicationMenu(macMenu);
+  } else {
+    Menu.setApplicationMenu(null);
+  }
 
   // Lock navigation & external window creation
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
@@ -316,27 +357,54 @@ if (!gotLock) {
     return authorizeExistingFilePath(filePath, allAllowed);
   });
 
-  async function resolveUniqueOutputPath(dirPath, safeName) {
+  async function reserveUniqueOutputPath(dirPath, safeName) {
     const parsed = path.parse(safeName);
     const stem = parsed.name || 'export';
     const ext = parsed.ext || '.jpg';
-    let candidate = path.join(dirPath, `${stem}${ext}`);
-    let index = 2;
-    while (index < 10_000) {
+    for (let index = 1; index < 10_000; index++) {
+      const candidate =
+        index === 1
+          ? path.join(dirPath, `${stem}${ext}`)
+          : path.join(dirPath, `${stem} (${index})${ext}`);
       try {
-        await fs.access(candidate);
-        candidate = path.join(dirPath, `${stem} (${index})${ext}`);
-        index += 1;
-      } catch {
-        return candidate;
+        const handle = await fs.open(candidate, 'wx');
+        await handle.close();
+        return { filePath: candidate, reservedPlaceholder: candidate };
+      } catch (err) {
+        if (err && err.code === 'EEXIST') {
+          continue;
+        }
+        throw err;
       }
     }
-    return path.join(dirPath, `${stem}_${Date.now()}${ext}`);
+    const fallbackPath = path.join(dirPath, `${stem}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}${ext}`);
+    const handle = await fs.open(fallbackPath, 'wx');
+    await handle.close();
+    return { filePath: fallbackPath, reservedPlaceholder: fallbackPath };
   }
 
-  ipcMain.handle('desktop:writeFile', async (event, payload) => {
-    assertTrustedSender(event);
-    const rawDir = String(payload?.dirPath ?? '');
+  function makeTempPathInDir(targetFilePath) {
+    const dir = path.dirname(targetFilePath);
+    const token = `${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+    return path.join(dir, `.litecanvas-tmp-${token}`);
+  }
+
+  async function atomicWriteBuffer(targetPath, buf) {
+    const tmpPath = makeTempPathInDir(targetPath);
+    const handle = await fs.open(tmpPath, 'wx');
+    try {
+      await handle.writeFile(buf);
+      await handle.close();
+      await fs.rename(tmpPath, targetPath);
+    } catch (err) {
+      await handle.close().catch(() => {});
+      await fs.unlink(tmpPath).catch(() => {});
+      throw err;
+    }
+  }
+
+  async function validateAuthorizedWriteTarget(dirPath, fileName, deduplicate) {
+    const rawDir = String(dirPath ?? '');
     if (!rawDir || rawDir.includes('\0')) {
       throw new Error('所选输出目录无效');
     }
@@ -348,31 +416,73 @@ if (!gotLock) {
     if (!stat.isDirectory()) {
       throw new Error('所选输出目录无效或不存在');
     }
-
-    const buf = Buffer.from(payload?.data || []);
-    if (buf.byteLength === 0 || buf.byteLength > MAX_WRITE_BYTES) {
-      throw new Error('导出文件体积超出允许范围 (max 64 MB)');
-    }
-
-    const rawName = String(payload?.fileName ?? 'export.jpg');
+    const rawName = String(fileName ?? 'export.jpg');
     const safeName = path.basename(rawName).replace(/[\\/:*?"<>|]/g, '_') || 'export.jpg';
-    const fullPath = payload?.deduplicate
-      ? await resolveUniqueOutputPath(realDir, safeName)
-      : path.join(realDir, safeName);
+    const reservation = deduplicate
+      ? await reserveUniqueOutputPath(realDir, safeName)
+      : { filePath: path.join(realDir, safeName), reservedPlaceholder: null };
 
-    if (!fullPath.startsWith(realDir + path.sep)) {
+    if (!reservation.filePath.startsWith(realDir + path.sep)) {
+      if (reservation.reservedPlaceholder) {
+        await fs.unlink(reservation.reservedPlaceholder).catch(() => {});
+      }
       throw new Error('输出路径越界校验失败');
     }
+    return reservation;
+  }
 
-    await fs.writeFile(fullPath, buf);
-    return { filePath: fullPath };
+  async function cleanupWriteStreamEntry(streamId, deleteFinalPlaceholder = true) {
+    const entry = activeWriteStreams.get(streamId);
+    if (!entry) return;
+    activeWriteStreams.delete(streamId);
+    if (entry.handle) {
+      await entry.handle.close().catch(() => {});
+      entry.handle = null;
+    }
+    if (entry.tmpPath) {
+      await fs.unlink(entry.tmpPath).catch(() => {});
+    }
+    if (deleteFinalPlaceholder && entry.reservedPlaceholder) {
+      await fs.unlink(entry.reservedPlaceholder).catch(() => {});
+    }
+  }
+
+  ipcMain.handle('desktop:beginWrite', async (event, payload) => {
+    assertTrustedSender(event);
+    const expectedBytes = Number(payload?.totalBytes ?? 0);
+    if (expectedBytes > MAX_WRITE_BYTES) {
+      throw new Error('导出文件体积超出 1 GB 允许上限');
+    }
+    const reservation = await validateAuthorizedWriteTarget(
+      payload?.dirPath,
+      payload?.fileName,
+      Boolean(payload?.deduplicate)
+    );
+    const tmpPath = makeTempPathInDir(reservation.filePath);
+    try {
+      const handle = await fs.open(tmpPath, 'wx');
+      const streamId = crypto.randomUUID();
+      activeWriteStreams.set(streamId, {
+        handle,
+        tmpPath,
+        finalPath: reservation.filePath,
+        reservedPlaceholder: reservation.reservedPlaceholder,
+        bytesWritten: 0,
+      });
+      return { streamId, filePath: reservation.filePath };
+    } catch (err) {
+      if (reservation.reservedPlaceholder) {
+        await fs.unlink(reservation.reservedPlaceholder).catch(() => {});
+      }
+      throw err;
+    }
   });
 
-  ipcMain.handle('desktop:saveFileDialog', async (event, payload) => {
+  ipcMain.handle('desktop:beginSaveDialogWrite', async (event, payload) => {
     assertTrustedSender(event);
-    const buf = Buffer.from(payload?.data || []);
-    if (buf.byteLength === 0 || buf.byteLength > MAX_WRITE_BYTES) {
-      throw new Error('保存文件体积超出允许范围 (max 64 MB)');
+    const expectedBytes = Number(payload?.totalBytes ?? 0);
+    if (expectedBytes > MAX_WRITE_BYTES) {
+      throw new Error('保存文件体积超出 1 GB 允许上限');
     }
     const defaultName = path.basename(String(payload?.defaultName ?? 'LiteCanvas_导出'));
     const filters = Array.isArray(payload?.filters) ? payload.filters : undefined;
@@ -384,13 +494,118 @@ if (!gotLock) {
     if (res.canceled || !res.filePath) {
       return { canceled: true };
     }
-    await fs.writeFile(res.filePath, buf);
+    const tmpPath = makeTempPathInDir(res.filePath);
+    const handle = await fs.open(tmpPath, 'wx');
+    const streamId = crypto.randomUUID();
+    activeWriteStreams.set(streamId, {
+      handle,
+      tmpPath,
+      finalPath: res.filePath,
+      reservedPlaceholder: null,
+      bytesWritten: 0,
+    });
+    return { canceled: false, streamId, filePath: res.filePath };
+  });
+
+  ipcMain.handle('desktop:writeChunk', async (event, payload) => {
+    assertTrustedSender(event);
+    const streamId = String(payload?.streamId ?? '');
+    const entry = activeWriteStreams.get(streamId);
+    if (!entry || !entry.handle) {
+      throw new Error('写入流不存在或已关闭');
+    }
+    const chunkBuf = Buffer.from(payload?.chunk || []);
+    if (chunkBuf.byteLength > MAX_IPC_CHUNK_BYTES) {
+      await cleanupWriteStreamEntry(streamId, true);
+      throw new Error('单次写入分块超出允许上限');
+    }
+    if (entry.bytesWritten + chunkBuf.byteLength > MAX_WRITE_BYTES) {
+      await cleanupWriteStreamEntry(streamId, true);
+      throw new Error('写入总体积超出 1 GB 允许上限');
+    }
+    if (chunkBuf.byteLength > 0) {
+      await entry.handle.write(chunkBuf, 0, chunkBuf.byteLength, null);
+      entry.bytesWritten += chunkBuf.byteLength;
+    }
+    return { bytesWritten: entry.bytesWritten };
+  });
+
+  ipcMain.handle('desktop:commitWrite', async (event, payload) => {
+    assertTrustedSender(event);
+    const streamId = String(payload?.streamId ?? '');
+    const entry = activeWriteStreams.get(streamId);
+    if (!entry || !entry.handle) {
+      throw new Error('写入流不存在或已关闭');
+    }
+    activeWriteStreams.delete(streamId);
+    try {
+      await entry.handle.close();
+      entry.handle = null;
+      await fs.rename(entry.tmpPath, entry.finalPath);
+      return { filePath: entry.finalPath };
+    } catch (err) {
+      await fs.unlink(entry.tmpPath).catch(() => {});
+      if (entry.reservedPlaceholder) {
+        await fs.unlink(entry.reservedPlaceholder).catch(() => {});
+      }
+      throw err;
+    }
+  });
+
+  ipcMain.handle('desktop:abortWrite', async (event, payload) => {
+    assertTrustedSender(event);
+    const streamId = String(payload?.streamId ?? '');
+    await cleanupWriteStreamEntry(streamId, true);
+    return { aborted: true };
+  });
+
+  ipcMain.handle('desktop:writeFile', async (event, payload) => {
+    assertTrustedSender(event);
+    const buf = Buffer.from(payload?.data || []);
+    if (buf.byteLength === 0 || buf.byteLength > MAX_SINGLE_IPC_WRITE_BYTES) {
+      throw new Error('单次写入体积超出允许范围，请使用流式分块写入通道');
+    }
+    const reservation = await validateAuthorizedWriteTarget(
+      payload?.dirPath,
+      payload?.fileName,
+      Boolean(payload?.deduplicate)
+    );
+    try {
+      await atomicWriteBuffer(reservation.filePath, buf);
+      return { filePath: reservation.filePath };
+    } catch (err) {
+      if (reservation.reservedPlaceholder) {
+        await fs.unlink(reservation.reservedPlaceholder).catch(() => {});
+      }
+      throw err;
+    }
+  });
+
+  ipcMain.handle('desktop:saveFileDialog', async (event, payload) => {
+    assertTrustedSender(event);
+    const buf = Buffer.from(payload?.data || []);
+    if (buf.byteLength === 0 || buf.byteLength > MAX_SINGLE_IPC_WRITE_BYTES) {
+      throw new Error('单次保存体积超出允许范围，请使用流式分块写入通道');
+    }
+    const defaultName = path.basename(String(payload?.defaultName ?? 'LiteCanvas_导出'));
+    const filters = Array.isArray(payload?.filters) ? payload.filters : undefined;
+    const res = await dialog.showSaveDialog(mainWindow ?? undefined, {
+      title: '保存文件',
+      defaultPath: defaultName,
+      filters,
+    });
+    if (res.canceled || !res.filePath) {
+      return { canceled: true };
+    }
+    await atomicWriteBuffer(res.filePath, buf);
     return { canceled: false, filePath: res.filePath };
   });
 
   ipcMain.handle('desktop:pickFilesDialog', async (event, options = {}) => {
     assertTrustedSender(event);
-    const opts = options && typeof options === 'object' ? options : {};
+    const opts = /** @type {Record<string, any>} */ (
+      options && typeof options === 'object' ? options : {}
+    );
     const title =
       typeof opts.title === 'string' && opts.title.trim()
         ? opts.title.trim()
@@ -444,6 +659,7 @@ if (!gotLock) {
       task: 'decode-raw',
       filePath: realPath,
       halfSize: Boolean(options && options.halfSize),
+      autoBright: options && options.autoBright !== undefined ? Boolean(options.autoBright) : true,
     });
     if (res.kind === 'rgba' && res.rgba) {
       return {
@@ -528,7 +744,7 @@ if (!gotLock) {
           width: decoded.width,
           height: decoded.height,
           bitDepth: decoded.exif?.rawParams?.bitsPerSample || 14,
-          colorProfile: 'sRGB IEC61966-2.1',
+          colorProfile: decoded.exif?.colorProfile || decoded.exif?.rawParams?.colorSpace || 'sRGB IEC61966-2.1',
           ...decoded.exif,
         },
       };
@@ -579,6 +795,9 @@ if (!gotLock) {
   });
 
   app.on('window-all-closed', () => {
+    for (const streamId of Array.from(activeWriteStreams.keys())) {
+      void cleanupWriteStreamEntry(streamId, true);
+    }
     if (rawWorker) {
       rawWorker.terminate().catch(() => {});
       rawWorker = null;

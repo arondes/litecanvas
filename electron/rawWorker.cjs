@@ -187,13 +187,14 @@ function loadNativeLibRawAddon() {
     `litecanvas_libraw.${process.platform}-${process.arch}.node`,
     'litecanvas_libraw.node',
   ];
+  const resourcesPath = /** @type {{ resourcesPath?: string }} */ (process).resourcesPath || '';
   const baseDirs = [
     path.join(unpackedDir, 'native'),
     path.join(__dirname, 'native'),
     path.join(unpackedDir, 'native', 'build', 'Release'),
     path.join(__dirname, 'native', 'build', 'Release'),
-    path.join(process.resourcesPath || '', 'app.asar.unpacked', 'electron', 'native'),
-    path.join(process.resourcesPath || '', 'native'),
+    path.join(resourcesPath, 'app.asar.unpacked', 'electron', 'native'),
+    path.join(resourcesPath, 'native'),
     path.join(process.cwd(), 'electron', 'native'),
     path.join(process.cwd(), 'electron', 'native', 'build', 'Release'),
   ];
@@ -223,12 +224,13 @@ function findExecutableOnDisk(baseName) {
   const isWin = process.platform === 'win32';
   const binName = isWin ? `${baseName}.exe` : baseName;
   const unpackedDir = __dirname.replace('app.asar', 'app.asar.unpacked');
+  const resourcesPath = /** @type {{ resourcesPath?: string }} */ (process).resourcesPath || '';
   const candidates = [
     path.join(unpackedDir, 'bin', binName),
     path.join(__dirname, 'bin', binName),
-    path.join(process.resourcesPath || '', 'app.asar.unpacked', 'electron', 'bin', binName),
-    path.join(process.resourcesPath || '', 'bin', binName),
-    path.join(process.resourcesPath || '', 'electron', 'bin', binName),
+    path.join(resourcesPath, 'app.asar.unpacked', 'electron', 'bin', binName),
+    path.join(resourcesPath, 'bin', binName),
+    path.join(resourcesPath, 'electron', 'bin', binName),
     path.join(__dirname, binName),
     path.join(process.cwd(), 'electron', 'bin', binName),
   ];
@@ -250,13 +252,33 @@ function findExecutableOnDisk(baseName) {
   return null;
 }
 
-function getRawMetadataViaCli(binPath, filePath) {
+function getRawMetadataViaCli(binPath, filePath, timeoutMs = 15_000) {
   if (!binPath) return Promise.resolve({});
   return new Promise((resolve) => {
     const proc = spawn(binPath, ['-i', '-v', filePath], { windowsHide: true });
     let out = '';
-    proc.stdout.on('data', (d) => (out += d.toString()));
-    proc.stderr.on('data', (d) => (out += d.toString()));
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+    const timer = setTimeout(() => {
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // ignore kill error
+      }
+      finish({});
+    }, timeoutMs);
+    const appendChunk = (d) => {
+      if (out.length < 262_144) {
+        out += d.toString().slice(0, 262_144 - out.length);
+      }
+    };
+    proc.stdout.on('data', appendChunk);
+    proc.stderr.on('data', appendChunk);
     proc.on('close', () => {
       const exif = {};
       const rawParams = {};
@@ -300,35 +322,93 @@ function getRawMetadataViaCli(binPath, filePath) {
       if (Object.keys(rawParams).length > 0) {
         exif.rawParams = rawParams;
       }
-      resolve(exif);
+      finish(exif);
     });
-    proc.on('error', () => resolve({}));
+    proc.on('error', () => finish({}));
   });
 }
 
-function runSubprocessPpmDecode(binPath, args, envExtra = {}) {
+const MAX_SUBPROCESS_STDOUT_BYTES = 480 * 1024 * 1024;
+const MAX_SUBPROCESS_STDERR_CHARS = 16_384;
+const SUBPROCESS_DECODE_TIMEOUT_MS = 90_000;
+
+function runSubprocessPpmDecode(
+  binPath,
+  args,
+  envExtra = {},
+  timeoutMs = SUBPROCESS_DECODE_TIMEOUT_MS
+) {
   return new Promise((resolve, reject) => {
     const proc = spawn(binPath, args, {
       windowsHide: true,
       env: { ...process.env, ...envExtra },
     });
     const chunks = [];
+    let stdoutBytes = 0;
     let stderr = '';
-    proc.stdout.on('data', (chunk) => chunks.push(chunk));
-    proc.stderr.on('data', (chunk) => (stderr += chunk.toString()));
-    proc.on('close', (code) => {
-      if (code !== 0 || chunks.length === 0) {
-        return reject(new Error(stderr.trim() || `原生 RAW 子进程退出码 ${code}`));
-      }
+    let settled = false;
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err instanceof Error ? err : new Error(String(err)));
+    };
+
+    const timer = setTimeout(() => {
       try {
-        const ppmBuf = Buffer.concat(chunks);
-        const parsed = parsePpmToRgba(ppmBuf);
-        resolve(parsed);
-      } catch (err) {
-        reject(err);
+        proc.kill('SIGKILL');
+      } catch {
+        // ignore kill error
+      }
+      fail(new Error(`原生 RAW 解码子进程超时 (${Math.round(timeoutMs / 1000)}s)`));
+    }, timeoutMs);
+
+    proc.stdout.on('data', (chunk) => {
+      if (settled) return;
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > MAX_SUBPROCESS_STDOUT_BYTES) {
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          // ignore kill error
+        }
+        chunks.length = 0;
+        fail(
+          new Error(
+            `原生 RAW 解码输出流超出安全上限 (${Math.round(MAX_SUBPROCESS_STDOUT_BYTES / 1024 / 1024)} MB)`
+          )
+        );
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    proc.stderr.on('data', (chunk) => {
+      if (stderr.length < MAX_SUBPROCESS_STDERR_CHARS) {
+        stderr += chunk.toString().slice(0, MAX_SUBPROCESS_STDERR_CHARS - stderr.length);
       }
     });
-    proc.on('error', (err) => reject(err));
+
+    proc.on('close', (code) => {
+      if (settled) return;
+      clearTimeout(timer);
+      if (code !== 0 || chunks.length === 0) {
+        fail(new Error(stderr.trim() || `原生 RAW 子进程退出码 ${code}`));
+        return;
+      }
+      try {
+        const ppmBuf = Buffer.concat(chunks, stdoutBytes);
+        chunks.length = 0;
+        const parsed = parsePpmToRgba(ppmBuf);
+        settled = true;
+        resolve(parsed);
+      } catch (err) {
+        fail(err);
+      }
+    });
+
+    proc.on('error', (err) => fail(err));
   });
 }
 
@@ -353,6 +433,8 @@ async function decodeRawMultiEngine(filePath, options = {}) {
   }
 
   const wantHalfSize = Boolean(options && options.halfSize);
+  const wantAutoBright =
+    options && options.autoBright !== undefined ? Boolean(options.autoBright) : true;
   const threads = resolveWorkerEnvThreads();
   if (!process.env.OMP_NUM_THREADS) {
     process.env.OMP_NUM_THREADS = String(threads);
@@ -363,7 +445,10 @@ async function decodeRawMultiEngine(filePath, options = {}) {
   const nativeAddon = loadNativeLibRawAddon();
   if (nativeAddon) {
     try {
-      const decoded = nativeAddon.decodeRawFileSync(filePath, { halfSize: wantHalfSize });
+      const decoded = nativeAddon.decodeRawFileSync(filePath, {
+        halfSize: wantHalfSize,
+        autoBright: wantAutoBright,
+      });
       if (decoded && decoded.rgba && decoded.width > 0 && decoded.height > 0) {
         const transferableRgba = new Uint8Array(decoded.rgba.length);
         transferableRgba.set(decoded.rgba);
@@ -390,9 +475,18 @@ async function decodeRawMultiEngine(filePath, options = {}) {
   const dcrawEmuBin = findExecutableOnDisk('dcraw_emu');
   if (dcrawEmuBin) {
     try {
-      const emuArgs = wantHalfSize
-        ? ['-h', '-w', '-q', '3', '-o', '1', '-Z', '-', filePath]
-        : ['-w', '-q', '3', '-o', '1', '-Z', '-', filePath];
+      const emuArgs = [
+        ...(wantHalfSize ? ['-h'] : []),
+        '-w',
+        ...(wantAutoBright ? [] : ['-W']),
+        '-q',
+        '3',
+        '-o',
+        '1',
+        '-Z',
+        '-',
+        filePath,
+      ];
       const [exif, decoded] = await Promise.all([
         getRawMetadataViaCli(dcrawEmuBin, filePath),
         runSubprocessPpmDecode(
@@ -422,9 +516,15 @@ async function decodeRawMultiEngine(filePath, options = {}) {
   const dcrawBin = findExecutableOnDisk('dcraw');
   if (dcrawBin) {
     try {
-      const dcrawArgs = wantHalfSize
-        ? ['-c', '-h', '-w', '-q', '3', filePath]
-        : ['-c', '-w', '-q', '3', filePath];
+      const dcrawArgs = [
+        '-c',
+        ...(wantHalfSize ? ['-h'] : []),
+        '-w',
+        ...(wantAutoBright ? [] : ['-W']),
+        '-q',
+        '3',
+        filePath,
+      ];
       const [exif, decoded] = await Promise.all([
         getRawMetadataViaCli(dcrawBin, filePath),
         runSubprocessPpmDecode(dcrawBin, dcrawArgs),
@@ -482,6 +582,7 @@ if (parentPort) {
       if (task === 'decode-raw' || task === 'decode-libraw') {
         const result = await decodeRawMultiEngine(msg.filePath, {
           halfSize: Boolean(msg.halfSize),
+          autoBright: Boolean(msg.autoBright),
         });
         const transfer =
           result.kind === 'rgba' && result.rgba
@@ -494,6 +595,15 @@ if (parentPort) {
       }
 
       if (task === 'scan-embedded-jpeg') {
+        const stat = await fs.stat(msg.filePath);
+        if (stat.size > MAX_RAW_FILE_BYTES) {
+          parentPort.postMessage({
+            id,
+            ok: false,
+            error: `RAW 文件超过 512 MB 安全限制 (${Math.round(stat.size / 1024 / 1024)} MB)`,
+          });
+          return;
+        }
         const fileBuf = await fs.readFile(msg.filePath);
         const largest = findLargestEmbeddedJpegBytes(new Uint8Array(fileBuf));
         if (!largest) {

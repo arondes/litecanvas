@@ -12,10 +12,13 @@ import {
 } from 'lucide-react';
 import {
   clamp,
+  cloneRawDevelopConfig,
   DEFAULT_ADJUSTMENTS,
   DEFAULT_CURVES,
   DEFAULT_HSL,
+  DEFAULT_RAW_DEVELOP,
   HistogramData,
+  isRawDevelopNeutral,
 } from '../engine/adjustments';
 import {
   cloneGeometry,
@@ -39,6 +42,9 @@ import type {
   HslAdjustments,
   ImageLayer,
   PointColorSwatch,
+  RawDemosaicMethod,
+  RawDevelopConfig,
+  RawWbPreset,
   ToneCurves,
   ToolType,
 } from '../types/editor';
@@ -46,9 +52,11 @@ import type {
 interface AdjustmentsTabProps {
   imageLayer: ImageLayer | null;
   activeTool: ToolType;
-  histogram: HistogramData | null;
+  histogram?: HistogramData | null;
   hasCopiedParams: boolean;
   isRawSource: boolean;
+  canRedevelopRaw?: boolean;
+  isRedevelopingRaw?: boolean;
   wbStrategy: AutoWbStrategy;
   canRestorePreAuto: boolean;
   activePointColorId: string | null;
@@ -86,6 +94,8 @@ interface AdjustmentsTabProps {
   onPasteParams: () => void;
   onActivateWbTool: () => void;
   onSaveAsPreset: (name: string, adjustments: Adjustments) => void;
+  onUpdateRawDevelop?: (next: RawDevelopConfig, commitLabel?: string) => void;
+  onRedevelopRaw?: () => void;
 }
 
 interface SliderConfig {
@@ -152,6 +162,8 @@ export const AdjustmentsTab: React.FC<AdjustmentsTabProps> = ({
   histogram,
   hasCopiedParams,
   isRawSource,
+  canRedevelopRaw,
+  isRedevelopingRaw,
   wbStrategy,
   canRestorePreAuto,
   activePointColorId,
@@ -181,8 +193,11 @@ export const AdjustmentsTab: React.FC<AdjustmentsTabProps> = ({
   onPasteParams,
   onActivateWbTool,
   onSaveAsPreset,
+  onUpdateRawDevelop,
+  onRedevelopRaw,
 }) => {
   const [openGroups, setOpenGroups] = useState({
+    rawDevelop: true,
     exposure: true,
     color: true,
     curves: false,
@@ -219,6 +234,8 @@ export const AdjustmentsTab: React.FC<AdjustmentsTabProps> = ({
   }
 
   const adj: Adjustments = { ...DEFAULT_ADJUSTMENTS, ...imageLayer.adjustments };
+  const rawDev: RawDevelopConfig = cloneRawDevelopConfig(imageLayer.rawDevelop);
+  const rawDevModified = !isRawDevelopNeutral(rawDev) || rawDev.demosaic !== DEFAULT_RAW_DEVELOP.demosaic;
   const geo: GeometryConfig = cloneGeometry(imageLayer.geometry);
   const hasModifiedGeometry = !isGeometryNeutral(geo) || geo.autoLensProfile || !isFourPointIdentity(geo.fourPoint);
   const colorGrading = cloneColorGrading(imageLayer.colorGrading);
@@ -514,6 +531,283 @@ export const AdjustmentsTab: React.FC<AdjustmentsTabProps> = ({
           onRunAutoAction={onRunAutoEnhance}
           onRestorePreAuto={onRestorePreAuto}
         />
+
+        {isRawSource && onUpdateRawDevelop && (
+          <div className="border-b border-white/[0.06] py-2" data-testid="raw-develop-section">
+            <div className="px-3.5 py-1 flex items-center justify-between">
+              <button
+                type="button"
+                onClick={() => setOpenGroups((g) => ({ ...g, rawDevelop: !g.rawDevelop }))}
+                aria-expanded={openGroups.rawDevelop}
+                className="flex-1 flex items-center gap-1.5 text-left text-xs font-semibold text-[#E4E7EC] hover:text-white"
+              >
+                {openGroups.rawDevelop ? (
+                  <ChevronDown className="w-3.5 h-3.5 text-[#8E96A4] shrink-0" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5 text-[#8E96A4] shrink-0" />
+                )}
+                <span>RAW 显影参数</span>
+                <span className="ml-1 px-1.5 py-0.5 rounded bg-emerald-600/20 text-[9px] font-medium text-emerald-300">
+                  16-bit 线性
+                </span>
+              </button>
+              {rawDevModified && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateRawDevelop({ ...DEFAULT_RAW_DEVELOP }, '重置 RAW 显影参数')
+                  }
+                  title="重置 RAW 显影参数"
+                  aria-label="重置 RAW 显影参数"
+                  className="p-1 rounded text-[#8E96A4] hover:text-white hover:bg-white/10"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+
+            {openGroups.rawDevelop && (
+              <div className="px-3.5 pt-2 pb-1 space-y-2.5">
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="raw-wb-preset"
+                      className="text-[10px] text-[#A0A8B5] block"
+                    >
+                      白平衡预设
+                    </label>
+                    <select
+                      id="raw-wb-preset"
+                      value={rawDev.wbPreset}
+                      onChange={(e) =>
+                        onUpdateRawDevelop(
+                          { ...rawDev, wbPreset: e.target.value as RawWbPreset },
+                          `切换 RAW 白平衡 (${e.target.value})`
+                        )
+                      }
+                      className="w-full bg-[#121418] border border-white/[0.1] rounded px-2 py-1 text-[11px] text-[#E4E7EC] focus:outline-none focus:border-blue-500"
+                    >
+                      <option value="as-shot">原片拍摄 (As Shot)</option>
+                      <option value="auto">自动白平衡 (Auto)</option>
+                      <option value="daylight">日光 (Daylight)</option>
+                      <option value="cloudy">阴天 / 阴影</option>
+                      <option value="tungsten">白炽灯 (Tungsten)</option>
+                      <option value="fluorescent">荧光灯</option>
+                    </select>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="raw-demosaic-method"
+                      className="text-[10px] text-[#A0A8B5] block"
+                    >
+                      去马赛克算法
+                    </label>
+                    <select
+                      id="raw-demosaic-method"
+                      value={rawDev.demosaic}
+                      onChange={(e) =>
+                        onUpdateRawDevelop(
+                          { ...rawDev, demosaic: e.target.value as RawDemosaicMethod },
+                          `切换去马赛克 (${e.target.value.toUpperCase()})`
+                        )
+                      }
+                      className="w-full bg-[#121418] border border-white/[0.1] rounded px-2 py-1 text-[11px] text-[#E4E7EC] focus:outline-none focus:border-blue-500"
+                    >
+                      <option value="ahd">AHD（标准高画质）</option>
+                      <option value="dcb">DCB（高细节低伪彩）</option>
+                      <option value="dht">DHT（平滑精细纹理）</option>
+                      <option value="linear">Linear（极速线性）</option>
+                    </select>
+                  </div>
+                </div>
+
+                {/* Highlight Recovery */}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <label
+                      htmlFor="raw-highlight-recovery"
+                      onDoubleClick={() =>
+                        onUpdateRawDevelop(
+                          { ...rawDev, highlightRecovery: 0 },
+                          '重置 RAW 高光恢复'
+                        )
+                      }
+                      title="双击恢复默认值"
+                      className={`cursor-pointer select-none ${
+                        rawDev.highlightRecovery > 0
+                          ? 'text-blue-300 font-medium'
+                          : 'text-[#A0A8B5]'
+                      }`}
+                    >
+                      高光恢复 (Highlight Recovery)
+                    </label>
+                    <span className="font-mono-tabular text-[#E4E7EC]">
+                      {Math.round(rawDev.highlightRecovery)}%
+                    </span>
+                  </div>
+                  <input
+                    id="raw-highlight-recovery"
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={1}
+                    value={rawDev.highlightRecovery}
+                    onPointerDown={() =>
+                      onBeginTransaction('adjust_raw_develop', '调整 RAW 高光恢复')
+                    }
+                    onChange={(e) => {
+                      onBeginTransaction('adjust_raw_develop', '调整 RAW 高光恢复');
+                      onUpdateRawDevelop({
+                        ...rawDev,
+                        highlightRecovery: clamp(Number(e.target.value), 0, 100),
+                      });
+                    }}
+                    onPointerUp={() =>
+                      onCommitTransaction('调整 RAW 高光恢复', 'adjust_raw_develop')
+                    }
+                    onBlur={() =>
+                      onCommitTransaction('调整 RAW 高光恢复', 'adjust_raw_develop')
+                    }
+                    className="studio-slider w-full"
+                  />
+                </div>
+
+                {/* Black Point & White Point */}
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <label
+                        htmlFor="raw-black-point"
+                        onDoubleClick={() =>
+                          onUpdateRawDevelop({ ...rawDev, blackPoint: 0 }, '重置 RAW 黑点')
+                        }
+                        className={`cursor-pointer select-none ${
+                          rawDev.blackPoint !== 0
+                            ? 'text-blue-300 font-medium'
+                            : 'text-[#A0A8B5]'
+                        }`}
+                      >
+                        黑点 (Black)
+                      </label>
+                      <span className="font-mono-tabular text-[#E4E7EC]">
+                        {rawDev.blackPoint}
+                      </span>
+                    </div>
+                    <input
+                      id="raw-black-point"
+                      type="range"
+                      min={-50}
+                      max={50}
+                      step={1}
+                      value={rawDev.blackPoint}
+                      onPointerDown={() =>
+                        onBeginTransaction('adjust_raw_develop', '调整 RAW 黑点')
+                      }
+                      onChange={(e) => {
+                        onBeginTransaction('adjust_raw_develop', '调整 RAW 黑点');
+                        onUpdateRawDevelop({
+                          ...rawDev,
+                          blackPoint: clamp(Number(e.target.value), -50, 50),
+                        });
+                      }}
+                      onPointerUp={() =>
+                        onCommitTransaction('调整 RAW 黑点', 'adjust_raw_develop')
+                      }
+                      onBlur={() =>
+                        onCommitTransaction('调整 RAW 黑点', 'adjust_raw_develop')
+                      }
+                      className="studio-slider w-full"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <label
+                        htmlFor="raw-white-point"
+                        onDoubleClick={() =>
+                          onUpdateRawDevelop({ ...rawDev, whitePoint: 0 }, '重置 RAW 白点')
+                        }
+                        className={`cursor-pointer select-none ${
+                          rawDev.whitePoint !== 0
+                            ? 'text-blue-300 font-medium'
+                            : 'text-[#A0A8B5]'
+                        }`}
+                      >
+                        白点 (White)
+                      </label>
+                      <span className="font-mono-tabular text-[#E4E7EC]">
+                        {rawDev.whitePoint}
+                      </span>
+                    </div>
+                    <input
+                      id="raw-white-point"
+                      type="range"
+                      min={-50}
+                      max={50}
+                      step={1}
+                      value={rawDev.whitePoint}
+                      onPointerDown={() =>
+                        onBeginTransaction('adjust_raw_develop', '调整 RAW 白点')
+                      }
+                      onChange={(e) => {
+                        onBeginTransaction('adjust_raw_develop', '调整 RAW 白点');
+                        onUpdateRawDevelop({
+                          ...rawDev,
+                          whitePoint: clamp(Number(e.target.value), -50, 50),
+                        });
+                      }}
+                      onPointerUp={() =>
+                        onCommitTransaction('调整 RAW 白点', 'adjust_raw_develop')
+                      }
+                      onBlur={() =>
+                        onCommitTransaction('调整 RAW 白点', 'adjust_raw_develop')
+                      }
+                      className="studio-slider w-full"
+                    />
+                  </div>
+                </div>
+
+                {/* Neutral baseline & re-develop */}
+                <div className="flex items-center justify-between gap-2 pt-0.5">
+                  <label
+                    className="flex items-center gap-1.5 text-[11px] text-[#D0D5DD] cursor-pointer"
+                    title="默认关闭，按标准自适应亮度显影 RAW；勾选后切换为保留更多线性暗部/高光余量的中性基线"
+                  >
+                    <input
+                      type="checkbox"
+                      aria-label="中性线性基线"
+                      checked={rawDev.neutralBaseline}
+                      onChange={(e) =>
+                        onUpdateRawDevelop(
+                          { ...rawDev, neutralBaseline: e.target.checked },
+                          e.target.checked ? '开启中性线性基线' : '关闭中性线性基线'
+                        )
+                      }
+                      className="accent-blue-500"
+                    />
+                    <span>中性线性基线</span>
+                  </label>
+                  {onRedevelopRaw && (
+                    <button
+                      type="button"
+                      disabled={!canRedevelopRaw || isRedevelopingRaw}
+                      onClick={onRedevelopRaw}
+                      title={
+                        canRedevelopRaw
+                          ? '使用当前去马赛克与显影设置重新解码 RAW 传感器'
+                          : '示例图 / 缺少原始 RAW 文件句柄，实时显影参数已生效'
+                      }
+                      className="px-2 py-1 rounded bg-blue-600/25 hover:bg-blue-600/40 disabled:opacity-40 disabled:pointer-events-none text-[10px] font-medium text-blue-200 whitespace-nowrap"
+                    >
+                      {isRedevelopingRaw ? '显影中...' : '重解码传感器'}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         {renderSliderGroup('exposure', '基础光影', EXPOSURE_SLIDERS)}
 

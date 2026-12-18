@@ -1,8 +1,9 @@
 import React, { useMemo } from 'react';
 import type { HistogramData } from '../engine/adjustments';
+import { useHistogramData } from '../utils/histogramStore';
 
 interface HistogramPanelProps {
-  histogram: HistogramData | null;
+  histogram?: HistogramData | null;
   showHighlightWarning: boolean;
   showShadowWarning: boolean;
   onToggleHighlightWarning: () => void;
@@ -40,27 +41,30 @@ export const HistogramPanel: React.FC<HistogramPanelProps> = ({
   onToggleHighlightWarning,
   onToggleShadowWarning,
 }) => {
+  const storeHistogram = useHistogramData();
+  const activeHistogram = histogram !== undefined ? histogram : storeHistogram;
+
   const paths = useMemo(() => {
-    if (!histogram) return null;
+    if (!activeHistogram) return null;
     const w = 280;
     const h = 68;
-    const shadowPct = ((histogram.shadowRatio ?? 0) * 100).toFixed(1);
-    const highlightPct = ((histogram.highlightRatio ?? 0) * 100).toFixed(1);
+    const shadowPct = ((activeHistogram.shadowRatio ?? 0) * 100).toFixed(1);
+    const highlightPct = ((activeHistogram.highlightRatio ?? 0) * 100).toFixed(1);
     return {
-      luma: buildChannelPath(histogram.luma, histogram.maxCount, w, h),
-      r: buildChannelPath(histogram.r, histogram.maxCount, w, h),
-      g: buildChannelPath(histogram.g, histogram.maxCount, w, h),
-      b: buildChannelPath(histogram.b, histogram.maxCount, w, h),
+      luma: buildChannelPath(activeHistogram.luma, activeHistogram.maxCount, w, h),
+      r: buildChannelPath(activeHistogram.r, activeHistogram.maxCount, w, h),
+      g: buildChannelPath(activeHistogram.g, activeHistogram.maxCount, w, h),
+      b: buildChannelPath(activeHistogram.b, activeHistogram.maxCount, w, h),
       shadowClip:
-        (histogram.shadowRatio ?? 0) > 0.002 ||
-        histogram.luma[0] > histogram.maxCount * 0.65,
+        (activeHistogram.shadowRatio ?? 0) > 0.002 ||
+        activeHistogram.luma[0] > activeHistogram.maxCount * 0.65,
       highlightClip:
-        (histogram.highlightRatio ?? 0) > 0.002 ||
-        histogram.luma[255] > histogram.maxCount * 0.65,
+        (activeHistogram.highlightRatio ?? 0) > 0.002 ||
+        activeHistogram.luma[255] > activeHistogram.maxCount * 0.65,
       shadowPct,
       highlightPct,
     };
-  }, [histogram]);
+  }, [activeHistogram]);
 
   return (
     <div className="px-3 py-2 bg-[#14161A] border-b border-white/[0.08] shrink-0">

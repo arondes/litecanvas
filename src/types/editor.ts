@@ -142,6 +142,25 @@ export type RawDecodeEngine =
 
 export type RawPipelineStage = 'embedded-preview' | 'working-proxy' | 'full';
 
+export type RawWbPreset =
+  | 'as-shot'
+  | 'auto'
+  | 'daylight'
+  | 'cloudy'
+  | 'tungsten'
+  | 'fluorescent';
+
+export type RawDemosaicMethod = 'ahd' | 'dcb' | 'dht' | 'linear';
+
+export interface RawDevelopConfig {
+  highlightRecovery: number; // 0 ~ 100 (0 = off, >0 maps to LibRaw highlight rebuild + high-precision recovery)
+  blackPoint: number; // -50 ~ +50
+  whitePoint: number; // -50 ~ +50
+  wbPreset: RawWbPreset;
+  demosaic: RawDemosaicMethod;
+  neutralBaseline: boolean; // true = noAutoBright linear neutral baseline
+}
+
 export interface RawExifParameters {
   rawFormat?: string; // e.g. 'NEF', 'ARW', 'CR2', 'CR3', 'DNG', 'RAF'
   decodeEngine?: RawDecodeEngine;
@@ -359,6 +378,7 @@ export interface ImageLayer extends BaseLayer {
   rating?: PhotoRating;
   filter: FilterConfig;
   filmLab?: FilmLabConfig;
+  rawDevelop?: RawDevelopConfig;
 }
 
 export interface TextLayer extends BaseLayer {
@@ -466,6 +486,7 @@ export type HistoryActionType =
   | 'adjust_exposure'
   | 'adjust_color'
   | 'adjust_detail'
+  | 'adjust_raw_develop'
   | 'adjust_curve'
   | 'adjust_hsl'
   | 'adjust_color_grading'
@@ -561,6 +582,7 @@ export interface SerializedEditSnapshot {
   project: ProjectMeta;
   layers: Layer[];
   selectedLayerId?: string | null;
+  stackDocument?: StackDocumentMetadata;
 }
 
 export interface BrushSettings {
@@ -606,6 +628,12 @@ export interface PhotoCatalogEntry {
   sourceType: 'workspace' | 'scanned' | 'recent';
   scannedAt: number;
   exif: ExifMetadata;
+  folderPath?: string;
+  rating?: PhotoRating;
+  cullFlag?: CullFlag;
+  colorLabel?: ColorLabel;
+  thumbnailSrc?: string;
+  dataUrl?: string;
 }
 
 export interface CopiedEditParams {
@@ -617,6 +645,7 @@ export interface CopiedEditParams {
   geometry?: GeometryConfig;
   filter: FilterConfig;
   filmLab?: FilmLabConfig;
+  rawDevelop?: RawDevelopConfig;
 }
 
 export type AutoWbStrategy = 'auto' | 'gray-world' | 'white-patch';
@@ -890,6 +919,8 @@ export interface FilmScratchesConfig {
   width: number; // 10..100
   opacity: number; // 0..100
   orientation: FilmScratchOrientation;
+  agingTraces?: boolean; // 随机做旧磨损与折痕
+  agingIntensity?: number; // 0..100 做旧痕迹强度
 }
 
 export interface FilmDustConfig {
@@ -927,6 +958,26 @@ export interface FilmBloomConfig {
   detailRetention: number; // 0..100
 }
 
+export type FilmFrameStyle =
+  | 'none'
+  | 'instant_white'
+  | 'instant_black'
+  | 'film_sprocket_135'
+  | 'vintage_worn'
+  | 'cinema_wide'
+  | 'clean_minimal'
+  | 'rounded_warm';
+
+export interface FilmFrameConfig {
+  enabled: boolean;
+  style: FilmFrameStyle;
+  width: number; // 5..100
+  opacity: number; // 0..100
+  aging: number; // 0..100
+  color?: string;
+  seed?: number;
+}
+
 export interface FilmEffectsConfig {
   vignette: FilmVignetteConfig;
   lightLeak: FilmLightLeakConfig;
@@ -936,6 +987,7 @@ export interface FilmEffectsConfig {
   fade: FilmFadeConfig;
   halation: FilmHalationConfig;
   bloom: FilmBloomConfig;
+  frame?: FilmFrameConfig;
 }
 
 export interface FilmLabConfig {

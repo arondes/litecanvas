@@ -26,16 +26,25 @@ export class ByteBudgetLruCache<T> {
   private evictions = 0;
   private readonly maxEntries: number;
   private readonly maxBytes: number;
+  private readonly maxEntryBytes: number;
   private readonly onEvict?: (value: T, key: string) => void;
+  private readonly onBudgetChange?: () => void;
 
   constructor(options: {
     maxEntries: number;
     maxBytes: number;
+    maxEntryBytes?: number;
     onEvict?: (value: T, key: string) => void;
+    onBudgetChange?: () => void;
   }) {
     this.maxEntries = Math.max(1, Math.floor(options.maxEntries));
     this.maxBytes = Math.max(1024, Math.floor(options.maxBytes));
+    this.maxEntryBytes =
+      options.maxEntryBytes !== undefined && Number.isFinite(options.maxEntryBytes)
+        ? Math.max(1024, Math.floor(options.maxEntryBytes))
+        : this.maxBytes;
     this.onEvict = options.onEvict;
+    this.onBudgetChange = options.onBudgetChange;
   }
 
   get(key: string): T | undefined {
@@ -55,8 +64,16 @@ export class ByteBudgetLruCache<T> {
     return this.map.has(key);
   }
 
-  set(key: string, value: T, bytes: number): void {
-    const normalizedBytes = Math.max(0, Math.round(bytes));
+  set(key: string, value: T, bytes: number): boolean {
+    if (!Number.isFinite(bytes) || bytes < 0) {
+      return false;
+    }
+    const normalizedBytes = Math.round(bytes);
+    if (normalizedBytes > this.maxEntryBytes) {
+      this.onEvict?.(value, key);
+      return false;
+    }
+
     const existing = this.map.get(key);
     if (existing) {
       this.totalBytes = Math.max(0, this.totalBytes - existing.bytes);
@@ -66,8 +83,6 @@ export class ByteBudgetLruCache<T> {
       }
     }
 
-    // If a single entry exceeds total maxBytes, store it only after clearing everything else
-    // so callers don't crash on huge 4K/8K frames, while immediately reclaiming previous memory.
     while (
       this.map.size > 0 &&
       (this.map.size >= this.maxEntries || this.totalBytes + normalizedBytes > this.maxBytes)
@@ -85,6 +100,26 @@ export class ByteBudgetLruCache<T> {
 
     this.map.set(key, { value, bytes: normalizedBytes });
     this.totalBytes += normalizedBytes;
+    this.onBudgetChange?.();
+    return true;
+  }
+
+  shrinkToBytes(targetBytes: number): number {
+    const cap = Number.isFinite(targetBytes) ? Math.max(0, Math.floor(targetBytes)) : 0;
+    let evicted = 0;
+    while (this.map.size > 0 && this.totalBytes > cap) {
+      const oldestKey = this.map.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.map.get(oldestKey);
+      this.map.delete(oldestKey);
+      if (oldest) {
+        this.totalBytes = Math.max(0, this.totalBytes - oldest.bytes);
+        this.onEvict?.(oldest.value, oldestKey);
+      }
+      this.evictions += 1;
+      evicted += 1;
+    }
+    return evicted;
   }
 
   delete(key: string): boolean {

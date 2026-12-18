@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  hasTrue16BitSourceForProject,
   type LoadedImageCache,
   renderProjectToCanvas,
 } from '../engine/canvasRenderer';
@@ -28,13 +29,22 @@ import {
   type ExportPresetItem,
   type ExportSettingsSnapshot,
   formatBatchExportFilename,
+  getExtensionForFormat,
   loadCustomExportPresets,
   loadLastExportSettings,
   resolveExportExifSource,
+  sanitizeExportFilenameStem,
   saveCustomExportPresets,
   saveLastExportSettings,
   summarizeExportMetadataPolicy,
 } from '../engine/exportPresets';
+import {
+  formatShortcut,
+  isMacPlatform,
+  MAX_CANVAS_EDGE,
+  SHORTCUT_GROUPS,
+  validateCanvasDimensions,
+} from '../utils/shortcuts';
 import { SAMPLE_PHOTOS } from '../utils/storage';
 import type {
   CanvasBackground,
@@ -50,6 +60,9 @@ interface ModalShellProps {
   onClose: () => void;
   children: React.ReactNode;
   maxWidthClass?: string;
+  closeOnBackdrop?: boolean;
+  showCloseButton?: boolean;
+  disableClose?: boolean;
 }
 
 const ModalShell: React.FC<ModalShellProps> = ({
@@ -57,7 +70,29 @@ const ModalShell: React.FC<ModalShellProps> = ({
   onClose,
   children,
   maxWidthClass = 'max-w-md',
+  closeOnBackdrop = true,
+  showCloseButton = true,
+  disableClose = false,
 }) => {
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const prevActive = document.activeElement as HTMLElement | null;
+    const rafId = requestAnimationFrame(() => {
+      const root = dialogRef.current;
+      if (!root) return;
+      if (!root.contains(document.activeElement)) {
+        root.focus();
+      }
+    });
+    return () => {
+      cancelAnimationFrame(rafId);
+      if (prevActive && typeof prevActive.focus === 'function' && prevActive.isConnected) {
+        prevActive.focus();
+      }
+    };
+  }, []);
+
   return (
     <div
       role="dialog"
@@ -65,22 +100,29 @@ const ModalShell: React.FC<ModalShellProps> = ({
       aria-label={title}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-4"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (closeOnBackdrop && !disableClose && e.target === e.currentTarget) {
+          onClose();
+        }
       }}
     >
       <div
-        className={`w-full ${maxWidthClass} bg-[#1A1D24] border border-white/[0.12] rounded-xl shadow-2xl overflow-hidden text-[#F1F3F5]`}
+        ref={dialogRef}
+        tabIndex={-1}
+        className={`w-full ${maxWidthClass} bg-[#1A1D24] border border-white/[0.12] rounded-xl shadow-2xl overflow-hidden text-[#F1F3F5] focus:outline-none`}
       >
         <div className="px-5 py-3.5 border-b border-white/[0.08] flex items-center justify-between">
           <h2 className="text-sm font-semibold">{title}</h2>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="关闭窗口"
-            className="p-1 rounded-md text-[#9BA3B0] hover:text-white hover:bg-white/10 transition-colors"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          {showCloseButton && (
+            <button
+              type="button"
+              disabled={disableClose}
+              onClick={onClose}
+              aria-label="关闭窗口"
+              className="p-1 rounded-md text-[#9BA3B0] hover:text-white hover:bg-white/10 disabled:opacity-35 disabled:pointer-events-none transition-colors"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
         </div>
         {children}
       </div>
@@ -111,20 +153,27 @@ export const NewCanvasModal: React.FC<{
   const [height, setHeight] = useState(1080);
   const [dpi, setDpi] = useState(72);
   const [background, setBackground] = useState<CanvasBackground>('white');
+  const validation = validateCanvasDimensions(width, height, dpi);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!validation.valid) return;
     onCreate({
       name: name.trim() || '未命名画布',
-      width: Math.max(16, width),
-      height: Math.max(16, height),
-      dpi: Math.max(72, dpi),
+      width: validation.cleanWidth,
+      height: validation.cleanHeight,
+      dpi: validation.cleanDpi,
       background,
     });
   };
 
   return (
-    <ModalShell title="新建画布" onClose={onClose} maxWidthClass="max-w-lg">
+    <ModalShell
+      title="新建画布"
+      onClose={onClose}
+      maxWidthClass="max-w-lg"
+      closeOnBackdrop={false}
+    >
       <form onSubmit={handleSubmit} className="p-5 space-y-4">
         <div className="space-y-1.5">
           <label htmlFor="new-name" className="text-xs text-[#A0A8B5]">
@@ -171,7 +220,7 @@ export const NewCanvasModal: React.FC<{
               id="new-w"
               type="number"
               min={16}
-              max={8192}
+              max={MAX_CANVAS_EDGE}
               value={width}
               onChange={(e) => setWidth(Number(e.target.value) || 16)}
               className="w-full bg-[#121418] border border-white/[0.12] rounded-lg px-3 py-2 text-xs font-mono-tabular text-white"
@@ -185,7 +234,7 @@ export const NewCanvasModal: React.FC<{
               id="new-h"
               type="number"
               min={16}
-              max={8192}
+              max={MAX_CANVAS_EDGE}
               value={height}
               onChange={(e) => setHeight(Number(e.target.value) || 16)}
               className="w-full bg-[#121418] border border-white/[0.12] rounded-lg px-3 py-2 text-xs font-mono-tabular text-white"
@@ -233,6 +282,12 @@ export const NewCanvasModal: React.FC<{
           </div>
         </div>
 
+        {!validation.valid && validation.message && (
+          <div className="p-2.5 rounded-lg bg-rose-500/15 border border-rose-500/40 text-[11px] text-rose-200">
+            {validation.message}
+          </div>
+        )}
+
         <div className="pt-2 flex justify-end gap-2">
           <button
             type="button"
@@ -243,7 +298,8 @@ export const NewCanvasModal: React.FC<{
           </button>
           <button
             type="submit"
-            className="px-4 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 text-white"
+            disabled={!validation.valid}
+            className="px-4 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-45 text-white"
           >
             创建画布
           </button>
@@ -261,6 +317,7 @@ export const OpenAssetModal: React.FC<{
   onPickLocalImage: () => void;
   onPickLocalLcp: () => void;
   onSelectRecent: (entry: RecentFileEntry) => void;
+  onClearRecent?: () => void;
   onSelectSample: (sample: SamplePhoto, asLayer: boolean) => void;
 }> = ({
   mode,
@@ -269,6 +326,7 @@ export const OpenAssetModal: React.FC<{
   onPickLocalImage,
   onPickLocalLcp,
   onSelectRecent,
+  onClearRecent,
   onSelectSample,
 }) => {
   return (
@@ -326,9 +384,20 @@ export const OpenAssetModal: React.FC<{
 
         {mode === 'open' && recentFiles.length > 0 && (
           <div className="space-y-2">
-            <div className="flex items-center gap-1.5 text-xs font-medium text-[#D0D5DD]">
-              <Clock className="w-3.5 h-3.5 text-[#8E96A4]" />
-              <span>最近打开的文件</span>
+            <div className="flex items-center justify-between text-xs font-medium text-[#D0D5DD]">
+              <div className="flex items-center gap-1.5">
+                <Clock className="w-3.5 h-3.5 text-[#8E96A4]" />
+                <span>最近打开的文件</span>
+              </div>
+              {onClearRecent && (
+                <button
+                  type="button"
+                  onClick={onClearRecent}
+                  className="text-[11px] text-[#8E96A4] hover:text-rose-300 transition-colors"
+                >
+                  清空记录
+                </button>
+              )}
             </div>
             <div className="grid grid-cols-3 gap-2">
               {recentFiles.slice(0, 3).map((rf) => (
@@ -450,6 +519,7 @@ export const ResizeModal: React.FC<{
   const [dpi, setDpi] = useState(currentDpi);
   const [keepRatio, setKeepRatio] = useState(true);
   const aspect = currentWidth / Math.max(1, currentHeight);
+  const validation = validateCanvasDimensions(width, height, dpi);
 
   const handleWidthChange = (nextW: number) => {
     const clean = Math.max(1, nextW || 1);
@@ -468,11 +538,21 @@ export const ResizeModal: React.FC<{
   };
 
   return (
-    <ModalShell title="调整图像 / 画布尺寸" onClose={onClose}>
+    <ModalShell
+      title="调整图像 / 画布尺寸"
+      onClose={onClose}
+      closeOnBackdrop={false}
+    >
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          onApply({ mode, width, height, dpi });
+          if (!validation.valid) return;
+          onApply({
+            mode,
+            width: validation.cleanWidth,
+            height: validation.cleanHeight,
+            dpi: validation.cleanDpi,
+          });
         }}
         className="p-5 space-y-4"
       >
@@ -509,7 +589,8 @@ export const ResizeModal: React.FC<{
             <input
               id="resize-w"
               type="number"
-              min={1}
+              min={16}
+              max={MAX_CANVAS_EDGE}
               value={width}
               onChange={(e) => handleWidthChange(Number(e.target.value))}
               className="w-full bg-[#121418] border border-white/[0.12] rounded-lg px-3 py-2 text-xs font-mono-tabular text-white"
@@ -541,7 +622,8 @@ export const ResizeModal: React.FC<{
             <input
               id="resize-h"
               type="number"
-              min={1}
+              min={16}
+              max={MAX_CANVAS_EDGE}
               value={height}
               onChange={(e) => handleHeightChange(Number(e.target.value))}
               className="w-full bg-[#121418] border border-white/[0.12] rounded-lg px-3 py-2 text-xs font-mono-tabular text-white"
@@ -568,6 +650,12 @@ export const ResizeModal: React.FC<{
           调整后尺寸：<span className="font-mono-tabular text-[#D0D5DD]">{width} × {height} px</span>
         </div>
 
+        {!validation.valid && validation.message && (
+          <div className="p-2.5 rounded-lg bg-rose-500/15 border border-rose-500/40 text-[11px] text-rose-200">
+            {validation.message}
+          </div>
+        )}
+
         <div className="pt-2 flex justify-end gap-2">
           <button
             type="button"
@@ -578,7 +666,8 @@ export const ResizeModal: React.FC<{
           </button>
           <button
             type="submit"
-            className="px-4 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 text-white"
+            disabled={!validation.valid}
+            className="px-4 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-45 text-white"
           >
             应用尺寸
           </button>
@@ -659,6 +748,7 @@ export const ExportModal: React.FC<{
   presets?: FilterPreset[];
   batchProgress?: BatchExportProgressState | null;
   onCancelBatchExport?: () => void;
+  onCancelExport?: () => void;
   onRetryFailedBatch?: (failedIds: string[], opts: ExportModalOptions) => void;
   onClose: () => void;
   onExport: (opts: ExportModalOptions) => void;
@@ -676,6 +766,7 @@ export const ExportModal: React.FC<{
   presets = [],
   batchProgress = null,
   onCancelBatchExport,
+  onCancelExport,
   onRetryFailedBatch,
   onClose,
   onExport,
@@ -693,7 +784,9 @@ export const ExportModal: React.FC<{
       ? initialBatchSelectedIds
       : batchItems.map((b) => b.id)
   );
-  const [filename, setFilename] = useState(projectName || 'LiteCanvas_导出');
+  const [filename, setFilename] = useState(() =>
+    sanitizeExportFilenameStem(projectName || 'LiteCanvas_导出')
+  );
   const [filenameTemplate, setFilenameTemplate] = useState(
     remembered.filenameTemplate || '{name}'
   );
@@ -702,17 +795,19 @@ export const ExportModal: React.FC<{
   const [sizeMode, setSizeMode] = useState<
     'original' | '2x' | 'long-edge' | 'custom'
   >(
-    remembered.resizeMode === 'dimensions' && remembered.maxLongEdgePx
-      ? 'long-edge'
-      : remembered.scale === 2
-        ? '2x'
-        : 'original'
+    remembered.sizeMode
+      ? remembered.sizeMode
+      : remembered.resizeMode === 'dimensions' && remembered.maxLongEdgePx
+        ? 'long-edge'
+        : remembered.scale === 2
+          ? '2x'
+          : 'original'
   );
   const [maxLongEdgePx, setMaxLongEdgePx] = useState(
     remembered.maxLongEdgePx ?? 2048
   );
-  const [targetWidth, setTargetWidth] = useState(width);
-  const [targetHeight, setTargetHeight] = useState(height);
+  const [targetWidth, setTargetWidth] = useState(remembered.customWidth ?? width);
+  const [targetHeight, setTargetHeight] = useState(remembered.customHeight ?? height);
   const [keepRatio, setKeepRatio] = useState(true);
   const [dpi, setDpi] = useState(remembered.dpi || initialDpi || 72);
   const [bitDepth, setBitDepth] = useState<8 | 16>(remembered.bitDepth || 16);
@@ -844,7 +939,10 @@ export const ExportModal: React.FC<{
     preserveExif,
     stripGps,
     resizeMode: sizeMode === 'long-edge' || sizeMode === 'custom' ? 'dimensions' : 'scale',
+    sizeMode,
     maxLongEdgePx: sizeMode === 'long-edge' ? maxLongEdgePx : undefined,
+    customWidth: sizeMode === 'custom' ? targetWidth : undefined,
+    customHeight: sizeMode === 'custom' ? targetHeight : undefined,
     filenameTemplate,
   });
 
@@ -875,7 +973,7 @@ export const ExportModal: React.FC<{
   const buildCurrentExportOptions = (): ExportModalOptions => ({
     mode,
     batchIds: selectedBatchIds,
-    filename: filename.trim() || 'LiteCanvas_导出',
+    filename: sanitizeExportFilenameStem(filename, 'LiteCanvas_导出'),
     filenameTemplate: filenameTemplate.trim() || '{name}',
     format,
     quality: quality / 100,
@@ -930,6 +1028,8 @@ export const ExportModal: React.FC<{
       title={mode === 'batch' ? '批量导出照片' : '导出图片'}
       onClose={onClose}
       maxWidthClass="max-w-2xl"
+      closeOnBackdrop={false}
+      disableClose={isExporting}
     >
       <form
         onSubmit={(e) => {
@@ -1086,9 +1186,14 @@ export const ExportModal: React.FC<{
           <div className={projectState && imageCache ? '' : 'md:col-span-2'}>
             {mode === 'single' ? (
               <div className="space-y-1.5">
-                <label htmlFor="export-name" className="text-xs text-[#A0A8B5]">
-                  文件名
-                </label>
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="export-name" className="text-xs text-[#A0A8B5]">
+                    文件名
+                  </label>
+                  <span className="text-[10px] font-mono-tabular text-[#8E96A4] truncate max-w-[200px]">
+                    输出: {sanitizeExportFilenameStem(filename)}.{getExtensionForFormat(format)}
+                  </span>
+                </div>
                 <input
                   id="export-name"
                   type="text"
@@ -1231,20 +1336,27 @@ export const ExportModal: React.FC<{
           <div className="space-y-1.5">
             <span className="text-xs text-[#A0A8B5] block">TIFF 位深度</span>
             <div className="grid grid-cols-2 gap-2">
-              {([16, 8] as const).map((bd) => (
-                <button
-                  key={bd}
-                  type="button"
-                  onClick={() => setBitDepth(bd)}
-                  className={`py-1.5 px-2 text-xs font-medium rounded-lg border ${
-                    bitDepth === bd
-                      ? 'bg-blue-600/20 border-blue-500 text-white'
-                      : 'bg-[#14161B] border-white/[0.08] text-[#A0A8B5]'
-                  }`}
-                >
-                  {bd === 16 ? '16-bit 容器（8-bit 管线扩展）' : '8-bit RGB（通用）'}
-                </button>
-              ))}
+              {([16, 8] as const).map((bd) => {
+                const true16 = projectState ? hasTrue16BitSourceForProject(projectState) : false;
+                return (
+                  <button
+                    key={bd}
+                    type="button"
+                    onClick={() => setBitDepth(bd)}
+                    className={`py-1.5 px-2 text-xs font-medium rounded-lg border ${
+                      bitDepth === bd
+                        ? 'bg-blue-600/20 border-blue-500 text-white'
+                        : 'bg-[#14161B] border-white/[0.08] text-[#A0A8B5]'
+                    }`}
+                  >
+                    {bd === 16
+                      ? true16
+                        ? '16-bit 真原生管线（RAW 16-bit）'
+                        : '16-bit 容器（8-bit 管线扩展）'
+                      : '8-bit RGB（通用）'}
+                  </button>
+                );
+              })}
             </div>
           </div>
         )}
@@ -1652,13 +1764,23 @@ export const ExportModal: React.FC<{
           </div>
 
           <div className="flex justify-end gap-2">
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-4 py-1.5 text-xs rounded-lg bg-[#252934] hover:bg-[#2F3442] text-[#D0D5DD]"
-            >
-              取消
-            </button>
+            {isExporting && mode === 'single' && onCancelExport ? (
+              <button
+                type="button"
+                onClick={onCancelExport}
+                className="px-4 py-1.5 text-xs rounded-lg bg-rose-600/20 border border-rose-500/40 hover:bg-rose-600/35 text-rose-200"
+              >
+                停止导出
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-4 py-1.5 text-xs rounded-lg bg-[#252934] hover:bg-[#2F3442] text-[#D0D5DD]"
+              >
+                取消
+              </button>
+            )}
             <button
               type="submit"
               disabled={isExporting || (mode === 'batch' && selectedBatchIds.length === 0)}
@@ -1681,52 +1803,42 @@ export const ExportModal: React.FC<{
 };
 
 /* ---------------- 5. Keyboard Shortcuts / Help Modal ---------------- */
-const SHORTCUT_LIST = [
-  { keys: 'Ctrl + O', desc: '打开图片 / RAW 或示例图库' },
-  { keys: 'Ctrl + S', desc: '保存项目文件 (.lcp)' },
-  { keys: 'Ctrl + E', desc: '导出当前照片 / 批量导出' },
-  { keys: 'Ctrl + Shift + E', desc: '使用上次参数快速再次导出' },
-  { keys: 'Ctrl + Z / Ctrl + Y', desc: '撤销 / 重做操作' },
-  { keys: 'Ctrl + + / Ctrl + -', desc: '放大 / 缩小画布' },
-  { keys: 'Ctrl + 0 / Ctrl + 1', desc: '适应窗口 / 100% 原始比例' },
-  { keys: 'Alt + ← / Alt + →', desc: '切换到上一张 / 下一张照片' },
-  { keys: 'Shift + C', desc: '打开多图比较与选片模式 (A/B·并排·闪烁·多图细节)' },
-  { keys: 'Shift + G', desc: '打开联系表（Contact Sheet）与照片索引（支持 PDF 导出）' },
-  { keys: 'Shift + L', desc: '打开摄影拼图与作品排版工坊（双联画/三联画/作品集/白边/接触印）' },
-  { keys: 'Shift + I', desc: '打开摄影统计与拍摄参数分布 (焦段/光圈/ISO/快门/镜头/场次)' },
-  { keys: 'Space + 拖动', desc: '平移查看画布不同区域' },
-  { keys: '反引号键 ` (按住)', desc: '临时预览原图，松开按键即刻恢复' },
-  { keys: '反斜杠键 \\ / Shift + \\', desc: '快速切换原图对比 / 循环切换对比模式' },
-  { keys: 'P / X / U (选片模式)', desc: '标记照片为 精选 / 淘汰 / 取消标记，1–5 设星级，Space 闪烁切换' },
-  { keys: 'W / I / K / S', desc: '白平衡吸管 / 取色器 / 修复画笔 / 仿制图章' },
-  { keys: 'G / J / B / E', desc: '线性渐变 / 径向渐变 / 画笔 / 橡皮擦' },
-  { keys: 'V / C / T / U / H', desc: '移动 / 裁剪 / 文字 / 形状 / 抓手' },
-  { keys: 'Delete', desc: '删除当前选中图层' },
-  { keys: 'Ctrl + 点击缩略图', desc: '多选胶片栏照片（用于堆栈、比较选片或批量同步调色）' },
-];
-
 export const ShortcutsModal: React.FC<{ onClose: () => void }> = ({
   onClose,
 }) => {
+  const isMac = isMacPlatform();
   return (
-    <ModalShell title="LiteCanvas v1.1.3 · 快捷键与操作指南" onClose={onClose}>
+    <ModalShell
+      title="LiteCanvas v1.1.4 · 快捷键与操作指南"
+      onClose={onClose}
+      maxWidthClass="max-w-lg"
+    >
       <div className="p-5 space-y-3">
-        <div className="divide-y divide-white/[0.06] max-h-[65vh] overflow-y-auto studio-scroll">
-          {SHORTCUT_LIST.map((item) => (
-            <div
-              key={item.keys}
-              className="py-2 flex items-center justify-between gap-4 text-xs"
-            >
-              <span className="text-[#C8CDD6]">{item.desc}</span>
-              <kbd className="px-2 py-0.5 rounded bg-[#121418] border border-white/10 font-mono-tabular text-[11px] text-blue-300 shrink-0">
-                {item.keys}
-              </kbd>
-            </div>
+        <div className="space-y-4 max-h-[65vh] overflow-y-auto studio-scroll pr-1">
+          {SHORTCUT_GROUPS.map((group) => (
+            <section key={group.id} className="space-y-1.5">
+              <h3 className="text-[11px] font-semibold uppercase tracking-wide text-[#8E96A4]">
+                {group.title}
+              </h3>
+              <div className="divide-y divide-white/[0.06] rounded-lg bg-[#14161B] border border-white/[0.06] px-3">
+                {group.items.map((item) => (
+                  <div
+                    key={item.id}
+                    className="py-2 flex items-center justify-between gap-4 text-xs"
+                  >
+                    <span className="text-[#C8CDD6]">{item.desc}</span>
+                    <kbd className="px-2 py-0.5 rounded bg-[#121418] border border-white/10 font-mono-tabular text-[11px] text-blue-300 shrink-0">
+                      {formatShortcut(item.pattern, isMac)}
+                    </kbd>
+                  </div>
+                ))}
+              </div>
+            </section>
           ))}
         </div>
         <div className="pt-2 flex items-center justify-between gap-3">
           <span className="text-[11px] text-[#8E96A4]">
-            当前版本 v1.1.3 · 纯本地非破坏性工作台
+            当前版本 v1.1.4 · 纯本地非破坏性工作台
           </span>
           <button
             type="button"
@@ -1753,7 +1865,12 @@ export const CrashRecoveryModal: React.FC<{
     : '最近一次编辑';
 
   return (
-    <ModalShell title="检测到未正常保存的编辑会话" onClose={onDiscard}>
+    <ModalShell
+      title="检测到未正常保存的编辑会话"
+      onClose={onDiscard}
+      closeOnBackdrop={false}
+      showCloseButton={false}
+    >
       <div className="p-5 space-y-4">
         <div className="flex items-start gap-3 p-3 rounded-lg bg-amber-500/10 border border-amber-500/30">
           <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
@@ -1791,23 +1908,27 @@ export const CrashRecoveryModal: React.FC<{
   );
 };
 
-/* ---------------- 7. Dirty Tab Close Confirmation Modal ---------------- */
+/* ---------------- 7. Dirty Tab / App Exit Confirmation Modal ---------------- */
 export const DirtyCloseConfirmModal: React.FC<{
   dirtyDocNames: string[];
-  mode: 'single' | 'batch-reject';
+  mode: 'single' | 'batch-reject' | 'app-quit';
   onSaveAndClose: () => void;
   onDiscardAndClose: () => void;
   onCancel: () => void;
 }> = ({ dirtyDocNames, mode, onSaveAndClose, onDiscardAndClose, onCancel }) => {
   const title =
-    mode === 'batch-reject' ? '确认移除未保存的淘汰照片？' : '关闭前是否保存项目更改？';
+    mode === 'batch-reject'
+      ? '确认移除未保存的淘汰照片？'
+      : mode === 'app-quit'
+        ? '退出前是否保存工作区更改？'
+        : '关闭前是否保存项目更改？';
   const summaryNames =
     dirtyDocNames.length <= 3
       ? dirtyDocNames.join('、')
       : `${dirtyDocNames.slice(0, 3).join('、')} 等 ${dirtyDocNames.length} 个标签页`;
 
   return (
-    <ModalShell title={title} onClose={onCancel}>
+    <ModalShell title={title} onClose={onCancel} closeOnBackdrop={false}>
       <div className="p-5 space-y-4">
         <div className="flex items-start gap-3 p-3 rounded-lg bg-amber-500/10 border border-amber-500/30">
           <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
@@ -1815,11 +1936,13 @@ export const DirtyCloseConfirmModal: React.FC<{
             <div className="font-semibold text-amber-100">
               {mode === 'batch-reject'
                 ? '以下淘汰照片包含尚未保存为 .lcp 项目的编辑更改：'
-                : '当前文档包含尚未保存为 .lcp 项目的编辑更改：'}
+                : mode === 'app-quit'
+                  ? '以下打开的文档包含尚未保存为 .lcp 项目的编辑更改：'
+                  : '当前文档包含尚未保存为 .lcp 项目的编辑更改：'}
             </div>
             <div className="text-[#D0D5DD] break-all">{summaryNames}</div>
             <div className="text-[#9BA3B0]">
-              仅导出成品图片不会保存图层与调色参数，直接关闭将丢失本次未归档编辑。
+              仅导出成品图片不会保存图层与调色参数，直接{mode === 'app-quit' ? '退出' : '关闭'}将丢失本次未归档编辑。
             </div>
           </div>
         </div>
@@ -1838,7 +1961,7 @@ export const DirtyCloseConfirmModal: React.FC<{
             className="px-3.5 py-2 text-xs font-medium rounded-lg bg-red-600/20 hover:bg-red-600/35 border border-red-500/40 text-red-200 flex items-center gap-1.5"
           >
             <Trash2 className="w-3.5 h-3.5" />
-            <span>不保存直接关闭</span>
+            <span>{mode === 'app-quit' ? '放弃更改并退出' : '不保存直接关闭'}</span>
           </button>
           <button
             type="button"
@@ -1846,10 +1969,64 @@ export const DirtyCloseConfirmModal: React.FC<{
             className="px-3.5 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 text-white flex items-center gap-1.5"
           >
             <Save className="w-3.5 h-3.5" />
-            <span>保存 .lcp 并关闭</span>
+            <span>{mode === 'app-quit' ? '保存工作区 .lcp 并退出' : '保存 .lcp 并关闭'}</span>
           </button>
         </div>
       </div>
     </ModalShell>
   );
 };
+
+/* ---------------- 8. Non-Portable Asset .lcp Save Confirmation Modal ---------------- */
+export const NonPortableLcpConfirmModal: React.FC<{
+  assetNames: string[];
+  onConfirmSaveAnyway: () => void;
+  onCancel: () => void;
+}> = ({ assetNames, onConfirmSaveAnyway, onCancel }) => {
+  const preview =
+    assetNames.length <= 4
+      ? assetNames.join('、')
+      : `${assetNames.slice(0, 4).join('、')} 等 ${assetNames.length} 个素材`;
+
+  return (
+    <ModalShell
+      title="检测到无法自包含打包的临时素材"
+      onClose={onCancel}
+      closeOnBackdrop={false}
+    >
+      <div className="p-5 space-y-4">
+        <div className="flex items-start gap-3 p-3 rounded-lg bg-amber-500/10 border border-amber-500/30">
+          <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+          <div className="space-y-1.5 text-xs leading-relaxed">
+            <div className="font-semibold text-amber-100">
+              以下图片缓存无法写入自包含 `.lcp` 工程包：
+            </div>
+            <div className="text-[#D0D5DD] break-all">{preview}</div>
+            <div className="text-[#9BA3B0]">
+              这些素材来自已失效的临时缓存或未能完成二进制转换。若继续保存，重新打开 `.lcp` 时将无法恢复其像素（仅保留调色参数与图层结构）。
+            </div>
+          </div>
+        </div>
+
+        <div className="flex justify-end gap-2">
+          <button
+            type="button"
+            onClick={onCancel}
+            className="px-3.5 py-2 text-xs rounded-lg bg-[#252934] hover:bg-[#2F3442] text-[#D0D5DD]"
+          >
+            取消保存
+          </button>
+          <button
+            type="button"
+            onClick={onConfirmSaveAnyway}
+            className="px-3.5 py-2 text-xs font-semibold rounded-lg bg-amber-600 hover:bg-amber-500 text-white"
+          >
+            已知晓，仍然保存 .lcp
+          </button>
+        </div>
+      </div>
+    </ModalShell>
+  );
+};
+
+

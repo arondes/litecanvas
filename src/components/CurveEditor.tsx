@@ -1,11 +1,12 @@
 import React, { useMemo, useRef, useState } from 'react';
 import { RotateCcw } from 'lucide-react';
 import { buildCurveLut, clamp, DEFAULT_CURVES, HistogramData } from '../engine/adjustments';
+import { useHistogramData } from '../utils/histogramStore';
 import type { CurvePoint, ToneCurves } from '../types/editor';
 
 interface CurveEditorProps {
   curves: ToneCurves;
-  histogram: HistogramData | null;
+  histogram?: HistogramData | null;
   onBeginTransaction?: () => void;
   onCommitTransaction?: () => void;
   onChange: (next: ToneCurves, commitLabel?: string) => void;
@@ -31,6 +32,9 @@ export const CurveEditor: React.FC<CurveEditorProps> = ({
   const [dragIdx, setDragIdx] = useState<number | null>(null);
   const svgRef = useRef<SVGSVGElement>(null);
 
+  const storeHistogram = useHistogramData();
+  const activeHistogram = histogram !== undefined ? histogram : storeHistogram;
+
   const points = curves[channel] || DEFAULT_CURVES[channel];
   const lut = useMemo(() => buildCurveLut(points), [points]);
 
@@ -49,25 +53,25 @@ export const CurveEditor: React.FC<CurveEditorProps> = ({
   }, [lut]);
 
   const histPath = useMemo(() => {
-    if (!histogram) return '';
+    if (!activeHistogram) return '';
     const bins =
       channel === 'red'
-        ? histogram.r
+        ? activeHistogram.r
         : channel === 'green'
-          ? histogram.g
+          ? activeHistogram.g
           : channel === 'blue'
-            ? histogram.b
-            : histogram.luma;
+            ? activeHistogram.b
+            : activeHistogram.luma;
     let d = `M 0 ${size}`;
     for (let x = 0; x < 256; x += 4) {
       const px = (x / 255) * size;
-      const norm = Math.min(1, bins[x] / Math.max(1, histogram.maxCount));
+      const norm = Math.min(1, bins[x] / Math.max(1, activeHistogram.maxCount));
       const py = size - norm * (size * 0.72);
       d += ` L ${px.toFixed(1)} ${py.toFixed(1)}`;
     }
     d += ` L ${size} ${size} Z`;
     return d;
-  }, [histogram, channel]);
+  }, [activeHistogram, channel]);
 
   const clientToCurve = (clientX: number, clientY: number): CurvePoint => {
     const rect = svgRef.current?.getBoundingClientRect();

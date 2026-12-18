@@ -1,6 +1,9 @@
 import type { ExifMetadata, StackMode } from '../types/editor';
 import type { StackPixelFrame } from '../engine/stackRegistration';
-import { getRegisteredRawBitmap } from './rawBitmapCache';
+import {
+  getRegisteredRawBitmap,
+  registerRawRgbaAsBitmap,
+} from './rawBitmapCache';
 
 export interface BuiltinStackPresetSet {
   id: string;
@@ -48,20 +51,109 @@ export function rgbaToDataUrl(rgba: Uint8ClampedArray, w: number, h: number): st
   return canvas.toDataURL('image/png');
 }
 
-export async function decodeAssetToPixelFrame(
+export async function rgbaToStackResultSrc(
+  rgba: Uint8ClampedArray,
+  w: number,
+  h: number
+): Promise<{ src: string; thumbnailSrc?: string }> {
+  if (w * h <= 1_800_000) {
+    const url = rgbaToDataUrl(rgba, w, h);
+    return { src: url, thumbnailSrc: url };
+  }
+  const reg = await registerRawRgbaAsBitmap(new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength), w, h);
+  return { src: reg.uri, thumbnailSrc: reg.thumbnailDataUrl || undefined };
+}
+
+export interface StackImageSourceHandle {
+  width: number;
+  height: number;
+  readStripRgba: (startY: number, stripH: number) => Uint8ClampedArray;
+}
+
+export async function openStackImageSourceHandle(
+  name: string,
+  src: string,
+  fallbackFrame?: StackPixelFrame
+): Promise<StackImageSourceHandle> {
+  const registeredBitmap = getRegisteredRawBitmap(src);
+  if (registeredBitmap) {
+    const width = registeredBitmap.width || fallbackFrame?.width || 640;
+    const height = registeredBitmap.height || fallbackFrame?.height || 480;
+    return {
+      width,
+      height,
+      readStripRgba: (startY: number, stripH: number) => {
+        const safeY = Math.max(0, Math.min(height - 1, Math.floor(startY)));
+        const safeH = Math.max(1, Math.min(height - safeY, Math.ceil(stripH)));
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = safeH;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (!ctx) throw new Error('无法创建像素条带画布');
+        ctx.drawImage(registeredBitmap, 0, safeY, width, safeH, 0, 0, width, safeH);
+        return ctx.getImageData(0, 0, width, safeH).data;
+      },
+    };
+  }
+
+  if (fallbackFrame && fallbackFrame.rgba.length === fallbackFrame.width * fallbackFrame.height * 4 && !src) {
+    return {
+      width: fallbackFrame.width,
+      height: fallbackFrame.height,
+      readStripRgba: (startY: number, stripH: number) => {
+        const w = fallbackFrame.width;
+        const h = fallbackFrame.height;
+        const safeY = Math.max(0, Math.min(h - 1, Math.floor(startY)));
+        const safeH = Math.max(1, Math.min(h - safeY, Math.ceil(stripH)));
+        return new Uint8ClampedArray(
+          fallbackFrame.rgba.subarray(safeY * w * 4, (safeY + safeH) * w * 4)
+        );
+      },
+    };
+  }
+
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      const width = img.naturalWidth || fallbackFrame?.width || 640;
+      const height = img.naturalHeight || fallbackFrame?.height || 480;
+      resolve({
+        width,
+        height,
+        readStripRgba: (startY: number, stripH: number) => {
+          const safeY = Math.max(0, Math.min(height - 1, Math.floor(startY)));
+          const safeH = Math.max(1, Math.min(height - safeY, Math.ceil(stripH)));
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = safeH;
+          const ctx = canvas.getContext('2d', { willReadFrequently: true });
+          if (!ctx) throw new Error('无法创建像素条带画布');
+          ctx.drawImage(img, 0, safeY, width, safeH, 0, 0, width, safeH);
+          return ctx.getImageData(0, 0, width, safeH).data;
+        },
+      });
+    };
+    img.onerror = () => reject(new Error(`图片「${name}」解码失败`));
+    img.src = src;
+  });
+}
+
+export async function decodeAssetWithFullDims(
   assetId: string,
   name: string,
   src: string,
   exif?: ExifMetadata,
   maxWorkingDim = 760
-): Promise<StackPixelFrame> {
+): Promise<{ frame: StackPixelFrame; fullWidth: number; fullHeight: number }> {
+  const unlimited = !maxWorkingDim || !Number.isFinite(maxWorkingDim) || maxWorkingDim <= 0;
   const registeredBitmap = getRegisteredRawBitmap(src);
   if (registeredBitmap) {
     const natW = registeredBitmap.width || 640;
     const natH = registeredBitmap.height || 480;
-    const scale = Math.min(1, maxWorkingDim / Math.max(1, natW, natH));
-    const w = Math.max(32, Math.round(natW * scale));
-    const h = Math.max(32, Math.round(natH * scale));
+    const scale = unlimited ? 1 : Math.min(1, maxWorkingDim / Math.max(1, natW, natH));
+    const w = unlimited ? natW : Math.max(32, Math.round(natW * scale));
+    const h = unlimited ? natH : Math.max(32, Math.round(natH * scale));
     const canvas = document.createElement('canvas');
     canvas.width = w;
     canvas.height = h;
@@ -72,12 +164,16 @@ export async function decodeAssetToPixelFrame(
     ctx.drawImage(registeredBitmap, 0, 0, w, h);
     const data = ctx.getImageData(0, 0, w, h).data;
     return {
-      assetId,
-      name,
-      width: w,
-      height: h,
-      rgba: data,
-      exif,
+      frame: {
+        assetId,
+        name,
+        width: w,
+        height: h,
+        rgba: data,
+        exif,
+      },
+      fullWidth: natW,
+      fullHeight: natH,
     };
   }
 
@@ -87,9 +183,9 @@ export async function decodeAssetToPixelFrame(
     img.onload = () => {
       const natW = img.naturalWidth || 640;
       const natH = img.naturalHeight || 480;
-      const scale = Math.min(1, maxWorkingDim / Math.max(1, natW, natH));
-      const w = Math.max(32, Math.round(natW * scale));
-      const h = Math.max(32, Math.round(natH * scale));
+      const scale = unlimited ? 1 : Math.min(1, maxWorkingDim / Math.max(1, natW, natH));
+      const w = unlimited ? natW : Math.max(32, Math.round(natW * scale));
+      const h = unlimited ? natH : Math.max(32, Math.round(natH * scale));
       const canvas = document.createElement('canvas');
       canvas.width = w;
       canvas.height = h;
@@ -101,17 +197,32 @@ export async function decodeAssetToPixelFrame(
       ctx.drawImage(img, 0, 0, w, h);
       const data = ctx.getImageData(0, 0, w, h).data;
       resolve({
-        assetId,
-        name,
-        width: w,
-        height: h,
-        rgba: data,
-        exif,
+        frame: {
+          assetId,
+          name,
+          width: w,
+          height: h,
+          rgba: data,
+          exif,
+        },
+        fullWidth: natW,
+        fullHeight: natH,
       });
     };
     img.onerror = () => reject(new Error(`图片「${name}」解码失败`));
     img.src = src;
   });
+}
+
+export async function decodeAssetToPixelFrame(
+  assetId: string,
+  name: string,
+  src: string,
+  exif?: ExifMetadata,
+  maxWorkingDim = 760
+): Promise<StackPixelFrame> {
+  const { frame } = await decodeAssetWithFullDims(assetId, name, src, exif, maxWorkingDim);
+  return frame;
 }
 
 function drawMacroBotanicalScene(

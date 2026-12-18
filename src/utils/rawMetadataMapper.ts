@@ -210,10 +210,14 @@ export function mapLibRawMetadataToExif(meta?: LibRawLikeMetadata | null): Parti
     rawParams.meteringMode = METERING_MODES[meta.shootinginfo.MeteringMode];
   }
 
-  const exifColorSpace = meta.color_data?.ExifColorSpace;
-  if (exifColorSpace === 1) rawParams.colorSpace = 'sRGB';
+  const exifColorSpace = meta.color_data?.ExifColorSpace || (meta as any).rawParams?.exifColorSpace;
+  if (exifColorSpace === 1) rawParams.colorSpace = 'sRGB IEC61966-2.1';
   else if (exifColorSpace === 2) rawParams.colorSpace = 'Adobe RGB';
-  else if (meta.color_data?.profile_length && meta.color_data.profile_length > 0) {
+  else if (exifColorSpace === 65535) rawParams.colorSpace = '未校准 (RAW 原生色域)';
+  else if (
+    (meta.color_data?.profile_length && meta.color_data.profile_length > 0) ||
+    (meta as any).rawParams?.colorSpace === 'Embedded ICC Profile'
+  ) {
     rawParams.colorSpace = 'Embedded ICC Profile';
   }
 

@@ -5,6 +5,8 @@ import type {
   FilmColorChannelResponse,
   FilmEffectsConfig,
   FilmEraId,
+  FilmFrameConfig,
+  FilmFrameStyle,
   FilmLabConfig,
   FilmRecipe,
   FilmSimulationPreset,
@@ -81,6 +83,14 @@ export function createDefaultFilmEffects(): FilmEffectsConfig {
       highlightRatio: 64,
       detailRetention: 68,
     },
+    frame: {
+      enabled: false,
+      style: 'none',
+      width: 30,
+      opacity: 100,
+      aging: 35,
+      color: '#FFFFFF',
+    },
   };
 }
 
@@ -116,11 +126,23 @@ export function normalizeFilmLabConfig(raw?: Partial<FilmLabConfig> | null): Fil
       vignette: { ...base.effects.vignette, ...(e?.vignette ?? {}) },
       lightLeak: { ...base.effects.lightLeak, ...(e?.lightLeak ?? {}) },
       grain: { ...base.effects.grain, ...(e?.grain ?? {}) },
-      scratches: { ...base.effects.scratches, ...(e?.scratches ?? {}) },
+      scratches: {
+        ...base.effects.scratches,
+        ...(e?.scratches ?? {}),
+        agingTraces: Boolean(e?.scratches?.agingTraces),
+        agingIntensity: clamp(e?.scratches?.agingIntensity ?? 40, 0, 100),
+      },
       dust: { ...base.effects.dust, ...(e?.dust ?? {}) },
       fade: { ...base.effects.fade, ...(e?.fade ?? {}) },
       halation: { ...base.effects.halation, ...(e?.halation ?? {}) },
       bloom: { ...base.effects.bloom, ...(e?.bloom ?? {}) },
+      frame: {
+        ...base.effects.frame!,
+        ...(e?.frame ?? {}),
+        width: clamp(e?.frame?.width ?? 30, 5, 100),
+        opacity: clamp(e?.frame?.opacity ?? 100, 0, 100),
+        aging: clamp(e?.frame?.aging ?? 35, 0, 100),
+      },
     },
   };
 }
@@ -614,6 +636,419 @@ export const BUILTIN_FILM_PRESETS: FilmSimulationPreset[] = [
       monoWeights: [0.24, 0.56, 0.2],
     },
   },
+  {
+    id: 'film_1980_kodak_gold',
+    name: '柯达金 200',
+    eraId: '1980',
+    eraLabel: '1980年代',
+    category: 'color',
+    badgeLabel: '暖金负片',
+    description: '标志性暖金琥珀高光、自然红润肤色与富有烟火气的阳光生活感',
+    response: {
+      curves: {
+        rgb: [
+          { x: 0, y: 4 },
+          { x: 56, y: 50 },
+          { x: 128, y: 134 },
+          { x: 202, y: 216 },
+          { x: 255, y: 252 },
+        ],
+        r: [
+          { x: 0, y: 0 },
+          { x: 128, y: 136 },
+          { x: 255, y: 255 },
+        ],
+        g: [
+          { x: 0, y: 2 },
+          { x: 128, y: 130 },
+          { x: 255, y: 252 },
+        ],
+        b: [
+          { x: 0, y: 6 },
+          { x: 128, y: 122 },
+          { x: 255, y: 242 },
+        ],
+      },
+      colorMatrix: [
+        1.12, 0.02, -0.06,
+        -0.02, 1.05, -0.03,
+        -0.06, 0.04, 0.95,
+      ],
+      saturation: 0.18,
+      warmth: 0.22,
+      tint: 0.04,
+      shadowTint: [4, 2, -2],
+      highlightTint: [12, 6, -8],
+      contrastBoost: 0.14,
+      blackLift: 4,
+      isMonochrome: false,
+    },
+  },
+  {
+    id: 'film_1990_fuji_provia',
+    name: '富士 Provia 100F',
+    eraId: '1990',
+    eraLabel: '1990年代',
+    category: 'color',
+    badgeLabel: '中性反转片',
+    description: '专业级真实色彩还原、通透中灰影调与清澈纯净的天空蓝和自然绿',
+    response: {
+      curves: {
+        rgb: [
+          { x: 0, y: 0 },
+          { x: 50, y: 38 },
+          { x: 128, y: 132 },
+          { x: 204, y: 220 },
+          { x: 255, y: 255 },
+        ],
+        r: [...IDENTITY_CURVE],
+        g: [
+          { x: 0, y: 0 },
+          { x: 128, y: 130 },
+          { x: 255, y: 254 },
+        ],
+        b: [
+          { x: 0, y: 0 },
+          { x: 128, y: 131 },
+          { x: 255, y: 255 },
+        ],
+      },
+      colorMatrix: [
+        1.08, -0.04, -0.02,
+        -0.02, 1.06, -0.02,
+        -0.03, -0.02, 1.07,
+      ],
+      saturation: 0.16,
+      warmth: -0.04,
+      tint: -0.02,
+      shadowTint: [-2, 2, 4],
+      highlightTint: [2, 2, 0],
+      contrastBoost: 0.20,
+      blackLift: 0,
+      isMonochrome: false,
+    },
+  },
+  {
+    id: 'film_2000_ektar',
+    name: '柯达 Ektar 100',
+    eraId: '2000',
+    eraLabel: '2000年代',
+    category: 'color',
+    badgeLabel: '超微粒负片',
+    description: '极高色彩艳丽度与极其细腻微粒，浓郁饱满的红蓝色调与风光质感',
+    response: {
+      curves: {
+        rgb: [
+          { x: 0, y: 2 },
+          { x: 52, y: 44 },
+          { x: 128, y: 134 },
+          { x: 200, y: 216 },
+          { x: 255, y: 254 },
+        ],
+        r: [
+          { x: 0, y: 0 },
+          { x: 128, y: 136 },
+          { x: 255, y: 255 },
+        ],
+        g: [
+          { x: 0, y: 0 },
+          { x: 128, y: 130 },
+          { x: 255, y: 253 },
+        ],
+        b: [
+          { x: 0, y: 2 },
+          { x: 128, y: 126 },
+          { x: 255, y: 252 },
+        ],
+      },
+      colorMatrix: [
+        1.18, -0.06, -0.08,
+        -0.04, 1.14, -0.06,
+        -0.05, -0.04, 1.15,
+      ],
+      saturation: 0.32,
+      warmth: 0.08,
+      tint: -0.02,
+      shadowTint: [-3, 0, 3],
+      highlightTint: [6, 2, -4],
+      contrastBoost: 0.24,
+      blackLift: 2,
+      isMonochrome: false,
+    },
+  },
+  {
+    id: 'film_1990_fuji_superia',
+    name: '富士 Superia 400',
+    eraId: '1990',
+    eraLabel: '1990年代',
+    category: 'color',
+    badgeLabel: '第四感光层',
+    description: '微青绿暗调、清爽空气感与高辨识度的日系日常胶片色彩',
+    response: {
+      curves: {
+        rgb: [
+          { x: 0, y: 8 },
+          { x: 60, y: 64 },
+          { x: 128, y: 136 },
+          { x: 200, y: 210 },
+          { x: 255, y: 250 },
+        ],
+        r: [
+          { x: 0, y: 4 },
+          { x: 128, y: 126 },
+          { x: 255, y: 248 },
+        ],
+        g: [
+          { x: 0, y: 10 },
+          { x: 128, y: 134 },
+          { x: 255, y: 252 },
+        ],
+        b: [
+          { x: 0, y: 12 },
+          { x: 128, y: 130 },
+          { x: 255, y: 246 },
+        ],
+      },
+      colorMatrix: [
+        1.02, -0.02, 0.02,
+        0.02, 1.08, -0.03,
+        -0.04, 0.05, 0.98,
+      ],
+      saturation: 0.10,
+      warmth: -0.08,
+      tint: -0.12,
+      shadowTint: [-5, 8, 4],
+      highlightTint: [4, 4, -2],
+      contrastBoost: 0.10,
+      blackLift: 6,
+      isMonochrome: false,
+    },
+  },
+  {
+    id: 'film_2000_vision3',
+    name: '柯达电影 Vision3 250D',
+    eraId: '2000',
+    eraLabel: '2000年代',
+    category: 'color',
+    badgeLabel: '电影底片',
+    description: '好莱坞经典日光型电影胶片，宽广宽容度、柔和高光滚落与电影青橙影调',
+    response: {
+      curves: {
+        rgb: [
+          { x: 0, y: 10 },
+          { x: 62, y: 68 },
+          { x: 128, y: 135 },
+          { x: 198, y: 206 },
+          { x: 255, y: 246 },
+        ],
+        r: [
+          { x: 0, y: 8 },
+          { x: 128, y: 134 },
+          { x: 255, y: 252 },
+        ],
+        g: [
+          { x: 0, y: 10 },
+          { x: 128, y: 130 },
+          { x: 255, y: 248 },
+        ],
+        b: [
+          { x: 0, y: 14 },
+          { x: 128, y: 124 },
+          { x: 255, y: 240 },
+        ],
+      },
+      colorMatrix: [
+        1.08, 0.02, -0.04,
+        -0.02, 1.04, -0.02,
+        -0.05, 0.02, 1.04,
+      ],
+      saturation: 0.06,
+      warmth: 0.10,
+      tint: 0.02,
+      shadowTint: [-2, 2, 6],
+      highlightTint: [8, 4, -2],
+      contrastBoost: 0.08,
+      blackLift: 8,
+      isMonochrome: false,
+    },
+  },
+  {
+    id: 'film_2000_acros',
+    name: '富士 Acros 100 黑白',
+    eraId: '2000',
+    eraLabel: '2000年代',
+    category: 'bw',
+    badgeLabel: '锐丽黑白',
+    description: '超微粒黑白胶片、极其平滑细腻的色调过渡与惊人的暗部质感',
+    response: {
+      curves: {
+        rgb: [
+          { x: 0, y: 2 },
+          { x: 50, y: 38 },
+          { x: 128, y: 132 },
+          { x: 204, y: 220 },
+          { x: 255, y: 255 },
+        ],
+        r: [...IDENTITY_CURVE],
+        g: [...IDENTITY_CURVE],
+        b: [...IDENTITY_CURVE],
+      },
+      colorMatrix: [1, 0, 0, 0, 1, 0, 0, 0, 1],
+      saturation: -1,
+      warmth: -0.05,
+      tint: 0,
+      shadowTint: [-1, 0, 2],
+      highlightTint: [2, 1, -1],
+      contrastBoost: 0.28,
+      blackLift: 2,
+      isMonochrome: true,
+      monoWeights: [0.29, 0.60, 0.11],
+    },
+  },
+  {
+    id: 'film_1980_polaroid',
+    name: '宝丽来 600 即时显影',
+    eraId: '1980',
+    eraLabel: '1980年代',
+    category: 'vintage',
+    badgeLabel: '拍立得',
+    description: '经典即时显影相纸发酵色彩、暗部微泛蓝青、低反差柔和怀旧',
+    response: {
+      curves: {
+        rgb: [
+          { x: 0, y: 18 },
+          { x: 62, y: 72 },
+          { x: 130, y: 138 },
+          { x: 200, y: 200 },
+          { x: 255, y: 240 },
+        ],
+        r: [
+          { x: 0, y: 12 },
+          { x: 128, y: 132 },
+          { x: 255, y: 246 },
+        ],
+        g: [
+          { x: 0, y: 18 },
+          { x: 128, y: 132 },
+          { x: 255, y: 242 },
+        ],
+        b: [
+          { x: 0, y: 22 },
+          { x: 128, y: 124 },
+          { x: 255, y: 232 },
+        ],
+      },
+      colorMatrix: [
+        1.04, 0.04, -0.04,
+        0.01, 1.02, 0.02,
+        -0.06, 0.05, 0.92,
+      ],
+      saturation: -0.14,
+      warmth: 0.16,
+      tint: -0.08,
+      shadowTint: [-4, 7, 10],
+      highlightTint: [12, 8, -6],
+      contrastBoost: -0.06,
+      blackLift: 14,
+      isMonochrome: false,
+    },
+  },
+  {
+    id: 'film_1990_hk_cinema',
+    name: '王家卫港风电影',
+    eraId: '1990',
+    eraLabel: '1990年代',
+    category: 'vintage',
+    badgeLabel: '港风光影',
+    description: '浓郁琥珀金黄与幽绿暗影交织，90年代霓虹夜色经典叙事光影',
+    response: {
+      curves: {
+        rgb: [
+          { x: 0, y: 8 },
+          { x: 58, y: 62 },
+          { x: 128, y: 136 },
+          { x: 202, y: 212 },
+          { x: 255, y: 248 },
+        ],
+        r: [
+          { x: 0, y: 10 },
+          { x: 128, y: 140 },
+          { x: 255, y: 254 },
+        ],
+        g: [
+          { x: 0, y: 14 },
+          { x: 128, y: 134 },
+          { x: 255, y: 246 },
+        ],
+        b: [
+          { x: 0, y: 6 },
+          { x: 128, y: 114 },
+          { x: 255, y: 226 },
+        ],
+      },
+      colorMatrix: [
+        1.14, 0.06, -0.10,
+        0.02, 1.08, -0.06,
+        -0.08, 0.06, 0.90,
+      ],
+      saturation: 0.20,
+      warmth: 0.34,
+      tint: -0.18,
+      shadowTint: [-6, 12, 6],
+      highlightTint: [18, 10, -12],
+      contrastBoost: 0.18,
+      blackLift: 6,
+      isMonochrome: false,
+    },
+  },
+  {
+    id: 'film_timeless_monet',
+    name: '莫奈油画暖阳',
+    eraId: 'timeless',
+    eraLabel: '不限年代',
+    category: 'vintage',
+    badgeLabel: '印象油画',
+    description: '印象派暖金光辉漫射、柔和丁达尔空气感与温润油画微彩',
+    response: {
+      curves: {
+        rgb: [
+          { x: 0, y: 14 },
+          { x: 64, y: 76 },
+          { x: 130, y: 142 },
+          { x: 198, y: 208 },
+          { x: 255, y: 246 },
+        ],
+        r: [
+          { x: 0, y: 12 },
+          { x: 128, y: 136 },
+          { x: 255, y: 252 },
+        ],
+        g: [
+          { x: 0, y: 12 },
+          { x: 128, y: 132 },
+          { x: 255, y: 248 },
+        ],
+        b: [
+          { x: 0, y: 8 },
+          { x: 128, y: 120 },
+          { x: 255, y: 234 },
+        ],
+      },
+      colorMatrix: [
+        1.08, 0.06, -0.04,
+        0.02, 1.02, 0.02,
+        -0.04, 0.02, 0.96,
+      ],
+      saturation: -0.04,
+      warmth: 0.28,
+      tint: 0.08,
+      shadowTint: [6, 4, 2],
+      highlightTint: [16, 12, -4],
+      contrastBoost: -0.08,
+      blackLift: 10,
+      isMonochrome: false,
+    },
+  },
 ];
 
 export const BUILTIN_FILM_RECIPES: FilmRecipe[] = [
@@ -756,6 +1191,196 @@ export const BUILTIN_FILM_RECIPES: FilmRecipe[] = [
       },
     },
   },
+  {
+    id: 'recipe_gold_sprocket',
+    name: '金黄日光 135齿孔',
+    description: '柯达金200 + 暖金漏光 + 135齿孔胶卷片基边框 + 细颗粒',
+    createdAt: 1700000003000,
+    isBuiltin: true,
+    config: {
+      enabled: true,
+      presetId: 'film_1980_kodak_gold',
+      presetIntensity: 90,
+      seed: 84120,
+      effects: {
+        ...createDefaultFilmEffects(),
+        lightLeak: {
+          enabled: true,
+          intensity: 34,
+          colorPreset: 'orange',
+          customColor: '#FF6B2C',
+          x: 0.92,
+          y: 0.12,
+          size: 50,
+          angle: -30,
+          feather: 70,
+        },
+        grain: {
+          enabled: true,
+          intensity: 26,
+          size: 'fine',
+          roughness: 40,
+          colorAmount: 14,
+          highlightWeight: 36,
+        },
+        frame: {
+          enabled: true,
+          style: 'film_sprocket_135',
+          width: 34,
+          opacity: 100,
+          aging: 25,
+          color: '#100D0B',
+        },
+      },
+    },
+  },
+  {
+    id: 'recipe_polaroid_vintage',
+    name: '经典时光拍立得',
+    description: '宝丽来600即时相纸 + 拍立得经典白底相框 + 随机做旧折痕微粒',
+    createdAt: 1700000004000,
+    isBuiltin: true,
+    config: {
+      enabled: true,
+      presetId: 'film_1980_polaroid',
+      presetIntensity: 92,
+      seed: 62419,
+      effects: {
+        ...createDefaultFilmEffects(),
+        scratches: {
+          enabled: true,
+          density: 22,
+          length: 46,
+          width: 22,
+          opacity: 32,
+          orientation: 'diagonal',
+          agingTraces: true,
+          agingIntensity: 45,
+        },
+        dust: {
+          enabled: true,
+          count: 20,
+          size: 28,
+          opacity: 35,
+          clusterDensity: 42,
+        },
+        fade: {
+          ...createDefaultFilmEffects().fade,
+          enabled: true,
+          blackLift: 16,
+          highlightRollOff: 20,
+          saturationAttenuation: 10,
+          shadowTintStrength: 16,
+          highlightTintStrength: 14,
+        },
+        frame: {
+          enabled: true,
+          style: 'instant_white',
+          width: 32,
+          opacity: 100,
+          aging: 45,
+          color: '#F7F6F2',
+        },
+      },
+    },
+  },
+  {
+    id: 'recipe_cinema_noir',
+    name: '好莱坞宽荧幕',
+    description: '柯达电影Vision3 250D + 2.39:1电影遮幅黑边 + 柔和光晕',
+    createdAt: 1700000005000,
+    isBuiltin: true,
+    config: {
+      enabled: true,
+      presetId: 'film_2000_vision3',
+      presetIntensity: 88,
+      seed: 25071,
+      effects: {
+        ...createDefaultFilmEffects(),
+        halation: {
+          enabled: true,
+          intensity: 32,
+          radius: 48,
+          threshold: 75,
+          color: '#FF3B1F',
+        },
+        bloom: {
+          enabled: true,
+          intensity: 28,
+          radius: 46,
+          highlightRatio: 65,
+          detailRetention: 72,
+        },
+        grain: {
+          enabled: true,
+          intensity: 22,
+          size: 'fine',
+          roughness: 34,
+          colorAmount: 12,
+          highlightWeight: 34,
+        },
+        frame: {
+          enabled: true,
+          style: 'cinema_wide',
+          width: 40,
+          opacity: 100,
+          aging: 0,
+          color: '#08080A',
+        },
+      },
+    },
+  },
+  {
+    id: 'recipe_vintage_worn_paper',
+    name: '泛黄撕边老相片',
+    description: '复古暖色负片 + 随机做旧磨损纸相框 + 随机划痕折痕与暗角',
+    createdAt: 1700000006000,
+    isBuiltin: true,
+    config: {
+      enabled: true,
+      presetId: 'film_1960_warm_neg',
+      presetIntensity: 85,
+      seed: 49102,
+      effects: {
+        ...createDefaultFilmEffects(),
+        vignette: {
+          enabled: true,
+          intensity: 46,
+          range: 52,
+          feather: 62,
+          roundness: 0,
+          cx: 0.5,
+          cy: 0.5,
+        },
+        grain: {
+          enabled: true,
+          intensity: 38,
+          size: 'medium',
+          roughness: 55,
+          colorAmount: 16,
+          highlightWeight: 40,
+        },
+        scratches: {
+          enabled: true,
+          density: 22,
+          length: 50,
+          width: 26,
+          opacity: 38,
+          orientation: 'vertical',
+          agingTraces: true,
+          agingIntensity: 55,
+        },
+        frame: {
+          enabled: true,
+          style: 'vintage_worn',
+          width: 30,
+          opacity: 100,
+          aging: 65,
+          color: '#F2EAD8',
+        },
+      },
+    },
+  },
 ];
 
 export function isFilmEffectsActive(effects?: FilmEffectsConfig): boolean {
@@ -773,7 +1398,8 @@ export function isFilmEffectsActive(effects?: FilmEffectsConfig): boolean {
           effects.fade.shadowTintStrength > 0 ||
           effects.fade.highlightTintStrength > 0)) ||
       (effects.halation.enabled && effects.halation.intensity > 0) ||
-      (effects.bloom.enabled && effects.bloom.intensity > 0)
+      (effects.bloom.enabled && effects.bloom.intensity > 0) ||
+      Boolean(effects.frame && effects.frame.enabled && effects.frame.style !== 'none' && effects.frame.opacity > 0)
   );
 }
 
@@ -1162,7 +1788,16 @@ function getOrBuildArtifactsMask(
   dust: FilmEffectsConfig['dust']
 ): Float32Array {
   const key = `${width}x${height}::${seed}::${JSON.stringify({
-    s: scratches.enabled ? [scratches.density, scratches.length, scratches.width, scratches.orientation] : null,
+    s: scratches.enabled
+      ? [
+          scratches.density,
+          scratches.length,
+          scratches.width,
+          scratches.orientation,
+          scratches.agingTraces,
+          scratches.agingIntensity,
+        ]
+      : null,
     d: dust.enabled ? [dust.count, dust.size, dust.clusterDensity] : null,
   })}`;
   const cached = artifactCache.get(key);
@@ -1203,6 +1838,60 @@ function getOrBuildArtifactsMask(
       const strength = polarity * (0.45 + rng() * 0.55);
       drawAntialiasedSegment(mask, width, height, x0, y0, midX, midY, baseHalfW, strength);
       drawAntialiasedSegment(mask, width, height, midX, midY, x1, y1, baseHalfW, strength);
+    }
+  }
+
+  // Aging traces: chemical drying spots, emulsion crease micro-cracks, and paper scuffs
+  if (scratches.enabled && scratches.agingTraces) {
+    const rng = createSeededRng(seed ^ 0x3d82a174);
+    const intensity = clamp((scratches.agingIntensity ?? 40) / 100, 0.1, 1);
+    const spotCount = Math.max(2, Math.round(intensity * 7));
+
+    for (let i = 0; i < spotCount; i++) {
+      const cx = rng() * width;
+      const cy = rng() * height;
+      const radius = (16 + rng() * 34) * resScale;
+      const ringWidth = Math.max(1.8, radius * 0.22);
+      const minX = Math.max(0, Math.floor(cx - radius - ringWidth));
+      const maxX = Math.min(width - 1, Math.ceil(cx + radius + ringWidth));
+      const minY = Math.max(0, Math.floor(cy - radius - ringWidth));
+      const maxY = Math.min(height - 1, Math.ceil(cy + radius + ringWidth));
+      const spotStrength = -(0.25 + rng() * 0.35) * intensity;
+
+      for (let y = minY; y <= maxY; y++) {
+        const dy = y - cy;
+        for (let x = minX; x <= maxX; x++) {
+          const dx = x - cx;
+          const dist = Math.hypot(dx, dy);
+          const diff = Math.abs(dist - radius);
+          if (diff <= ringWidth) {
+            const edgeAlpha = 1 - diff / ringWidth;
+            const idx = y * width + x;
+            mask[idx] += spotStrength * edgeAlpha;
+          }
+        }
+      }
+    }
+
+    const creaseCount = Math.max(1, Math.round(intensity * 4));
+    for (let c = 0; c < creaseCount; c++) {
+      const x0 = rng() * width;
+      const y0 = rng() * height;
+      const ang = rng() * Math.PI * 2;
+      const len = (45 + rng() * 95) * resScale;
+      const x1 = x0 + Math.cos(ang) * len;
+      const y1 = y0 + Math.sin(ang) * len;
+      drawAntialiasedSegment(
+        mask,
+        width,
+        height,
+        x0,
+        y0,
+        x1,
+        y1,
+        0.55 * resScale,
+        -0.55 * intensity
+      );
     }
   }
 
@@ -1335,10 +2024,11 @@ export interface FilmLabGpuUniforms {
 export function canRunFilmLabOnGpu(rawConfig?: FilmLabConfig | null): boolean {
   if (!rawConfig || isFilmLabNeutral(rawConfig)) return true;
   const cfg = normalizeFilmLabConfig(rawConfig);
-  const { scratches, dust } = cfg.effects;
+  const { scratches, dust, frame } = cfg.effects;
   const doScratches = scratches.enabled && scratches.density > 0 && scratches.opacity > 0;
   const doDust = dust.enabled && dust.count > 0 && dust.opacity > 0;
-  return !doScratches && !doDust;
+  const doFrame = Boolean(frame && frame.enabled && frame.style !== 'none' && frame.opacity > 0);
+  return !doScratches && !doDust && !doFrame;
 }
 
 export function prepareFilmLabGpuUniforms(rawConfig?: FilmLabConfig | null): FilmLabGpuUniforms {
@@ -1484,6 +2174,395 @@ export function prepareFilmLabGpuUniforms(rawConfig?: FilmLabConfig | null): Fil
 }
 
 /**
+ * Applies procedural authentic film borders & frames:
+ * - instant_white: Polaroid/Instax cream white frame with bottom margin and inner bevel
+ * - instant_black: Modern black Polaroid frame
+ * - film_sprocket_135: 35mm negative strip with sprocket perforations & edge code frame text
+ * - vintage_worn: Torn deckled paper photo edge with tea/aging stains
+ * - cinema_wide: 2.39:1 widescreen anamorphic cinema letterbox matte
+ * - clean_minimal: Fine gallery art border with hairline keyline
+ * - rounded_warm: Retro rounded corner aged paper frame
+ */
+export function applyFilmFrameToPixels(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  frame: FilmFrameConfig,
+  seed = 42
+): void {
+  if (
+    !frame ||
+    !frame.enabled ||
+    frame.style === 'none' ||
+    frame.opacity <= 0 ||
+    width <= 4 ||
+    height <= 4
+  ) {
+    return;
+  }
+
+  const opacity = clamp(frame.opacity / 100, 0, 1);
+  const aging = clamp((frame.aging ?? 0) / 100, 0, 1);
+  const widthNorm = clamp(frame.width / 100, 0.05, 1);
+  const minDim = Math.min(width, height);
+  const userColor = frame.color ? parseHexRgb(frame.color) : null;
+
+  switch (frame.style) {
+    case 'instant_white':
+    case 'instant_black': {
+      const isWhite = frame.style === 'instant_white';
+      const borderTop = Math.max(6, Math.round(minDim * (0.035 + widthNorm * 0.08)));
+      const borderSides = borderTop;
+      const borderBottom = Math.max(
+        borderTop + 14,
+        Math.round(borderTop * 2.8 + minDim * 0.04)
+      );
+
+      const baseR = userColor ? userColor[0] : isWhite ? 247 : 20;
+      const baseG = userColor ? userColor[1] : isWhite ? 245 : 20;
+      const baseB = userColor ? userColor[2] : isWhite ? 238 : 22;
+
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+          const inPhoto =
+            x >= borderSides &&
+            x < width - borderSides &&
+            y >= borderTop &&
+            y < height - borderBottom;
+
+          if (!inPhoto) {
+            const idx = (y * width + x) * 4;
+            let fr = baseR;
+            let fg = baseG;
+            let fb = baseB;
+
+            if (aging > 0) {
+              const edgeDistX = Math.min(x, width - 1 - x);
+              const edgeDistY = Math.min(y, height - 1 - y);
+              const minEdge = Math.min(edgeDistX, edgeDistY);
+              const rimFade = clamp(1 - minEdge / Math.max(4, borderTop * 0.6), 0, 1);
+              const grainNoise = ((x * 17 + y * 31 + seed) % 19) / 19 - 0.5;
+
+              if (isWhite) {
+                fr = clamp(fr + rimFade * aging * 6 + grainNoise * 8 * aging, 0, 255);
+                fg = clamp(fg - rimFade * aging * 16 + grainNoise * 8 * aging, 0, 255);
+                fb = clamp(fb - rimFade * aging * 38 + grainNoise * 8 * aging, 0, 255);
+              } else {
+                fr = clamp(fr + rimFade * aging * 18 + grainNoise * 6 * aging, 0, 255);
+                fg = clamp(fg + rimFade * aging * 14 + grainNoise * 6 * aging, 0, 255);
+                fb = clamp(fb + rimFade * aging * 10 + grainNoise * 6 * aging, 0, 255);
+              }
+            }
+
+            rgba[idx] = clampByte(rgba[idx] * (1 - opacity) + fr * opacity);
+            rgba[idx + 1] = clampByte(rgba[idx + 1] * (1 - opacity) + fg * opacity);
+            rgba[idx + 2] = clampByte(rgba[idx + 2] * (1 - opacity) + fb * opacity);
+          } else {
+            const dLeft = x - borderSides;
+            const dTop = y - borderTop;
+            const dRight = width - borderSides - 1 - x;
+            const dBottom = height - borderBottom - 1 - y;
+            const innerEdge = Math.min(dLeft, dTop, dRight, dBottom);
+            if (innerEdge < 3) {
+              const shadowAlpha = (1 - innerEdge / 3) * 0.32 * opacity;
+              const idx = (y * width + x) * 4;
+              rgba[idx] = clampByte(rgba[idx] * (1 - shadowAlpha));
+              rgba[idx + 1] = clampByte(rgba[idx + 1] * (1 - shadowAlpha));
+              rgba[idx + 2] = clampByte(rgba[idx + 2] * (1 - shadowAlpha));
+            }
+          }
+        }
+      }
+      break;
+    }
+
+    case 'film_sprocket_135': {
+      const stripH = Math.max(16, Math.round(height * (0.08 + widthNorm * 0.12)));
+      const sideMargin = Math.max(2, Math.round(width * 0.015));
+      const sprocketPitch = Math.max(22, Math.round(width * 0.055));
+      const sprocketW = Math.max(8, Math.round(sprocketPitch * 0.44));
+      const sprocketH = Math.max(10, Math.round(stripH * 0.42));
+      const sprocketRadius = Math.max(1.5, sprocketW * 0.25);
+      const topHoleY = Math.round(stripH * 0.5 - sprocketH * 0.5);
+      const bottomHoleY = Math.round(height - stripH * 0.5 - sprocketH * 0.5);
+
+      const filmR = userColor ? userColor[0] : 18;
+      const filmG = userColor ? userColor[1] : 16;
+      const filmB = userColor ? userColor[2] : 15;
+
+      for (let y = 0; y < height; y++) {
+        const inTopStrip = y < stripH;
+        const inBottomStrip = y >= height - stripH;
+
+        for (let x = 0; x < width; x++) {
+          const isSide = x < sideMargin || x >= width - sideMargin;
+          if (inTopStrip || inBottomStrip || isSide) {
+            const idx = (y * width + x) * 4;
+            const modX = (x + seed * 7) % sprocketPitch;
+            const inHoleX = modX >= 4 && modX < 4 + sprocketW;
+            const inTopHole = inTopStrip && y >= topHoleY && y < topHoleY + sprocketH && inHoleX;
+            const inBottomHole = inBottomStrip && y >= bottomHoleY && y < bottomHoleY + sprocketH && inHoleX;
+
+            if (inTopHole || inBottomHole) {
+              const holeDx = modX - (4 + sprocketW * 0.5);
+              const holeDy = inTopHole
+                ? y - (topHoleY + sprocketH * 0.5)
+                : y - (bottomHoleY + sprocketH * 0.5);
+              const cornerDist = Math.max(
+                0,
+                Math.abs(holeDx) - (sprocketW * 0.5 - sprocketRadius),
+                Math.abs(holeDy) - (sprocketH * 0.5 - sprocketRadius)
+              );
+              const rim = cornerDist > 0 && cornerDist < 1.5 ? 45 : 8;
+              rgba[idx] = clampByte(rgba[idx] * (1 - opacity) + rim * opacity);
+              rgba[idx + 1] = clampByte(rgba[idx + 1] * (1 - opacity) + rim * opacity);
+              rgba[idx + 2] = clampByte(rgba[idx + 2] * (1 - opacity) + rim * opacity);
+            } else {
+              let r = filmR;
+              let g = filmG;
+              let b = filmB;
+
+              const markCycle = sprocketPitch * 4;
+              const markPhase = (x + seed * 13) % markCycle;
+              const isMarkZone =
+                markPhase > 10 &&
+                markPhase < 28 &&
+                ((inTopStrip && y >= topHoleY + sprocketH + 2 && y < stripH - 2) ||
+                  (inBottomStrip && y >= height - stripH + 2 && y < bottomHoleY - 2));
+
+              if (isMarkZone) {
+                r = 210;
+                g = 150;
+                b = 40;
+              }
+
+              if (aging > 0) {
+                const grain = ((x * 13 + y * 29 + seed) % 17) / 17 - 0.5;
+                r = clamp(r + grain * 16 * aging, 0, 255);
+                g = clamp(g + grain * 14 * aging, 0, 255);
+                b = clamp(b + grain * 12 * aging, 0, 255);
+              }
+
+              rgba[idx] = clampByte(rgba[idx] * (1 - opacity) + r * opacity);
+              rgba[idx + 1] = clampByte(rgba[idx + 1] * (1 - opacity) + g * opacity);
+              rgba[idx + 2] = clampByte(rgba[idx + 2] * (1 - opacity) + b * opacity);
+            }
+          }
+        }
+      }
+      break;
+    }
+
+    case 'vintage_worn': {
+      const baseBorder = Math.max(6, Math.round(minDim * (0.04 + widthNorm * 0.08)));
+      const baseR = userColor ? userColor[0] : 240;
+      const baseG = userColor ? userColor[1] : 232;
+      const baseB = userColor ? userColor[2] : 212;
+
+      for (let y = 0; y < height; y++) {
+        const yPerturbTop =
+          Math.sin(y * 0.09 + seed) * 3.5 + Math.sin(y * 0.23 + seed * 2) * 2;
+        const yPerturbBottom =
+          Math.sin(y * 0.08 + seed * 3) * 3.5 + Math.sin(y * 0.21 + seed * 4) * 2;
+
+        for (let x = 0; x < width; x++) {
+          const xPerturbLeft =
+            Math.sin(x * 0.09 + seed * 5) * 3.5 + Math.sin(x * 0.24 + seed * 6) * 2;
+          const xPerturbRight =
+            Math.sin(x * 0.08 + seed * 7) * 3.5 + Math.sin(x * 0.22 + seed * 8) * 2;
+
+          const dLeft = x - (baseBorder + yPerturbTop);
+          const dRight = width - 1 - (baseBorder + yPerturbBottom) - x;
+          const dTop = y - (baseBorder + xPerturbLeft);
+          const dBottom = height - 1 - (baseBorder + xPerturbRight) - y;
+
+          const distToPhoto = Math.min(dLeft, dRight, dTop, dBottom);
+
+          if (distToPhoto < 0) {
+            const idx = (y * width + x) * 4;
+            let r = baseR;
+            let g = baseG;
+            let b = baseB;
+
+            const tearEdge = clamp(-distToPhoto / 12, 0, 1);
+            const cornerDist = Math.hypot(
+              Math.min(x, width - 1 - x),
+              Math.min(y, height - 1 - y)
+            );
+            const cornerDarken = clamp(1 - cornerDist / (baseBorder * 3.5), 0, 1);
+            const paperNoise = ((x * 19 + y * 37 + seed) % 23) / 23 - 0.5;
+
+            r = clamp(
+              r - (1 - tearEdge) * 35 * aging - cornerDarken * 45 * aging + paperNoise * 14,
+              0,
+              255
+            );
+            g = clamp(
+              g - (1 - tearEdge) * 55 * aging - cornerDarken * 65 * aging + paperNoise * 14,
+              0,
+              255
+            );
+            b = clamp(
+              b - (1 - tearEdge) * 85 * aging - cornerDarken * 95 * aging + paperNoise * 14,
+              0,
+              255
+            );
+
+            rgba[idx] = clampByte(rgba[idx] * (1 - opacity) + r * opacity);
+            rgba[idx + 1] = clampByte(rgba[idx + 1] * (1 - opacity) + g * opacity);
+            rgba[idx + 2] = clampByte(rgba[idx + 2] * (1 - opacity) + b * opacity);
+          } else if (distToPhoto < 3) {
+            const shadow = (1 - distToPhoto / 3) * 0.45 * opacity;
+            const idx = (y * width + x) * 4;
+            rgba[idx] = clampByte(rgba[idx] * (1 - shadow));
+            rgba[idx + 1] = clampByte(rgba[idx + 1] * (1 - shadow));
+            rgba[idx + 2] = clampByte(rgba[idx + 2] * (1 - shadow));
+          }
+        }
+      }
+      break;
+    }
+
+    case 'cinema_wide': {
+      const targetAspect = 2.39;
+      const currentAspect = width / height;
+      let barH = 0;
+      let barW = 0;
+
+      if (currentAspect < targetAspect) {
+        const intendedH = width / targetAspect;
+        barH = Math.max(
+          Math.round(minDim * (0.02 + widthNorm * 0.06)),
+          Math.round((height - intendedH) / 2)
+        );
+      } else {
+        const intendedW = height * targetAspect;
+        barW = Math.max(
+          Math.round(minDim * (0.02 + widthNorm * 0.06)),
+          Math.round((width - intendedW) / 2)
+        );
+      }
+
+      const barR = userColor ? userColor[0] : 8;
+      const barG = userColor ? userColor[1] : 8;
+      const barB = userColor ? userColor[2] : 10;
+
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+          const inBar = y < barH || y >= height - barH || x < barW || x >= width - barW;
+          if (inBar) {
+            const idx = (y * width + x) * 4;
+            let r = barR;
+            let g = barG;
+            let b = barB;
+
+            if (aging > 0) {
+              const noise = ((x * 23 + y * 41 + seed) % 17) / 17 - 0.5;
+              r = clamp(r + noise * 10 * aging, 0, 255);
+              g = clamp(g + noise * 10 * aging, 0, 255);
+              b = clamp(b + noise * 10 * aging, 0, 255);
+            }
+
+            rgba[idx] = clampByte(rgba[idx] * (1 - opacity) + r * opacity);
+            rgba[idx + 1] = clampByte(rgba[idx + 1] * (1 - opacity) + g * opacity);
+            rgba[idx + 2] = clampByte(rgba[idx + 2] * (1 - opacity) + b * opacity);
+          }
+        }
+      }
+      break;
+    }
+
+    case 'clean_minimal': {
+      const border = Math.max(4, Math.round(minDim * (0.025 + widthNorm * 0.07)));
+      const baseR = userColor ? userColor[0] : 252;
+      const baseG = userColor ? userColor[1] : 252;
+      const baseB = userColor ? userColor[2] : 252;
+
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+          const inBorder =
+            x < border || x >= width - border || y < border || y >= height - border;
+
+          if (inBorder) {
+            const idx = (y * width + x) * 4;
+            const isKeyline =
+              x === border - 1 ||
+              x === width - border ||
+              y === border - 1 ||
+              y === height - border;
+            const r = isKeyline ? Math.max(0, baseR - 45) : baseR;
+            const g = isKeyline ? Math.max(0, baseG - 45) : baseG;
+            const b = isKeyline ? Math.max(0, baseB - 45) : baseB;
+
+            rgba[idx] = clampByte(rgba[idx] * (1 - opacity) + r * opacity);
+            rgba[idx + 1] = clampByte(rgba[idx + 1] * (1 - opacity) + g * opacity);
+            rgba[idx + 2] = clampByte(rgba[idx + 2] * (1 - opacity) + b * opacity);
+          }
+        }
+      }
+      break;
+    }
+
+    case 'rounded_warm': {
+      const border = Math.max(5, Math.round(minDim * (0.03 + widthNorm * 0.07)));
+      const cornerRadius = Math.max(12, Math.round(minDim * (0.06 + widthNorm * 0.12)));
+      const baseR = userColor ? userColor[0] : 246;
+      const baseG = userColor ? userColor[1] : 241;
+      const baseB = userColor ? userColor[2] : 230;
+
+      const innerLeft = border;
+      const innerRight = width - 1 - border;
+      const innerTop = border;
+      const innerBottom = height - 1 - border;
+
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+          let inBorder =
+            x < innerLeft || x > innerRight || y < innerTop || y > innerBottom;
+
+          if (!inBorder) {
+            const nearLeft = x < innerLeft + cornerRadius;
+            const nearRight = x > innerRight - cornerRadius;
+            const nearTop = y < innerTop + cornerRadius;
+            const nearBottom = y > innerBottom - cornerRadius;
+
+            if ((nearLeft || nearRight) && (nearTop || nearBottom)) {
+              const cx = nearLeft ? innerLeft + cornerRadius : innerRight - cornerRadius;
+              const cy = nearTop ? innerTop + cornerRadius : innerBottom - cornerRadius;
+              const dist = Math.hypot(x - cx, y - cy);
+              if (dist > cornerRadius) {
+                inBorder = true;
+              }
+            }
+          }
+
+          if (inBorder) {
+            const idx = (y * width + x) * 4;
+            let r = baseR;
+            let g = baseG;
+            let b = baseB;
+
+            if (aging > 0) {
+              const edgeDist = Math.min(x, width - 1 - x, y, height - 1 - y);
+              const rim = clamp(1 - edgeDist / (border * 1.5), 0, 1);
+              const noise = ((x * 17 + y * 31 + seed) % 19) / 19 - 0.5;
+              r = clamp(r + rim * 8 * aging + noise * 6, 0, 255);
+              g = clamp(g - rim * 12 * aging + noise * 6, 0, 255);
+              b = clamp(b - rim * 28 * aging + noise * 6, 0, 255);
+            }
+
+            rgba[idx] = clampByte(rgba[idx] * (1 - opacity) + r * opacity);
+            rgba[idx + 1] = clampByte(rgba[idx + 1] * (1 - opacity) + g * opacity);
+            rgba[idx + 2] = clampByte(rgba[idx + 2] * (1 - opacity) + b * opacity);
+          }
+        }
+      }
+      break;
+    }
+  }
+}
+
+/**
  * Applies the complete non-destructive Film Lab pipeline onto `rgba` (in-place)
  * in strict order:
  *   1. Film Simulation (Curves + 3x3 Color Matrix + Saturation/Warmth/Split-Tone)
@@ -1492,6 +2571,7 @@ export function prepareFilmLabGpuUniforms(rawConfig?: FilmLabConfig | null): Fil
  *   4. Fade (Black lift + Highlight rolloff + Saturation decay + Shadow/Highlight tint)
  *   5. Film Grain (multi-scale spatially-correlated organic silver/color grain)
  *   6. Scratches & Dust (seeded procedural film artifacts)
+ *   7. Film Frame (Polaroid, 135 sprocket, vintage paper deckled border, cinema wide matte)
  */
 export function applyFilmLabToPixels(
   rgba: Uint8ClampedArray,
@@ -1960,6 +3040,22 @@ export function applyFilmLabToPixels(
       rgba[idx + 1] = clampByte(rgba[idx + 1] * (1 - alpha) + target * alpha);
       rgba[idx + 2] = clampByte(rgba[idx + 2] * (1 - alpha) + target * alpha);
     }
+  }
+
+  // Stage 7: Film Frame (Polaroid, 135 sprocket, vintage paper deckled border, cinema wide matte)
+  if (
+    effects.frame &&
+    effects.frame.enabled &&
+    effects.frame.style !== 'none' &&
+    effects.frame.opacity > 0
+  ) {
+    applyFilmFrameToPixels(
+      rgba,
+      width,
+      height,
+      effects.frame,
+      effects.frame.seed ?? config.seed
+    );
   }
 }
 

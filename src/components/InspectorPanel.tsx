@@ -8,6 +8,7 @@ import {
   History,
   Info,
   Layers,
+  PanelRightClose,
   SlidersHorizontal,
   Sparkles,
   Trash2,
@@ -48,6 +49,7 @@ import type {
   Layer,
   LocalMask,
   PointColorSwatch,
+  RawDevelopConfig,
   RetouchSettings,
   ShapeKind,
   ShapeSettings,
@@ -69,8 +71,11 @@ export type InspectorTabId =
 interface InspectorPanelProps {
   activeTab: InspectorTabId;
   onChangeTab: (tab: InspectorTabId) => void;
+  width?: number;
+  onResizeWidth?: (nextWidth: number) => void;
+  onCollapse?: () => void;
   activeTool: ToolType;
-  histogram: HistogramData | null;
+  histogram?: HistogramData | null;
   showHighlightWarning: boolean;
   showShadowWarning: boolean;
   onToggleHighlightWarning: () => void;
@@ -193,6 +198,8 @@ interface InspectorPanelProps {
   canUpgradeRaw?: boolean;
   isUpgradingRaw?: boolean;
   onUpgradeRawFullRes?: () => void;
+  onUpdateRawDevelop?: (next: RawDevelopConfig, commitLabel?: string) => void;
+  onRedevelopRaw?: () => void;
   onOpenPhotoStats?: () => void;
 }
 
@@ -214,6 +221,9 @@ const TABS: Array<{
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   activeTab,
   onChangeTab,
+  width = 324,
+  onResizeWidth,
+  onCollapse,
   activeTool,
   histogram,
   showHighlightWarning,
@@ -322,6 +332,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   canUpgradeRaw,
   isUpgradingRaw,
   onUpgradeRawFullRes,
+  onUpdateRawDevelop,
+  onRedevelopRaw,
   onOpenPhotoStats,
 }) => {
   const isPaintingBrushMask =
@@ -344,11 +356,56 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           ? '局部模糊画笔'
           : '局部锐化画笔';
 
+  const startResizeDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!onResizeWidth) return;
+    e.preventDefault();
+    const startX = e.clientX;
+    const startWidth = width;
+    const onMove = (ev: PointerEvent) => {
+      const next = Math.max(280, Math.min(440, startWidth - (ev.clientX - startX)));
+      onResizeWidth(next);
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
   return (
     <aside
       aria-label="属性检查器"
-      className="w-[324px] bg-[#17191E] border-l border-white/[0.08] flex flex-col shrink-0 select-none z-20"
+      style={{ width }}
+      className="relative bg-[#17191E] border-l border-white/[0.08] flex flex-col shrink-0 select-none z-20"
     >
+      {onResizeWidth && (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="拖动调整右侧面板宽度（双击恢复默认）"
+          title="拖动调整右侧面板宽度（双击恢复默认 324px）"
+          onPointerDown={startResizeDrag}
+          onDoubleClick={() => onResizeWidth(324)}
+          className="absolute left-0 top-0 bottom-0 w-1 cursor-col-resize hover:bg-blue-500/60 active:bg-blue-500 transition-colors z-30"
+        />
+      )}
+
+      {onCollapse && (
+        <div className="px-3 py-1 bg-[#14161B] border-b border-white/[0.06] flex items-center justify-between text-[11px] text-[#8E96A4] shrink-0">
+          <span>检查器</span>
+          <button
+            type="button"
+            onClick={onCollapse}
+            aria-label="折叠右侧检查器"
+            title="折叠右侧检查器面板（可在 视图 菜单中重新打开）"
+            className="p-0.5 rounded hover:bg-[#23262F] hover:text-white transition-colors"
+          >
+            <PanelRightClose className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Live RGB & Luminance Histogram pinned at top */}
       <HistogramPanel
         histogram={histogram}
@@ -713,6 +770,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 histogram={histogram}
                 hasCopiedParams={hasCopiedParams}
                 isRawSource={Boolean(targetAsset?.exif?.fileFormat.startsWith('RAW'))}
+                canRedevelopRaw={Boolean(canUpgradeRaw || targetAsset?.rawStage === 'full')}
+                isRedevelopingRaw={Boolean(isUpgradingRaw)}
                 wbStrategy={wbStrategy}
                 canRestorePreAuto={canRestorePreAuto}
                 activePointColorId={activePointColorId}
@@ -742,6 +801,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 onPasteParams={onPasteParams}
                 onActivateWbTool={() => onActivateTool('wb')}
                 onSaveAsPreset={onSaveCustomPreset}
+                onUpdateRawDevelop={onUpdateRawDevelop}
+                onRedevelopRaw={onRedevelopRaw}
               />
             )}
         {activeTab === 'masks' && (

@@ -9,6 +9,7 @@ import {
   Columns2,
   CopyCheck,
   Download,
+  FolderOpen,
   FolderPlus,
   Grid3x3,
   Layers,
@@ -54,6 +55,7 @@ interface FilmstripBarProps {
   onOpenContactSheet: () => void;
   onOpenLayoutStudio: () => void;
   onOpenPhotoStats: () => void;
+  onOpenLibraryBrowser?: () => void;
 }
 
 const COLOR_LABEL_ORDER: ColorLabel[] = ['red', 'yellow', 'green', 'blue', 'purple', 'none'];
@@ -78,6 +80,7 @@ export const FilmstripBar: React.FC<FilmstripBarProps> = ({
   onOpenContactSheet,
   onOpenLayoutStudio,
   onOpenPhotoStats,
+  onOpenLibraryBrowser,
 }) => {
   const [minRating, setMinRating] = useState<0 | 3 | 4 | 5>(0);
   const [colorFilter, setColorFilter] = useState<ColorLabel | 'all'>('all');
@@ -293,6 +296,19 @@ export const FilmstripBar: React.FC<FilmstripBarProps> = ({
             <BarChart3 className="w-3 h-3 text-blue-400" />
             <span>拍摄统计</span>
           </button>
+
+          {onOpenLibraryBrowser && (
+            <button
+              type="button"
+              onClick={onOpenLibraryBrowser}
+              aria-label="打开 DAM Lite 照片库"
+              title="打开 DAM Lite 照片库与智能收藏夹 (Shift+D)"
+              className="px-1.5 py-0.5 rounded bg-[#1F222A] hover:bg-[#2A2E38] border border-white/[0.1] text-[10px] text-[#D0D5DD] flex items-center gap-1 whitespace-nowrap"
+            >
+              <FolderOpen className="w-3 h-3 text-emerald-400" />
+              <span>照片库</span>
+            </button>
+          )}
 
           {onBatchApplyEdits && (
             <button

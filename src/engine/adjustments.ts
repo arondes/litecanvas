@@ -41,6 +41,8 @@ import type {
   LocalMaskAdjustments,
   PointColorSwatch,
   ProjectState,
+  RawDevelopConfig,
+  RawWbPreset,
   RetouchStroke,
   SerializedEditSnapshot,
   SerializedHistoryState,
@@ -109,6 +111,62 @@ export const DEFAULT_MASK_ADJUSTMENTS: LocalMaskAdjustments = {
   saturation: 0,
   clarity: 0,
 };
+
+export const DEFAULT_RAW_DEVELOP: RawDevelopConfig = {
+  highlightRecovery: 0,
+  blackPoint: 0,
+  whitePoint: 0,
+  wbPreset: 'as-shot',
+  demosaic: 'ahd',
+  neutralBaseline: false,
+};
+
+export function cloneRawDevelopConfig(cfg?: RawDevelopConfig): RawDevelopConfig {
+  return cfg ? { ...DEFAULT_RAW_DEVELOP, ...cfg } : { ...DEFAULT_RAW_DEVELOP };
+}
+
+export function isRawDevelopNeutral(cfg?: RawDevelopConfig): boolean {
+  if (!cfg) return true;
+  return (
+    cfg.highlightRecovery === 0 &&
+    cfg.blackPoint === 0 &&
+    cfg.whitePoint === 0 &&
+    cfg.wbPreset === 'as-shot' &&
+    cfg.neutralBaseline === DEFAULT_RAW_DEVELOP.neutralBaseline
+  );
+}
+
+export function getRawWbPresetMultipliers(preset: RawWbPreset): [number, number, number] {
+  switch (preset) {
+    case 'daylight':
+      return [1.02, 1.0, 0.96];
+    case 'cloudy':
+      return [1.09, 1.0, 0.89];
+    case 'tungsten':
+      return [0.76, 1.0, 1.32];
+    case 'fluorescent':
+      return [0.94, 0.93, 1.12];
+    case 'auto':
+      return [1.0, 1.0, 1.0];
+    case 'as-shot':
+    default:
+      return [1.0, 1.0, 1.0];
+  }
+}
+
+export function mapDemosaicToLibRawQual(demosaic: RawDevelopConfig['demosaic']): number {
+  switch (demosaic) {
+    case 'linear':
+      return 0;
+    case 'dcb':
+      return 4;
+    case 'dht':
+      return 11;
+    case 'ahd':
+    default:
+      return 3;
+  }
+}
 
 export const BUILTIN_FILTER_PRESETS: FilterPreset[] = [
   {
@@ -247,6 +305,226 @@ export const BUILTIN_FILTER_PRESETS: FilterPreset[] = [
       vibrance: 18,
     },
     vignette: 28,
+  },
+  {
+    id: 'nature_morning',
+    name: '晨光微曦',
+    category: '自然',
+    adjustments: {
+      exposure: 0.3,
+      brightness: 12,
+      contrast: 6,
+      highlights: -18,
+      shadows: 22,
+      vibrance: 28,
+      temperature: 8,
+      tint: -4,
+      clarity: 6,
+    },
+    soften: 14,
+  },
+  {
+    id: 'nature_forest',
+    name: '幽谷苍翠',
+    category: '自然',
+    adjustments: {
+      exposure: -0.1,
+      contrast: 18,
+      highlights: -24,
+      shadows: 14,
+      whites: 10,
+      blacks: -12,
+      saturation: 16,
+      vibrance: 32,
+      dehaze: 14,
+      temperature: -10,
+      tint: -8,
+      texture: 18,
+    },
+    vignette: 15,
+  },
+  {
+    id: 'vintage_hongkong',
+    name: '港风霓虹',
+    category: '复古',
+    adjustments: {
+      exposure: 0.05,
+      contrast: 22,
+      highlights: -15,
+      shadows: 18,
+      blacks: 12,
+      temperature: 18,
+      tint: 14,
+      saturation: 12,
+      clarity: 16,
+    },
+    sepia: 0.22,
+    grain: 32,
+    vignette: 26,
+  },
+  {
+    id: 'vintage_polaroid',
+    name: '拍立得时光',
+    category: '复古',
+    adjustments: {
+      exposure: 0.2,
+      contrast: -12,
+      highlights: -22,
+      shadows: 24,
+      whites: -10,
+      blacks: 22,
+      saturation: -14,
+      temperature: 12,
+      tint: 4,
+    },
+    sepia: 0.14,
+    grain: 28,
+    soften: 18,
+    vignette: 18,
+  },
+  {
+    id: 'vintage_film_noir',
+    name: '老电影胶片',
+    category: '复古',
+    adjustments: {
+      exposure: -0.2,
+      contrast: 26,
+      highlights: -30,
+      shadows: 8,
+      blacks: 15,
+      clarity: 22,
+      temperature: 24,
+      tint: 8,
+    },
+    sepia: 0.35,
+    grain: 38,
+    vignette: 36,
+  },
+  {
+    id: 'bw_street',
+    name: '街头纪实',
+    category: '黑白',
+    adjustments: {
+      contrast: 34,
+      highlights: -14,
+      shadows: -8,
+      whites: 20,
+      blacks: -26,
+      clarity: 36,
+      texture: 24,
+    },
+    grayscale: 1,
+    grain: 22,
+    vignette: 18,
+  },
+  {
+    id: 'bw_silver',
+    name: '银盐中灰',
+    category: '黑白',
+    adjustments: {
+      contrast: 8,
+      highlights: -6,
+      shadows: 14,
+      whites: 8,
+      blacks: 6,
+      clarity: 10,
+    },
+    grayscale: 1,
+    grain: 15,
+  },
+  {
+    id: 'portrait_cream',
+    name: '奶油甜茶',
+    category: '人像',
+    adjustments: {
+      exposure: 0.28,
+      contrast: -10,
+      highlights: -18,
+      shadows: 20,
+      whites: 12,
+      blacks: 8,
+      temperature: 14,
+      tint: 8,
+      saturation: 6,
+      vibrance: 16,
+      clarity: -18,
+      texture: -10,
+    },
+    soften: 28,
+  },
+  {
+    id: 'portrait_clear',
+    name: '通透清冷',
+    category: '人像',
+    adjustments: {
+      exposure: 0.22,
+      contrast: 10,
+      highlights: -12,
+      shadows: 12,
+      whites: 16,
+      temperature: -14,
+      tint: -2,
+      vibrance: 14,
+      clarity: -8,
+    },
+    soften: 18,
+  },
+  {
+    id: 'mood_teal_orange',
+    name: '好莱坞青橙',
+    category: '氛围',
+    adjustments: {
+      exposure: 0.1,
+      contrast: 28,
+      highlights: -20,
+      shadows: -10,
+      whites: 14,
+      blacks: -14,
+      saturation: 18,
+      vibrance: 24,
+      clarity: 22,
+      temperature: -10,
+      tint: 12,
+    },
+    vignette: 24,
+  },
+  {
+    id: 'mood_cyber',
+    name: '赛博夜景',
+    category: '氛围',
+    adjustments: {
+      exposure: -0.15,
+      contrast: 32,
+      highlights: 18,
+      shadows: -16,
+      whites: 22,
+      blacks: -20,
+      clarity: 38,
+      saturation: 28,
+      vibrance: 36,
+      temperature: -24,
+      tint: 28,
+    },
+    vignette: 32,
+  },
+  {
+    id: 'mood_sunset_gold',
+    name: '落日金辉',
+    category: '氛围',
+    adjustments: {
+      exposure: 0.15,
+      contrast: 16,
+      highlights: -22,
+      shadows: 16,
+      whites: 14,
+      blacks: -8,
+      temperature: 42,
+      tint: 16,
+      saturation: 20,
+      vibrance: 26,
+    },
+    vignette: 22,
+    soften: 15,
   },
 ];
 
@@ -569,6 +847,7 @@ export interface EffectiveImageProfile {
   soften: number;
   vignette: number;
   filmLab: FilmLabConfig;
+  rawDevelop: RawDevelopConfig;
 }
 
 export function composeEffectiveProfile(
@@ -582,7 +861,8 @@ export function composeEffectiveProfile(
   retouchStrokes?: RetouchStroke[],
   filmLab?: FilmLabConfig,
   colorGrading?: ColorGradingConfig,
-  pointColors?: PointColorSwatch[]
+  pointColors?: PointColorSwatch[],
+  rawDevelop?: RawDevelopConfig
 ): EffectiveImageProfile {
   const result: Adjustments = { ...DEFAULT_ADJUSTMENTS, ...base };
   let grayscale = 0;
@@ -630,6 +910,7 @@ export function composeEffectiveProfile(
     soften,
     vignette,
     filmLab: filmLab ? cloneFilmLabConfig(filmLab) : cloneFilmLabConfig(DEFAULT_FILM_LAB_CONFIG),
+    rawDevelop: cloneRawDevelopConfig(rawDevelop),
   };
 }
 
@@ -672,7 +953,8 @@ export function isProfileNeutral(profile: EffectiveImageProfile): boolean {
     masksNeutral &&
     isGeometryNeutral(profile.geometry) &&
     profile.retouchStrokes.length === 0 &&
-    isFilmLabNeutral(profile.filmLab)
+    isFilmLabNeutral(profile.filmLab) &&
+    isRawDevelopNeutral(profile.rawDevelop)
   );
 }
 
@@ -711,6 +993,7 @@ export function hashEffectiveProfile(profile: EffectiveImageProfile): string {
     profile.geometry,
     profile.retouchStrokes,
     hashFilmLabConfig(profile.filmLab),
+    profile.rawDevelop,
   ]);
 }
 
@@ -925,6 +1208,10 @@ export function applyProfileToPixels(
   const maxDistSq = halfW * halfW + halfH * halfH || 1;
   let seed = 1337;
 
+  const rawDev = profile.rawDevelop;
+  const rawDevActive = !isRawDevelopNeutral(rawDev);
+  const [wbR, wbG, wbB] = getRawWbPresetMultipliers(rawDev.wbPreset);
+
   const len = width * height;
   for (let i = 0; i < len; i++) {
     const idx = i * 4;
@@ -937,10 +1224,17 @@ export function applyProfileToPixels(
       continue;
     }
 
+    let inR = workingSrc[idx];
+    let inG = workingSrc[idx + 1];
+    let inB = workingSrc[idx + 2];
+    if (rawDevActive) {
+      [inR, inG, inB] = applyRawDevelopToRgb255(inR, inG, inB, rawDev, wbR, wbG, wbB);
+    }
+
     let [r, g, b] = applyBasicToneAndColor(
-      workingSrc[idx],
-      workingSrc[idx + 1],
-      workingSrc[idx + 2],
+      inR,
+      inG,
+      inB,
       exposureMult,
       tempShift,
       tintShift,
@@ -1132,6 +1426,433 @@ export function applyProfileToPixels(
   // Stage 7: Non-destructive Film Lab (Simulation Color + Effects + Grain + Scratches & Dust)
   if (!isFilmLabNeutral(profile.filmLab)) {
     applyFilmLabToPixels(dst, width, height, profile.filmLab);
+  }
+}
+
+export function applyRawDevelopToRgb255(
+  r: number,
+  g: number,
+  b: number,
+  rawDev: RawDevelopConfig,
+  wbR = 1,
+  wbG = 1,
+  wbB = 1
+): [number, number, number] {
+  let nr = (r / 255) * wbR;
+  let ng = (g / 255) * wbG;
+  let nb = (b / 255) * wbB;
+
+  if (rawDev.highlightRecovery > 0) {
+    const strength = clamp(rawDev.highlightRecovery, 0, 100) / 100;
+    const maxC = Math.max(nr, ng, nb);
+    if (maxC > 0.72) {
+      const minC = Math.min(nr, ng, nb);
+      const midC = nr + ng + nb - maxC - minC;
+      const clipWeight = clamp((maxC - 0.72) / 0.28, 0, 1) * strength;
+      // Soft shoulder roll-off + chrominance preservation from unclipped channels
+      const targetLum = 0.72 + (maxC - 0.72) * (1 - 0.35 * strength);
+      const ratio = targetLum / Math.max(1e-5, maxC);
+      const recR = nr * ratio;
+      const recG = ng * ratio;
+      const recB = nb * ratio;
+      const neutralRoll = (midC + minC) * 0.5;
+      const desatPull = clipWeight * 0.28;
+      nr = recR + (neutralRoll - recR) * desatPull;
+      ng = recG + (neutralRoll - recG) * desatPull;
+      nb = recB + (neutralRoll - recB) * desatPull;
+    }
+  }
+
+  // Black point (-50..+50) shifts pedestal, White point (-50..+50) scales ceiling
+  const blackShift = (rawDev.blackPoint / 50) * 0.08;
+  const whiteScale = 1 / Math.max(0.55, 1 - (rawDev.whitePoint / 50) * 0.25);
+  nr = (nr - blackShift) * whiteScale;
+  ng = (ng - blackShift) * whiteScale;
+  nb = (nb - blackShift) * whiteScale;
+
+  if (rawDev.neutralBaseline) {
+    // Gentle linear headroom relaxation when user explicitly enables neutral linear baseline
+    const flatten = (v: number) => {
+      const c = v < 0 ? 0 : v > 1 ? 1 : v;
+      return c * (0.82 + 0.1 * c);
+    };
+    nr = flatten(nr);
+    ng = flatten(ng);
+    nb = flatten(nb);
+  }
+
+  return [nr * 255, ng * 255, nb * 255];
+}
+
+function sampleCurveFloat255(lut: ArrayLike<number>, val255: number): number {
+  const clamped = val255 < 0 ? 0 : val255 > 255 ? 255 : val255;
+  const idx0 = clamped | 0;
+  const idx1 = idx0 < 255 ? idx0 + 1 : 255;
+  const frac = clamped - idx0;
+  return lut[idx0] + (lut[idx1] - lut[idx0]) * frac;
+}
+
+export function clampUint16(v: number): number {
+  if (v <= 0) return 0;
+  if (v >= 65535) return 65535;
+  return (v + 0.5) | 0;
+}
+
+export function packRgba16To8(src16: Uint16Array): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(src16.length);
+  for (let i = 0; i < src16.length; i++) {
+    out[i] = src16[i] >> 8;
+  }
+  return out;
+}
+
+export function expandRgba8To16(src8: Uint8ClampedArray | Uint8Array): Uint16Array {
+  const out = new Uint16Array(src8.length);
+  for (let i = 0; i < src8.length; i++) {
+    out[i] = src8[i] * 257;
+  }
+  return out;
+}
+
+/**
+ * True 16-bit / Float32 high-precision image processing pipeline.
+ * Processes 0..65535 sensor/raster values in continuous floating-point space
+ * without intermediate 8-bit truncation so gradients and RAW highlight/shadow
+ * recovery retain smooth 16-bit tonal steps.
+ */
+export function applyProfileToPixels16(
+  src16: Uint16Array,
+  dst16: Uint16Array,
+  width: number,
+  height: number,
+  profile: EffectiveImageProfile
+): void {
+  if (isProfileNeutral(profile)) {
+    dst16.set(src16);
+    return;
+  }
+
+  const adj = profile.adjustments;
+  const needsSpatialOrRaster8Only =
+    !isGeometryNeutral(profile.geometry) ||
+    profile.retouchStrokes.length > 0 ||
+    adj.denoiseLuma > 0 ||
+    adj.denoiseColor > 0 ||
+    adj.dehaze !== 0 ||
+    adj.texture !== 0 ||
+    !isFilmLabNeutral(profile.filmLab);
+
+  let workingSrc16 = src16;
+  if (
+    !isGeometryNeutral(profile.geometry) ||
+    profile.retouchStrokes.length > 0 ||
+    adj.denoiseLuma > 0 ||
+    adj.denoiseColor > 0 ||
+    adj.dehaze !== 0
+  ) {
+    // Run geometry/retouch/dehaze on an 8-bit proxy if active, preserving 16-bit when pure tone/color/RAW
+    const proxy8 = packRgba16To8(src16);
+    let working8 = proxy8;
+    if (!isGeometryNeutral(profile.geometry) && width > 2 && height > 2) {
+      const geomBuf = new Uint8ClampedArray(working8.length);
+      applyGeometryAndLensToPixels(working8, geomBuf, width, height, profile.geometry);
+      working8 = geomBuf;
+    }
+    if (profile.retouchStrokes.length > 0 && width > 4 && height > 4) {
+      const retouched = working8 === proxy8 ? new Uint8ClampedArray(working8) : working8;
+      applyRetouchStrokesToPixels(retouched, width, height, profile.retouchStrokes);
+      working8 = retouched;
+    }
+    if (adj.dehaze !== 0 && width > 4 && height > 4) {
+      const dehazed = working8 === proxy8 ? new Uint8ClampedArray(working8) : working8;
+      applyDehazeToPixels(dehazed, width, height, adj.dehaze);
+      working8 = dehazed;
+    }
+    if (working8 !== proxy8) {
+      workingSrc16 = expandRgba8To16(working8);
+    }
+  }
+
+  const exposureMult = Math.pow(2, adj.exposure);
+  const brightOffset = (adj.brightness / 100) * 85;
+  const contrastFactor =
+    adj.contrast >= 0
+      ? 1 + (adj.contrast / 100) * 1.4
+      : 1 / (1 + (-adj.contrast / 100) * 1.4);
+
+  const highlightsAmt = adj.highlights / 100;
+  const shadowsAmt = adj.shadows / 100;
+  const whitesOffset = (adj.whites / 100) * 45;
+  const blacksOffset = (adj.blacks / 100) * 45;
+  const tempShift = (adj.temperature / 100) * 42;
+  const tintShift = (adj.tint / 100) * 32;
+  const satFactor = 1 + adj.saturation / 100;
+  const vibAmt = adj.vibrance / 100;
+
+  const useCurves =
+    !isCurveIdentity(profile.curves.rgb) ||
+    !isCurveIdentity(profile.curves.red) ||
+    !isCurveIdentity(profile.curves.green) ||
+    !isCurveIdentity(profile.curves.blue);
+  const rgbLut = useCurves ? buildCurveLut(profile.curves.rgb) : null;
+  const redLut = useCurves ? buildCurveLut(profile.curves.red) : null;
+  const greenLut = useCurves ? buildCurveLut(profile.curves.green) : null;
+  const blueLut = useCurves ? buildCurveLut(profile.curves.blue) : null;
+
+  const useHsl = hasActiveHsl(profile.hsl);
+  const usePointColor = hasActivePointColors(profile.pointColors);
+  const preparedGrading = prepareColorGrading(profile.colorGrading);
+  const activeMasks = profile.masks.filter((m) => m.visible && m.opacity > 0);
+
+  const grayAmt = profile.grayscale;
+  const sepiaAmt = profile.sepia;
+  const grainAmt = profile.grain;
+  const vignetteAmt = profile.vignette / 100;
+  const halfW = width * 0.5;
+  const halfH = height * 0.5;
+  const maxDistSq = halfW * halfW + halfH * halfH || 1;
+  let seed = 1337;
+
+  const rawDev = profile.rawDevelop;
+  const rawDevActive = !isRawDevelopNeutral(rawDev);
+  const [wbR, wbG, wbB] = getRawWbPresetMultipliers(rawDev.wbPreset);
+
+  // Store continuous 0..255 float RGB values for precision spatial pass
+  const floatRgb = new Float32Array(width * height * 3);
+  const scale16To255 = 255 / 65535;
+  const scale255To16 = 65535 / 255;
+
+  const len = width * height;
+  for (let i = 0; i < len; i++) {
+    const idx = i * 4;
+    const alpha16 = workingSrc16[idx + 3];
+    if (alpha16 === 0) {
+      dst16[idx] = 0;
+      dst16[idx + 1] = 0;
+      dst16[idx + 2] = 0;
+      dst16[idx + 3] = 0;
+      continue;
+    }
+
+    let inR = workingSrc16[idx] * scale16To255;
+    let inG = workingSrc16[idx + 1] * scale16To255;
+    let inB = workingSrc16[idx + 2] * scale16To255;
+
+    if (rawDevActive) {
+      [inR, inG, inB] = applyRawDevelopToRgb255(inR, inG, inB, rawDev, wbR, wbG, wbB);
+    }
+
+    let [r, g, b] = applyBasicToneAndColor(
+      inR,
+      inG,
+      inB,
+      exposureMult,
+      tempShift,
+      tintShift,
+      highlightsAmt,
+      shadowsAmt,
+      whitesOffset,
+      blacksOffset,
+      brightOffset,
+      contrastFactor,
+      adj.contrast !== 0,
+      vibAmt,
+      satFactor,
+      adj.saturation !== 0
+    );
+
+    if (useCurves && rgbLut && redLut && greenLut && blueLut) {
+      r = sampleCurveFloat255(rgbLut, sampleCurveFloat255(redLut, r));
+      g = sampleCurveFloat255(rgbLut, sampleCurveFloat255(greenLut, g));
+      b = sampleCurveFloat255(rgbLut, sampleCurveFloat255(blueLut, b));
+    }
+
+    if (useHsl) {
+      [r, g, b] = applyHslAdjustmentsToPixel(
+        clampByte(r),
+        clampByte(g),
+        clampByte(b),
+        profile.hsl
+      );
+    }
+
+    if (usePointColor) {
+      [r, g, b] = applyPointColorsToPixel(
+        clampByte(r),
+        clampByte(g),
+        clampByte(b),
+        profile.pointColors
+      );
+    }
+
+    if (preparedGrading.active) {
+      [r, g, b] = applyColorGradingToPixel(r, g, b, preparedGrading);
+    }
+
+    if (activeMasks.length > 0) {
+      const py = (i / width) | 0;
+      const px = i - py * width;
+      const nx = px / Math.max(1, width - 1);
+      const ny = py / Math.max(1, height - 1);
+
+      for (let m = 0; m < activeMasks.length; m++) {
+        const mask = activeMasks[m];
+        const mAlpha = evaluateMaskAlphaAt(mask, nx, ny);
+        if (mAlpha <= 0.004) continue;
+        const ma = mask.adjustments;
+        const mContrast =
+          ma.contrast >= 0
+            ? 1 + (ma.contrast / 100) * 1.4
+            : 1 / (1 + (-ma.contrast / 100) * 1.4);
+        const [mr, mg, mb] = applyBasicToneAndColor(
+          r,
+          g,
+          b,
+          Math.pow(2, ma.exposure),
+          (ma.temperature / 100) * 42,
+          (ma.tint / 100) * 32,
+          ma.highlights / 100,
+          ma.shadows / 100,
+          0,
+          0,
+          0,
+          mContrast,
+          ma.contrast !== 0,
+          0,
+          1 + ma.saturation / 100,
+          ma.saturation !== 0
+        );
+        r = r + (mr - r) * mAlpha;
+        g = g + (mg - g) * mAlpha;
+        b = b + (mb - b) * mAlpha;
+      }
+    }
+
+    if (grayAmt > 0) {
+      const gray = 0.299 * r + 0.587 * g + 0.114 * b;
+      r = r + (gray - r) * grayAmt;
+      g = g + (gray - g) * grayAmt;
+      b = b + (gray - b) * grayAmt;
+    }
+
+    if (sepiaAmt > 0) {
+      const sr = 0.393 * r + 0.769 * g + 0.189 * b;
+      const sg = 0.349 * r + 0.686 * g + 0.168 * b;
+      const sb = 0.272 * r + 0.534 * g + 0.131 * b;
+      r = r + (sr - r) * sepiaAmt;
+      g = g + (sg - g) * sepiaAmt;
+      b = b + (sb - b) * sepiaAmt;
+    }
+
+    if (vignetteAmt > 0) {
+      const py = (i / width) | 0;
+      const px = i - py * width;
+      const dx = px - halfW;
+      const dy = py - halfH;
+      const normDist = (dx * dx + dy * dy) / maxDistSq;
+      const falloff = Math.max(0, 1 - vignetteAmt * 0.78 * Math.pow(normDist, 1.35));
+      r *= falloff;
+      g *= falloff;
+      b *= falloff;
+    }
+
+    if (grainAmt > 0) {
+      seed = (seed * 1664525 + 1013904223) | 0;
+      const noise = (((seed >>> 16) & 0xff) / 255 - 0.5) * (grainAmt * 0.65);
+      r += noise;
+      g += noise;
+      b += noise;
+    }
+
+    const fIdx = i * 3;
+    floatRgb[fIdx] = r;
+    floatRgb[fIdx + 1] = g;
+    floatRgb[fIdx + 2] = b;
+
+    dst16[idx] = clampUint16(r * scale255To16);
+    dst16[idx + 1] = clampUint16(g * scale255To16);
+    dst16[idx + 2] = clampUint16(b * scale255To16);
+    dst16[idx + 3] = alpha16;
+  }
+
+  // Float-precision Clarity / Sharpen / Soften pass on 16-bit output
+  const sharpenBoost = adj.sharpen * 0.011 * clamp(adj.sharpenRadius, 0.5, 3);
+  const clarityBoost = adj.clarity * 0.0055 - profile.soften * 0.0065;
+  const thresh = (adj.sharpenThreshold / 100) * 28;
+  const totalSpatial = sharpenBoost + clarityBoost;
+
+  if (
+    (Math.abs(totalSpatial) > 0.02 || activeMasks.some((m) => m.adjustments.clarity !== 0)) &&
+    width > 2 &&
+    height > 2
+  ) {
+    const row3 = width * 3;
+    for (let y = 1; y < height - 1; y++) {
+      for (let x = 1; x < width - 1; x++) {
+        const pIdx = y * width + x;
+        const dIdx = pIdx * 4;
+        if (dst16[dIdx + 3] === 0) continue;
+
+        let localClarity = 0;
+        if (activeMasks.length > 0) {
+          const nx = x / Math.max(1, width - 1);
+          const ny = y / Math.max(1, height - 1);
+          for (let m = 0; m < activeMasks.length; m++) {
+            const mask = activeMasks[m];
+            if (mask.adjustments.clarity !== 0) {
+              localClarity +=
+                mask.adjustments.clarity * 0.0055 * evaluateMaskAlphaAt(mask, nx, ny);
+            }
+          }
+        }
+        const strength = totalSpatial + localClarity;
+        if (Math.abs(strength) <= 0.02) continue;
+
+        const fIdx = pIdx * 3;
+        for (let c = 0; c < 3; c++) {
+          const center = floatRgb[fIdx + c];
+          const blur =
+            (floatRgb[fIdx - 3 + c] +
+              floatRgb[fIdx + 3 + c] +
+              floatRgb[fIdx - row3 + c] +
+              floatRgb[fIdx + row3 + c]) *
+            0.25;
+          const diff = center - blur;
+          let out255 = center;
+          if (strength > 0) {
+            if (
+              adj.sharpen > 0 &&
+              Math.abs(diff) < thresh &&
+              localClarity === 0 &&
+              adj.clarity === 0
+            ) {
+              continue;
+            }
+            out255 = center + diff * strength * 1.4;
+          } else {
+            const mix = clamp(-strength, 0, 0.85);
+            out255 = center + (blur - center) * mix;
+          }
+          dst16[dIdx + c] = clampUint16(out255 * scale255To16);
+        }
+      }
+    }
+  }
+
+  if (needsSpatialOrRaster8Only && (adj.texture !== 0 || !isFilmLabNeutral(profile.filmLab))) {
+    const tmp8 = packRgba16To8(dst16);
+    if (adj.texture !== 0 && width > 4 && height > 4) {
+      applyTextureToPixels(tmp8, width, height, adj.texture);
+    }
+    if (!isFilmLabNeutral(profile.filmLab)) {
+      applyFilmLabToPixels(tmp8, width, height, profile.filmLab);
+    }
+    // Re-expand adjusted 8-bit texture/filmLab delta cleanly
+    for (let i = 0; i < dst16.length; i += 4) {
+      dst16[i] = tmp8[i] * 257;
+      dst16[i + 1] = tmp8[i + 1] * 257;
+      dst16[i + 2] = tmp8[i + 2] * 257;
+    }
   }
 }
 
@@ -1367,7 +2088,7 @@ export function parseProjectFromLcp(raw: string): ProjectState {
   return parseProjectBundleFromLcp(raw).state;
 }
 
-const MAX_LCP_JSON_CHARS = 64 * 1024 * 1024;
+const MAX_LCP_JSON_CHARS = 256 * 1024 * 1024;
 const MAX_PROJECT_DIM = 16384;
 const MAX_PROJECT_LAYERS = 100;
 const MAX_WORKSPACE_DOCS = 50;
@@ -1384,6 +2105,7 @@ export function isSafeProjectAssetSrc(src: unknown): boolean {
   if (SAFE_RASTER_DATA_URI_RE.test(trimmed)) return true;
   if (/^blob:(https?:\/\/|file:\/\/|null)/i.test(trimmed)) return true;
   if (/^litecanvas-bitmap:\/\/[a-zA-Z0-9_-]+$/.test(trimmed)) return true;
+  if (/^lcp-asset:\/\/assets\/[a-zA-Z0-9_.-]+$/.test(trimmed)) return true;
   if (trimmed.includes('..')) return false;
   return SAFE_LOCAL_ASSET_PATH_RE.test(trimmed);
 }

@@ -1,15 +1,17 @@
 import { DEFAULT_ADJUSTMENTS } from './adjustments';
 import { BUILTIN_FILM_PRESETS, isFilmLabNeutral } from './filmEngine';
 import { isFourPointIdentity } from './geometryAndRetouch';
+import { cloneLayers, cloneStackDocument } from './projectOps';
 import type {
   Adjustments,
   AssetRecord,
+  EditSnapshot,
   EditState,
   HistoryActionType,
   HistoryEntry,
   ImageLayer,
-  Layer,
   ProjectState,
+  SerializedEditSnapshot,
   SerializedHistoryEntry,
   SerializedHistoryState,
 } from '../types/editor';
@@ -33,10 +35,10 @@ export function cloneEditState(state: ProjectState | EditState): EditState {
     'selectedLayerId' in state ? state.selectedLayerId : undefined;
   return {
     project: { ...state.project },
-    layers: JSON.parse(JSON.stringify(state.layers)) as Layer[],
+    layers: cloneLayers(state.layers),
     assets: state.assets,
     ...(state.stackDocument
-      ? { stackDocument: JSON.parse(JSON.stringify(state.stackDocument)) }
+      ? { stackDocument: cloneStackDocument(state.stackDocument) }
       : {}),
     ...(selectedLayerId !== undefined ? { selectedLayerId } : {}),
   };
@@ -588,23 +590,19 @@ export class HistoryManager {
       label: e.label,
       timestamp: e.timestamp,
       beforeProject: { ...e.beforeState.project },
-      beforeLayers: JSON.parse(JSON.stringify(e.beforeState.layers)) as Layer[],
+      beforeLayers: cloneLayers(e.beforeState.layers),
       beforeSelectedLayerId: e.beforeState.selectedLayerId ?? null,
       ...(e.beforeState.stackDocument
         ? {
-            beforeStackDocument: JSON.parse(
-              JSON.stringify(e.beforeState.stackDocument)
-            ),
+            beforeStackDocument: cloneStackDocument(e.beforeState.stackDocument),
           }
         : {}),
       afterProject: { ...e.afterState.project },
-      afterLayers: JSON.parse(JSON.stringify(e.afterState.layers)) as Layer[],
+      afterLayers: cloneLayers(e.afterState.layers),
       afterSelectedLayerId: e.afterState.selectedLayerId ?? null,
       ...(e.afterState.stackDocument
         ? {
-            afterStackDocument: JSON.parse(
-              JSON.stringify(e.afterState.stackDocument)
-            ),
+            afterStackDocument: cloneStackDocument(e.afterState.stackDocument),
           }
         : {}),
       deltaSummary: e.deltaSummary,
@@ -628,27 +626,23 @@ export class HistoryManager {
     const restoredEntries: HistoryEntry[] = serialized.entries.map((se, i) => {
       const beforeState: EditState = {
         project: { ...se.beforeProject },
-        layers: JSON.parse(JSON.stringify(se.beforeLayers)) as Layer[],
+        layers: cloneLayers(se.beforeLayers),
         assets,
         selectedLayerId: se.beforeSelectedLayerId ?? null,
         ...(se.beforeStackDocument
           ? {
-              stackDocument: JSON.parse(
-                JSON.stringify(se.beforeStackDocument)
-              ),
+              stackDocument: cloneStackDocument(se.beforeStackDocument),
             }
           : {}),
       };
       const afterState: EditState = {
         project: { ...se.afterProject },
-        layers: JSON.parse(JSON.stringify(se.afterLayers)) as Layer[],
+        layers: cloneLayers(se.afterLayers),
         assets,
         selectedLayerId: se.afterSelectedLayerId ?? null,
         ...(se.afterStackDocument
           ? {
-              stackDocument: JSON.parse(
-                JSON.stringify(se.afterStackDocument)
-              ),
+              stackDocument: cloneStackDocument(se.afterStackDocument),
             }
           : {}),
       };
@@ -685,3 +679,50 @@ export function clampMaxHistory(val: number): number {
   if (!Number.isFinite(val)) return DEFAULT_MAX_HISTORY;
   return Math.max(MIN_MAX_HISTORY, Math.min(MAX_MAX_HISTORY, Math.round(val)));
 }
+
+export function isDocDirtyAtState(
+  savedHistoryId: number | null,
+  currentHistoryId: number | null,
+  snapshotRevision: number,
+  savedSnapshotRevision: number
+): boolean {
+  return currentHistoryId !== savedHistoryId || snapshotRevision !== savedSnapshotRevision;
+}
+
+export function hydrateSnapshots(
+  serialized: SerializedEditSnapshot[] | undefined,
+  assets: ProjectState['assets']
+): EditSnapshot[] {
+  if (!serialized || serialized.length === 0) return [];
+  return serialized.map((s) => ({
+    id: s.id,
+    name: s.name,
+    createdAt: s.createdAt,
+    summary: s.summary,
+    state: {
+      project: s.project,
+      layers: cloneLayers(s.layers),
+      assets,
+      selectedLayerId: s.selectedLayerId,
+      ...(s.stackDocument
+        ? { stackDocument: cloneStackDocument(s.stackDocument) }
+        : {}),
+    },
+  }));
+}
+
+export function serializeSnapshots(snapshots: EditSnapshot[]): SerializedEditSnapshot[] {
+  return snapshots.map((s) => ({
+    id: s.id,
+    name: s.name,
+    createdAt: s.createdAt,
+    summary: s.summary,
+    project: { ...s.state.project },
+    layers: cloneLayers(s.state.layers),
+    selectedLayerId: s.state.selectedLayerId,
+    ...(s.state.stackDocument
+      ? { stackDocument: cloneStackDocument(s.state.stackDocument) }
+      : {}),
+  }));
+}
+

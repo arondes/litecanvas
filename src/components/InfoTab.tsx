@@ -213,7 +213,7 @@ export const InfoTab: React.FC<InfoTabProps> = ({
           ? `${rawParams.bitsPerSample}-bit`
           : `${exif?.bitDepth ?? 8}-bit`,
     },
-    { label: '色彩配置', value: exif?.colorProfile || 'sRGB IEC61966-2.1' },
+    { label: '色彩配置', value: exif?.colorProfile || exif?.rawParams?.colorSpace || 'sRGB IEC61966-2.1' },
     { label: '渲染引擎', value: engineSummary },
   ];
 

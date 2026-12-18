@@ -3,8 +3,10 @@ import {
   clamp,
   clampByte,
   evaluateMaskAlphaAt,
+  getRawWbPresetMultipliers,
   hasActiveHsl,
   isCurveIdentity,
+  isRawDevelopNeutral,
   smoothstep,
   type EffectiveImageProfile,
 } from './adjustments';
@@ -580,6 +582,11 @@ uniform float u_colorMix;
 uniform float u_dehazeStrength; // -1..1 (0 = off)
 uniform vec3 u_dehazeAir;
 
+// Stage 1C: RAW Development
+uniform float u_rawActive;
+uniform vec3 u_rawWbMult;
+uniform vec4 u_rawParams; // x=highlightRecovery(0..1), y=blackPoint, z=whitePoint, w=neutralBaseline
+
 // Basic Tone & Color
 uniform float u_exposureMult;
 uniform float u_tempShift;
@@ -757,6 +764,34 @@ void main() {
       float mixAmt = clamp(hazeAmt * (0.45 + 0.55 * dVal), 0.0, 0.82);
       c = clamp(mix(c, vec3(238.0, 242.0, 247.0), mixAmt), 0.0, 255.0);
     }
+  }
+
+  // Stage 1C: RAW Develop
+  if (u_rawActive > 0.5) {
+    vec3 n = (c / 255.0) * u_rawWbMult;
+    if (u_rawParams.x > 0.0) {
+      float strength = clamp(u_rawParams.x, 0.0, 1.0);
+      float maxC = max(n.r, max(n.g, n.b));
+      if (maxC > 0.72) {
+        float minC = min(n.r, min(n.g, n.b));
+        float midC = n.r + n.g + n.b - maxC - minC;
+        float clipWeight = clamp((maxC - 0.72) / 0.28, 0.0, 1.0) * strength;
+        float targetLum = 0.72 + (maxC - 0.72) * (1.0 - 0.35 * strength);
+        float ratio = targetLum / max(1e-5, maxC);
+        vec3 rec = n * ratio;
+        float neutralRoll = (midC + minC) * 0.5;
+        float desatPull = clipWeight * 0.28;
+        n = rec + (vec3(neutralRoll) - rec) * desatPull;
+      }
+    }
+    float blackShift = (u_rawParams.y / 50.0) * 0.08;
+    float whiteScale = 1.0 / max(0.55, 1.0 - (u_rawParams.z / 50.0) * 0.25);
+    n = (n - blackShift) * whiteScale;
+    if (u_rawParams.w > 0.5) {
+      vec3 c01 = clamp(n, 0.0, 1.0);
+      n = c01 * (0.82 + 0.10 * c01);
+    }
+    c = n * 255.0;
   }
 
   // Stage 1.5: Basic Tone & Color
@@ -1586,6 +1621,9 @@ const GRADE_UNIFORM_NAMES = [
   'u_colorMix',
   'u_dehazeStrength',
   'u_dehazeAir',
+  'u_rawActive',
+  'u_rawWbMult',
+  'u_rawParams',
   'u_exposureMult',
   'u_tempShift',
   'u_tintShift',
@@ -2526,6 +2564,19 @@ class WebGL2ColorEngine {
 
       gl.uniform1f(gu.u_dehazeStrength, dehazeStrength);
       gl.uniform3f(gu.u_dehazeAir, dehazeAir[0], dehazeAir[1], dehazeAir[2]);
+
+      const rawDev = profile.rawDevelop;
+      const rawActive = !isRawDevelopNeutral(rawDev);
+      const [rWbR, rWbG, rWbB] = getRawWbPresetMultipliers(rawDev.wbPreset);
+      gl.uniform1f(gu.u_rawActive, rawActive ? 1 : 0);
+      gl.uniform3f(gu.u_rawWbMult, rWbR, rWbG, rWbB);
+      gl.uniform4f(
+        gu.u_rawParams,
+        rawDev.highlightRecovery / 100,
+        rawDev.blackPoint,
+        rawDev.whitePoint,
+        rawDev.neutralBaseline ? 1 : 0
+      );
 
       const contrastFactor =
         adj.contrast >= 0

@@ -7,6 +7,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const addonOut = path.join(__dirname, 'litecanvas_libraw.node');
 const buildReleaseOut = path.join(__dirname, 'build', 'Release', 'litecanvas_libraw.node');
 
+function toGypPosixPath(rawPath) {
+  return String(rawPath || '').replace(/\\/g, '/').replace(/\/+$/, '');
+}
+
 function hasLibRawSdk() {
   if (process.env.LIBRAW_ROOT && fs.existsSync(process.env.LIBRAW_ROOT)) {
     return true;
@@ -15,7 +19,7 @@ function hasLibRawSdk() {
     '/usr/include/libraw/libraw.h',
     '/usr/local/include/libraw/libraw.h',
     '/opt/homebrew/include/libraw/libraw.h',
-    'C:\\LibRaw\\include\\libraw\\libraw.h',
+    'C:/LibRaw/include/libraw/libraw.h',
   ];
   if (commonHeaders.some((p) => fs.existsSync(p))) {
     return true;
@@ -37,8 +41,15 @@ if (!hasLibRawSdk()) {
 }
 
 try {
-  execFileSync('node-gyp', ['rebuild', `--directory=${__dirname}`], {
+  const buildEnv = { ...process.env };
+  if (buildEnv.LIBRAW_ROOT) {
+    buildEnv.LIBRAW_ROOT = toGypPosixPath(buildEnv.LIBRAW_ROOT);
+  }
+  const gypCmd = process.platform === 'win32' ? 'node-gyp.cmd' : 'node-gyp';
+  execFileSync(gypCmd, ['rebuild', `--directory=${toGypPosixPath(__dirname)}`], {
     stdio: 'inherit',
+    shell: process.platform === 'win32',
+    env: buildEnv,
   });
   if (fs.existsSync(buildReleaseOut)) {
     fs.copyFileSync(buildReleaseOut, addonOut);

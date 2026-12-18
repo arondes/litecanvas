@@ -15,33 +15,37 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
-  alignImageSequence,
   analyzeImageSequence,
   computeCommonCropRegion,
+  computeSourceRowRangeForRefRoi,
+  scaleCropRect,
+  scaleInverseMatrixBetweenSizes,
   type StackPixelFrame,
-  warpFrameToReference,
 } from '../engine/stackRegistration';
 import {
+  assertStackMemoryBudget,
+  assertStackOutputMemoryBudget,
   cropRgbaRegion,
   DEFAULT_BLEND_PARAMS,
   DEFAULT_DENOISE_PARAMS,
   DEFAULT_FOCUS_PARAMS,
   DEFAULT_HDR_PARAMS,
-  fuseDenoiseStack,
-  fuseFocusStack,
-  fuseHdrExposure,
-  fusePixelBlend,
+  fuseStackTiled,
   renderAlignmentOverlayPreview,
   type AlignedFrameBuffer,
   type StackFusionOutput,
+  type StackTileParams,
 } from '../engine/stackFusion';
 import { loadLocalImageFile } from '../utils/exif';
 import { getRegisteredRawThumbnail, isRawBitmapUri } from '../utils/rawBitmapCache';
 import {
   BUILTIN_STACK_SETS,
-  decodeAssetToPixelFrame,
+  decodeAssetWithFullDims,
+  openStackImageSourceHandle,
   rgbaToDataUrl,
+  rgbaToStackResultSrc,
 } from '../utils/stackSamples';
+import { stackWorkerClient } from '../utils/stackWorkerClient';
 import type {
   AssetRecord,
   CropRect,
@@ -106,6 +110,9 @@ interface LoadedSequenceItem {
   assetId: string;
   name: string;
   src: string;
+  thumbSrc: string;
+  fullWidth: number;
+  fullHeight: number;
   exif?: ExifMetadata;
   pixelFrame: StackPixelFrame;
 }
@@ -127,6 +134,8 @@ export const StackStudioModal: React.FC<StackStudioModalProps> = ({
   const [items, setItems] = useState<LoadedSequenceItem[]>([]);
   const [isLoadingFrames, setIsLoadingFrames] = useState<boolean>(true);
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
+  const [isConfirmingFullRes, setIsConfirmingFullRes] = useState<boolean>(false);
+  const [confirmProgressPct, setConfirmProgressPct] = useState<number>(0);
   const [processError, setProcessError] = useState<string | null>(null);
 
   // Configuration state
@@ -219,8 +228,34 @@ export const StackStudioModal: React.FC<StackStudioModalProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const previewBoxRef = useRef<HTMLDivElement>(null);
   const draggingSplitRef = useRef<boolean>(false);
+  const alignAbortRef = useRef<AbortController | null>(null);
+  const alignGenRef = useRef<number>(0);
+  const fusionAbortRef = useRef<AbortController | null>(null);
+  const fusionGenRef = useRef<number>(0);
+  const confirmAbortRef = useRef<AbortController | null>(null);
 
-  // Hydrate initial frames into pixel buffers
+  useEffect(() => {
+    return () => {
+      alignAbortRef.current?.abort();
+      fusionAbortRef.current?.abort();
+      confirmAbortRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        confirmAbortRef.current?.abort();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [onClose]);
+
+  // Hydrate initial frames into proxy pixel buffers (while preserving original full dims/src)
   useEffect(() => {
     let cancelled = false;
     const hydrate = async () => {
@@ -240,18 +275,54 @@ export const StackStudioModal: React.FC<StackStudioModalProps> = ({
                 pixelFrame: pf,
               }));
 
+        // Upfront memory check before proxy decode & output allocation (LC-12)
+        const activeMode = initialStackDoc?.mode ?? initialMode ?? 'focus';
+        const refEst = sourceList[0];
+        if (refEst) {
+          assertStackMemoryBudget(720, 720, sourceList.length, activeMode);
+          assertStackOutputMemoryBudget(refEst.width || 640, refEst.height || 480);
+        }
+
         const loaded: LoadedSequenceItem[] = [];
         for (const f of sourceList) {
-          const pf =
-            f.pixelFrame ??
-            (await decodeAssetToPixelFrame(f.assetId, f.name, f.src, f.exif, 720));
-          loaded.push({
-            assetId: f.assetId,
-            name: f.name,
-            src: f.src || rgbaToDataUrl(pf.rgba, pf.width, pf.height),
-            exif: f.exif,
-            pixelFrame: pf,
-          });
+          if (f.pixelFrame) {
+            const thumbSrc =
+              f.src && isRawBitmapUri(f.src)
+                ? getRegisteredRawThumbnail(f.src) || rgbaToDataUrl(f.pixelFrame.rgba, f.pixelFrame.width, f.pixelFrame.height)
+                : f.src || rgbaToDataUrl(f.pixelFrame.rgba, f.pixelFrame.width, f.pixelFrame.height);
+            loaded.push({
+              assetId: f.assetId,
+              name: f.name,
+              src: f.src || thumbSrc,
+              thumbSrc,
+              fullWidth: f.width || f.pixelFrame.width,
+              fullHeight: f.height || f.pixelFrame.height,
+              exif: f.exif,
+              pixelFrame: f.pixelFrame,
+            });
+          } else {
+            const decoded = await decodeAssetWithFullDims(
+              f.assetId,
+              f.name,
+              f.src,
+              f.exif,
+              720
+            );
+            const rawThumb =
+              f.src && isRawBitmapUri(f.src)
+                ? getRegisteredRawThumbnail(f.src) || rgbaToDataUrl(decoded.frame.rgba, decoded.frame.width, decoded.frame.height)
+                : f.src;
+            loaded.push({
+              assetId: f.assetId,
+              name: f.name,
+              src: f.src || rawThumb,
+              thumbSrc: rawThumb,
+              fullWidth: f.width > 0 ? f.width : decoded.fullWidth,
+              fullHeight: f.height > 0 ? f.height : decoded.fullHeight,
+              exif: f.exif,
+              pixelFrame: decoded.frame,
+            });
+          }
         }
         if (cancelled) return;
 
@@ -290,9 +361,9 @@ export const StackStudioModal: React.FC<StackStudioModalProps> = ({
     };
   }, [initialFrames, initialStackDoc, initialMode]);
 
-  // Run registration when items / reference / alignment options change
+  // Run registration in Web Worker when items / reference / alignment options change (LC-11, LC-12)
   const runAlignment = useCallback(
-    (
+    async (
       seqItems: LoadedSequenceItem[],
       refId: string,
       opts: {
@@ -304,6 +375,11 @@ export const StackStudioModal: React.FC<StackStudioModalProps> = ({
       customExcluded: Record<string, boolean>
     ) => {
       if (seqItems.length === 0) return;
+      alignAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      alignAbortRef.current = ctrl;
+      const gen = ++alignGenRef.current;
+
       setIsProcessing(true);
       setProcessError(null);
 
@@ -312,11 +388,21 @@ export const StackStudioModal: React.FC<StackStudioModalProps> = ({
           0,
           seqItems.findIndex((item) => item.assetId === refId)
         );
+        const refFrame = seqItems[refIdx].pixelFrame;
+        assertStackMemoryBudget(refFrame.width, refFrame.height, seqItems.length, mode);
+
         const pixelFrames = seqItems.map((i) => i.pixelFrame);
         const { analysis } = analyzeImageSequence(pixelFrames, mode);
+        if (gen !== alignGenRef.current || ctrl.signal.aborted) return;
         setSequenceAnalysis(analysis);
 
-        const aligned = alignImageSequence(pixelFrames, refIdx, opts);
+        const aligned = await stackWorkerClient.alignSequence(
+          pixelFrames,
+          refIdx,
+          opts,
+          ctrl.signal
+        );
+        if (gen !== alignGenRef.current || ctrl.signal.aborted) return;
 
         // Apply user exclusion overrides cleanly without discarding failure reasons
         const mergedMetas = aligned.metas.map((m, idx) => {
@@ -327,7 +413,6 @@ export const StackStudioModal: React.FC<StackStudioModalProps> = ({
           return m;
         });
 
-        const refFrame = seqItems[refIdx].pixelFrame;
         const activeMasks = aligned.warpedFrames
           .filter((_, idx) => mergedMetas[idx]?.included)
           .map((w) => w.validMask);
@@ -346,11 +431,14 @@ export const StackStudioModal: React.FC<StackStudioModalProps> = ({
         const firstNonRef = mergedMetas.findIndex((_, idx) => idx !== refIdx);
         setAlignInspectIdx(firstNonRef >= 0 ? firstNonRef : 0);
       } catch (err) {
+        if (ctrl.signal.aborted || gen !== alignGenRef.current) return;
         setProcessError(
           err instanceof Error ? err.message : '自动对齐计算出现异常'
         );
       } finally {
-        setIsProcessing(false);
+        if (gen === alignGenRef.current) {
+          setIsProcessing(false);
+        }
       }
     },
     [mode]
@@ -400,8 +488,8 @@ export const StackStudioModal: React.FC<StackStudioModalProps> = ({
     return autoCropRect;
   }, [items, refIdx, cropMode, manualCropRect, autoCropRect]);
 
-  // Run fusion pipeline whenever warpedBuffers, inclusion, crop, mode, or params change
-  const runFusion = useCallback(() => {
+  // Run proxy fusion pipeline in Web Worker whenever warpedBuffers, inclusion, crop, mode, or params change (LC-11)
+  const runFusion = useCallback(async () => {
     if (
       items.length === 0 ||
       warpedBuffers.length !== items.length ||
@@ -409,7 +497,6 @@ export const StackStudioModal: React.FC<StackStudioModalProps> = ({
     ) {
       return;
     }
-    const t0 = performance.now();
     const refF = items[refIdx]?.pixelFrame;
     if (!refF) return;
     const expectedLen = refF.width * refF.height * 4;
@@ -417,6 +504,12 @@ export const StackStudioModal: React.FC<StackStudioModalProps> = ({
       return;
     }
 
+    fusionAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    fusionAbortRef.current = ctrl;
+    const gen = ++fusionGenRef.current;
+
+    const t0 = performance.now();
     const activeFrames: AlignedFrameBuffer[] = [];
     let mappedRefIdx = 0;
 
@@ -447,39 +540,26 @@ export const StackStudioModal: React.FC<StackStudioModalProps> = ({
 
     let rawOutput: StackFusionOutput;
     try {
-      if (mode === 'focus') {
-        rawOutput = fuseFocusStack(
-          activeFrames,
-          refF.width,
-          refF.height,
-          focusParams
-        );
-      } else if (mode === 'hdr') {
-        rawOutput = fuseHdrExposure(
-          activeFrames,
-          refF.width,
-          refF.height,
-          mappedRefIdx,
-          hdrParams
-        );
-      } else if (mode === 'denoise') {
-        rawOutput = fuseDenoiseStack(
-          activeFrames,
-          refF.width,
-          refF.height,
-          mappedRefIdx,
-          denoiseParams
-        );
-      } else {
-        rawOutput = fusePixelBlend(
-          activeFrames,
-          refF.width,
-          refF.height,
-          blendParams
-        );
-      }
+      assertStackMemoryBudget(refF.width, refF.height, activeFrames.length, mode);
+      const tileParams: StackTileParams = {
+        mode,
+        focusParams,
+        hdrParams,
+        denoiseParams,
+        blendParams,
+      };
+      rawOutput = await stackWorkerClient.fuseTile(
+        activeFrames,
+        refF.width,
+        refF.height,
+        mappedRefIdx,
+        tileParams,
+        ctrl.signal
+      );
+      if (gen !== fusionGenRef.current || ctrl.signal.aborted) return;
       setProcessError(null);
     } catch (err) {
+      if (ctrl.signal.aborted || gen !== fusionGenRef.current) return;
       setProcessError(err instanceof Error ? err.message : '堆栈合成计算超出资源限制');
       return;
     }
@@ -632,13 +712,19 @@ export const StackStudioModal: React.FC<StackStudioModalProps> = ({
     setSharpnessMapUrl('');
     setGhostMapUrl('');
     const frames = found.buildFrames();
-    const loaded: LoadedSequenceItem[] = frames.map((pf) => ({
-      assetId: pf.assetId,
-      name: pf.name,
-      src: rgbaToDataUrl(pf.rgba, pf.width, pf.height),
-      exif: pf.exif,
-      pixelFrame: pf,
-    }));
+    const loaded: LoadedSequenceItem[] = frames.map((pf) => {
+      const url = rgbaToDataUrl(pf.rgba, pf.width, pf.height);
+      return {
+        assetId: pf.assetId,
+        name: pf.name,
+        src: url,
+        thumbSrc: url,
+        fullWidth: pf.width,
+        fullHeight: pf.height,
+        exif: pf.exif,
+        pixelFrame: pf,
+      };
+    });
     const { analysis } = analyzeImageSequence(frames, found.recommendedMode);
     setExcludedIds({});
     setItems(loaded);
@@ -660,25 +746,30 @@ export const StackStudioModal: React.FC<StackStudioModalProps> = ({
     setIsLoadingFrames(true);
     setProcessError(null);
     try {
+      assertStackMemoryBudget(720, 720, items.length + files.length, mode);
       const added: LoadedSequenceItem[] = [];
       for (const file of files) {
         const loaded = await loadLocalImageFile(file);
         const id = `stk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-        const pf = await decodeAssetToPixelFrame(
+        const decoded = await decodeAssetWithFullDims(
           id,
           loaded.name,
           loaded.dataUrl,
           loaded.exif,
           720
         );
+        const thumbSrc = isRawBitmapUri(loaded.dataUrl)
+          ? getRegisteredRawThumbnail(loaded.dataUrl) || rgbaToDataUrl(decoded.frame.rgba, decoded.frame.width, decoded.frame.height)
+          : loaded.dataUrl;
         added.push({
           assetId: id,
           name: loaded.name,
-          src: isRawBitmapUri(loaded.dataUrl)
-            ? getRegisteredRawThumbnail(loaded.dataUrl) || loaded.dataUrl
-            : loaded.dataUrl,
+          src: loaded.dataUrl,
+          thumbSrc,
+          fullWidth: decoded.fullWidth,
+          fullHeight: decoded.fullHeight,
           exif: loaded.exif,
-          pixelFrame: pf,
+          pixelFrame: decoded.frame,
         });
       }
       const nextItems = [...items, ...added];
@@ -718,77 +809,254 @@ export const StackStudioModal: React.FC<StackStudioModalProps> = ({
     }
   };
 
-  // Confirm & import non-destructive StackDocument into LiteCanvas
-  const handleConfirm = () => {
-    if (!fusionOutput || !resultDataUrl || items.length === 0) return;
+  // Confirm & bake full-resolution StackDocument into LiteCanvas (LC-10)
+  const handleConfirm = async () => {
+    if (!fusionOutput || !resultDataUrl || items.length === 0 || isConfirmingFullRes) return;
     const refItem = items[refIdx] ?? items[0];
     const modeTitle =
       MODE_LABELS.find((m) => m.id === mode)?.label ?? '图像堆栈';
     const cleanRefName = refItem.name.replace(/\.[^.]+$/, '');
 
-    // Build source assets preserving untouched original images
-    const sourceAssets: AssetRecord[] = items.map((it) => ({
-      id: it.assetId,
-      name: it.name,
-      src: it.src,
-      naturalWidth: it.pixelFrame.width,
-      naturalHeight: it.pixelFrame.height,
-      exif: it.exif,
-    }));
+    confirmAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    confirmAbortRef.current = ctrl;
 
-    // Ensure non-reference included frames use exact final crop & inverse matrix
-    const serializedMetas: StackSourceFrameMeta[] = frameMetas.map((m) => ({
-      ...m,
-      inverseMatrix: [...m.inverseMatrix] as StackSourceFrameMeta['inverseMatrix'],
-    }));
+    setIsConfirmingFullRes(true);
+    setConfirmProgressPct(2);
+    setProcessError(null);
 
-    onConfirm({
-      mode,
-      title: `${modeTitle} · ${cleanRefName}`,
-      sourceAssets,
-      resultAsset: {
-        name: `${cleanRefName}_${mode}_stack.png`,
-        src: resultDataUrl,
-        width: fusionOutput.width,
-        height: fusionOutput.height,
-        exif: {
-          fileName: `${cleanRefName}_${mode}_stack.png`,
-          fileFormat: 'PNG (Stack)',
-          width: fusionOutput.width,
-          height: fusionOutput.height,
-          bitDepth: 8,
-          cameraModel: refItem.exif?.cameraModel,
-          lensModel: refItem.exif?.lensModel,
-          focalLength: refItem.exif?.focalLength,
-        },
-      },
-      stackMetadata: {
-        version: '1.0',
+    try {
+      const refProxyW = refItem.pixelFrame.width;
+      const refProxyH = refItem.pixelFrame.height;
+
+      const activeEntries = items
+        .map((it, idx) => ({
+          item: it,
+          meta: frameMetas[idx],
+          origIdx: idx,
+        }))
+        .filter((e) => (e.meta ? e.meta.included : true));
+      if (activeEntries.length === 0) {
+        activeEntries.push({
+          item: refItem,
+          meta: frameMetas[refIdx],
+          origIdx: refIdx,
+        });
+      }
+
+      const mappedRefIdx = Math.max(
+        0,
+        activeEntries.findIndex((e) => e.item.assetId === refItem.assetId)
+      );
+
+      const needsFullResPass =
+        refItem.fullWidth > refProxyW ||
+        refItem.fullHeight > refProxyH ||
+        activeEntries.some((e) => e.item.fullWidth > e.item.pixelFrame.width);
+
+      let finalRgba: Uint8ClampedArray;
+      let finalW: number;
+      let finalH: number;
+      let fullCropRect: CropRect;
+      let scaledMetas: StackSourceFrameMeta[];
+      let finalExif: ExifMetadata;
+
+      if (!needsFullResPass) {
+        finalRgba = fusionOutput.rgba;
+        finalW = fusionOutput.width;
+        finalH = fusionOutput.height;
+        fullCropRect = { ...activeCropRect };
+        scaledMetas = frameMetas.map((m) => ({
+          ...m,
+          inverseMatrix: [...m.inverseMatrix] as StackSourceFrameMeta['inverseMatrix'],
+        }));
+      } else {
+        // Open lightweight full-res image/bitmap handles and compute scaled transforms
+        const handles = await Promise.all(
+          items.map((it) => openStackImageSourceHandle(it.name, it.src, it.pixelFrame))
+        );
+        if (ctrl.signal.aborted) return;
+
+        const refHandle = handles[refIdx] ?? handles[0];
+        const fullRefW = refHandle.width;
+        const fullRefH = refHandle.height;
+
+        fullCropRect = scaleCropRect(
+          activeCropRect,
+          refProxyW,
+          refProxyH,
+          fullRefW,
+          fullRefH
+        );
+
+        assertStackOutputMemoryBudget(fullCropRect.width, fullCropRect.height);
+
+        scaledMetas = frameMetas.map((m, idx) => {
+          const item = items[idx];
+          const h = handles[idx];
+          if (!item || !h) return m;
+          const fullInv =
+            idx === refIdx
+              ? ([1, 0, 0, 0, 1, 0, 0, 0, 1] as StackSourceFrameMeta['inverseMatrix'])
+              : scaleInverseMatrixBetweenSizes(
+                  m.inverseMatrix,
+                  refProxyW,
+                  refProxyH,
+                  fullRefW,
+                  fullRefH,
+                  item.pixelFrame.width,
+                  item.pixelFrame.height,
+                  h.width,
+                  h.height
+                );
+          return {
+            ...m,
+            width: h.width,
+            height: h.height,
+            inverseMatrix: fullInv,
+          };
+        });
+
+        const tileParams: StackTileParams = {
+          mode,
+          focusParams,
+          hdrParams,
+          denoiseParams,
+          blendParams,
+        };
+
+        const tiledOut = await fuseStackTiled({
+          fullWidth: fullRefW,
+          fullHeight: fullRefH,
+          cropRect: fullCropRect,
+          frameCount: activeEntries.length,
+          referenceIndex: mappedRefIdx,
+          params: tileParams,
+          processTile: async (extX, extY, extW, extH) => {
+            if (ctrl.signal.aborted) {
+              throw new Error('已取消全分辨率堆栈合成');
+            }
+            const strips = activeEntries.map((entry) => {
+              const handle = handles[entry.origIdx];
+              const meta = scaledMetas[entry.origIdx];
+              const inv = meta?.inverseMatrix ?? [1, 0, 0, 0, 1, 0, 0, 0, 1];
+              const range = computeSourceRowRangeForRefRoi(
+                inv,
+                extX,
+                extY,
+                extW,
+                extH,
+                handle.width,
+                handle.height,
+                3
+              );
+              const stripRgba = handle.readStripRgba(range.srcY, range.srcH);
+              return {
+                assetId: entry.item.assetId,
+                name: entry.item.name,
+                evEstimate: meta?.evEstimate ?? 0,
+                srcRgba: stripRgba,
+                srcW: handle.width,
+                srcStripStartY: range.srcY,
+                srcStripH: range.srcH,
+                srcTotalH: handle.height,
+                invMatrix: inv,
+              };
+            });
+            return stackWorkerClient.warpAndFuseTile(
+              strips,
+              extX,
+              extY,
+              extW,
+              extH,
+              mappedRefIdx,
+              tileParams,
+              ctrl.signal
+            );
+          },
+          onProgress: (frac) => {
+            setConfirmProgressPct(Math.max(5, Math.min(96, Math.round(frac * 92))));
+          },
+        });
+
+        if (ctrl.signal.aborted) return;
+        finalRgba = tiledOut.rgba;
+        finalW = tiledOut.width;
+        finalH = tiledOut.height;
+      }
+
+      setConfirmProgressPct(98);
+      const { src: bakedSrc } = await rgbaToStackResultSrc(finalRgba, finalW, finalH);
+      if (ctrl.signal.aborted) return;
+
+      const sourceAssets: AssetRecord[] = items.map((it) => ({
+        id: it.assetId,
+        name: it.name,
+        src: it.src,
+        naturalWidth: it.fullWidth,
+        naturalHeight: it.fullHeight,
+        exif: it.exif,
+      }));
+
+      finalExif = {
+        fileName: `${cleanRefName}_${mode}_stack.png`,
+        fileFormat: 'PNG (Stack)',
+        width: finalW,
+        height: finalH,
+        bitDepth: 8,
+        cameraModel: refItem.exif?.cameraModel,
+        lensModel: refItem.exif?.lensModel,
+        focalLength: refItem.exif?.focalLength,
+      };
+
+      onConfirm({
         mode,
-        referenceAssetId: refItem.assetId,
-        autoAlign,
-        detector,
-        transformModel,
-        eccRefine,
-        cropMode,
-        cropRect: activeCropRect,
-        sourceFrames: serializedMetas,
-        focusParams,
-        hdrParams,
-        denoiseParams,
-        blendParams,
-        sequenceAnalysis: sequenceAnalysis ?? {
-          frameCount: items.length,
-          recommendedReferenceIndex: refIdx,
-          sizeConsistent: true,
-          hasExposureSpread: false,
-          evRange: 0,
-          hasMotionRisk: false,
-          recommendedMode: mode,
-          warnings: [],
+        title: `${modeTitle} · ${cleanRefName}`,
+        sourceAssets,
+        resultAsset: {
+          name: `${cleanRefName}_${mode}_stack.png`,
+          src: bakedSrc,
+          width: finalW,
+          height: finalH,
+          exif: finalExif,
         },
-      },
-    });
+        stackMetadata: {
+          version: '1.0',
+          mode,
+          referenceAssetId: refItem.assetId,
+          autoAlign,
+          detector,
+          transformModel,
+          eccRefine,
+          cropMode,
+          cropRect: fullCropRect,
+          sourceFrames: scaledMetas,
+          focusParams,
+          hdrParams,
+          denoiseParams,
+          blendParams,
+          sequenceAnalysis: sequenceAnalysis ?? {
+            frameCount: items.length,
+            recommendedReferenceIndex: refIdx,
+            sizeConsistent: true,
+            hasExposureSpread: false,
+            evRange: 0,
+            hasMotionRisk: false,
+            recommendedMode: mode,
+            warnings: [],
+          },
+        },
+      });
+    } catch (err) {
+      if (!ctrl.signal.aborted) {
+        setProcessError(
+          err instanceof Error ? err.message : '全分辨率堆栈合成失败'
+        );
+      }
+    } finally {
+      setIsConfirmingFullRes(false);
+      setConfirmProgressPct(0);
+    }
   };
 
   // Drag handler for split compare divider
@@ -825,16 +1093,13 @@ export const StackStudioModal: React.FC<StackStudioModalProps> = ({
 
   // Force re-warping preview check if user manually triggers align
   const handleManualRealign = () => {
-    runAlignment(
+    void runAlignment(
       items,
       referenceAssetId,
       { autoAlign, detector, transformModel, eccRefine },
       excludedIds
     );
   };
-
-  // Unused helper reference guard for direct single-frame re-warp clarity
-  void warpFrameToReference;
 
   return (
     <div
@@ -903,7 +1168,10 @@ export const StackStudioModal: React.FC<StackStudioModalProps> = ({
 
           <button
             type="button"
-            onClick={onClose}
+            onClick={() => {
+              confirmAbortRef.current?.abort();
+              onClose();
+            }}
             className="px-3 py-1.5 rounded-md text-xs font-medium bg-[#1D2028] hover:bg-[#272B36] text-[#B5BBC6] hover:text-white whitespace-nowrap"
           >
             取消
@@ -912,11 +1180,20 @@ export const StackStudioModal: React.FC<StackStudioModalProps> = ({
           <button
             type="button"
             onClick={handleConfirm}
-            disabled={!resultDataUrl || isLoadingFrames || isProcessing}
+            disabled={!resultDataUrl || isLoadingFrames || isProcessing || isConfirmingFullRes}
             className="px-3.5 py-1.5 rounded-md text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-40 flex items-center gap-1.5 whitespace-nowrap"
           >
-            <Play className="w-3.5 h-3.5 fill-current" />
-            <span>确认并导入编辑器</span>
+            {isConfirmingFullRes ? (
+              <>
+                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                <span>全分辨率输出 {confirmProgressPct}%...</span>
+              </>
+            ) : (
+              <>
+                <Play className="w-3.5 h-3.5 fill-current" />
+                <span>确认并导入编辑器</span>
+              </>
+            )}
           </button>
         </div>
       </header>
@@ -1823,7 +2100,7 @@ export const StackStudioModal: React.FC<StackStudioModalProps> = ({
               >
                 <div className="flex items-center gap-2 min-w-0 flex-1">
                   <img
-                    src={it.src}
+                    src={it.thumbSrc}
                     alt={it.name}
                     className="w-12 h-10 rounded object-cover bg-black shrink-0"
                   />
@@ -1835,7 +2112,7 @@ export const StackStudioModal: React.FC<StackStudioModalProps> = ({
                       {it.name}
                     </div>
                     <div className="text-[10px] font-mono-tabular text-[#8E96A4]">
-                      {it.pixelFrame.width}×{it.pixelFrame.height}
+                      {it.fullWidth}×{it.fullHeight}
                     </div>
                     <div className="text-[10px] font-mono-tabular text-[#9BA3B0]">
                       {meta
